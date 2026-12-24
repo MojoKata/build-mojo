@@ -66,6 +66,15 @@ def read(path):
 
 
 class MacRunner(unittest.TestCase):
+    def guest_script(self):
+        """What the probe sent the clone to run: the one ssh stdin that ends as the script does."""
+        for f in sorted(os.listdir(self.stub_dir)):
+            if f.startswith("ssh-stdin-"):
+                text = read(os.path.join(self.stub_dir, f))
+                if "build-mojo-provision: the end" in text:
+                    return text
+        return ""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         top = self.tmp.name
@@ -176,7 +185,7 @@ class MacRunner(unittest.TestCase):
         self.assertIn('numvcpus = "4"', started)
         self.assertIn('memsize = "16384"', started)
         # the checks went to the clone with Intel's values, and the clone and its record are gone
-        checks = read(os.path.join(self.stub_dir, "ssh-stdin-1"))
+        checks = self.guest_script()
         self.assertIn("ARCH='x86_64'", checks)
         self.assertIn("RUNNER_ARCH='x64'", checks)
         self.assertFalse(os.path.exists(os.path.dirname(clone)))
@@ -236,7 +245,7 @@ class MacRunner(unittest.TestCase):
         self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
         self.assertIn("ok    gh: an admin of Example/other", probe.stdout)
         self.assertIn("api repos/Example/other --jq .permissions.admin", self.calls("gh"))
-        self.assertIn("REPO='Example/other'", read(os.path.join(self.stub_dir, "ssh-stdin-1")))
+        self.assertIn("REPO='Example/other'", self.guest_script())
         self.assertEqual(read(os.path.join(self.state, "repo")), "Example/other\n")
 
     def test_a_repository_not_owner_slash_name_is_refused(self):

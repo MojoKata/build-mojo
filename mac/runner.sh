@@ -713,6 +713,23 @@ ssh_up() {
     done
 }
 
+# session_up NAME SECONDS: admin's GUI session up in the VM (logged in by itself, its Dock running),
+# which the runner and the grants need; a slow VM (Fusion's draws without a GPU) logs in minutes
+# after its SSH answers. Says each minute it waits, when PROBING
+session_up() {
+    deadline=$(($(now) + $2)) said=$(now)
+    # shellcheck disable=SC2016 # expanded in the VM
+    until vm_ssh '[ "$(stat -f %Su /dev/console)" = admin ] && pgrep -qx -u admin Dock' < /dev/null 2>/dev/null; do
+        [ "$(now)" -lt "$deadline" ] || return 1
+        vm_alive "$1" "$TART_PID" || return 1
+        if [ -n "${PROBING:-}" ] && [ $(($(now) - said)) -ge 60 ]; then
+            said=$(now)
+            report wait "admin's session in the clone, $(((said - deadline + $2) / 60)) min so far"
+        fi
+        nap 5
+    done
+}
+
 # One clone, for one job (step 7, a to e): fails when it didn't get as far as a runner online
 one_job() {
     name=$VM-job-$(date +%Y%m%d-%H%M%S)
@@ -1055,7 +1072,7 @@ store=$(diskutil info / | sed -n 's/^ *APFS Physical Store: *//p')
 if [ -n "$store" ]; then
     yes | sudo diskutil repairDisk "${store%s*}" >/dev/null 2>&1 || true
     sudo diskutil apfs resizeContainer "$store" 0 >/dev/null 2>&1 ||
-        say "the disk didn't grow: Tart's FAQ, 'Disk resizing', says how by hand (tart run --recovery)"
+        say "the disk's container didn't grow: fine on a VM made from Apple's installer, whose container fills its disk; on Tart, its FAQ's 'Disk resizing' says how by hand"
 fi
 say "free on /: $(df -g / | awk 'NR == 2 { print $4 }') GB"
 
@@ -1067,9 +1084,19 @@ if ! xcrun --find clang >/dev/null 2>&1; then
     say "the command line tools, from Apple's software update"
     clt=/tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
     sudo touch "$clt"
-    label=$(softwareupdate -l 2>/dev/null | sed -n 's/^[* ]*Label: *\(Command Line Tools.*\)$/\1/p' | sort -V | tail -n 1)
+    # Apple's list can take minutes and says nothing meanwhile: a line each minute while it's asked
+    softwareupdate -l > "$TMP/updates" 2>/dev/null &
+    asked=$! m=0
+    while kill -0 "$asked" 2>/dev/null; do
+        sleep 5
+        m=$((m + 5))
+        [ $((m % 60)) -ne 0 ] || say "still asking Apple's software update, $((m / 60)) min"
+    done
+    wait "$asked" || true
+    label=$(sed -n 's/^[* ]*Label: *\(Command Line Tools.*\)$/\1/p' "$TMP/updates" | sort -V | tail -n 1)
     if [ -z "$label" ]; then sudo rm -f "$clt"; die "Apple's software update offers no command line tools (xcode-select --install, in the VM's window)"; fi
-    sudo softwareupdate -i "$label" >/dev/null || { sudo rm -f "$clt"; die "softwareupdate -i '$label' failed (above)"; }
+    say "installing $label (softwareupdate's progress below)"
+    sudo softwareupdate -i "$label" >&2 || { sudo rm -f "$clt"; die "softwareupdate -i '$label' failed (above)"; }
     sudo rm -f "$clt"
     changed command-line-tools
 fi
@@ -1446,6 +1473,8 @@ mac/runner.sh: the golden VM $VM is in a window of VMware Fusion's. In it, once,
   In macOS:
     6. System Settings > General > Sharing: Remote Login on.
     7. Optional, for a slow VM: System Settings > Accessibility > Display > Reduce transparency.
+    8. System Settings > Displays: 1920 x 1080 (Advanced..., Show all resolutions, if it isn't
+       listed): every clone starts at it.
   VMware Tools isn't needed: the VM is found by its address on Fusion's network.
   This waits up to 3 hours for the VM's SSH, then goes on by itself. Stopped, it leaves the VM
   running: run it again to go on.
@@ -1579,6 +1608,7 @@ check "SIP off" "SIP is on, so the grants can't be written: $again (it says how)
 # made by hand), reported, not judged
 if diskutil info / 2>/dev/null | grep -qi 'case-sensitive'; then ok "the disk: APFS, case-sensitive"; else ok "the disk: APFS, case-insensitive"; fi
 ok "the time zone: $(sudo -n systemsetup -gettimezone 2>/dev/null | sed 's/^Time Zone: //')"
+ok "the screen: $(system_profiler SPDisplaysDataType 2>/dev/null | sed -n 's/^ *Resolution: *//p' | head -n 1)"
 # shellcheck disable=SC2016 # expanded by the check
 check "admin logged in by itself (auto-login): the GUI session the runner runs in" \
     "no one is logged in at its screen (FileVault on, or admin's password not admin?): $again" \
@@ -1632,12 +1662,12 @@ PLIST_EOF
 launchctl bootstrap "gui/$(id -u)" "$p/probe.plist" 2>/dev/null ||
     sudo -n launchctl bootstrap "gui/$(id -u)" "$p/probe.plist" 2>/dev/null
 i=0
-while [ ! -f "$p/done" ] && [ "$i" -lt 30 ]; do sleep 2; i=$((i + 1)); done
+while [ ! -f "$p/done" ] && [ "$i" -lt 90 ]; do sleep 2; i=$((i + 1)); done
 launchctl bootout "gui/$(id -u)/com.mojokata.build-mojo.vm.probe" 2>/dev/null ||
     sudo -n launchctl bootout "gui/$(id -u)/com.mojokata.build-mojo.vm.probe" 2>/dev/null
 got() { sed -n "s/^$1 //p" "$p/out" 2>/dev/null; }
 if [ ! -f "$p/done" ]; then
-    no "the grants as macOS applies them: its LaunchAgent didn't finish within a minute (a prompt waiting at its screen?): $again"
+    no "the grants as macOS applies them: its LaunchAgent didn't finish within 3 minutes (a prompt waiting at its screen?): $again"
 else
     a=$(got accessibility) s=$(got screen) e=$(got events)
     if [ "$a" = true ]; then ok "Accessibility, as the jobs' /bin/bash has it"; else no "Accessibility not granted to the jobs' /bin/bash ($a): $again"; fi
@@ -1696,6 +1726,12 @@ probe() {
     ssh_up "$name" 300 ||
         die "no SSH at $IP within 5 minutes, by the script's key and the golden VM's host key: mac/runner.sh sets the golden VM up again"
     report ok "SSH as admin, by the script's key and the golden VM's host key"
+    if session_up "$name" 600; then
+        report ok "admin's session in the clone, logged in by itself"
+    else
+        report FAIL "admin's session in the clone: not up within 10 minutes (auto-login, as the golden VM's start shows?)"
+        fails=$((fails + 1))
+    fi
     guest_checks | guest_run || fails=$((fails + 1))
     if key_only; then
         report ok "in the clone: SSH by the script's key alone, no password login"
