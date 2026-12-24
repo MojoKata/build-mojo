@@ -1220,6 +1220,27 @@ cat > "$TMP/runner.plist" <<EOF
 EOF
 put "$HOME/Library/LaunchAgents/com.mojokata.build-mojo.vm.runner.plist" "$TMP/runner.plist"
 
+# The screen at DISPLAY_SIZE at each login, where VMware Tools is in the VM (Fusion's): macOS has no
+# VMware display driver, so it keeps the firmware's 1024 x 768 and offers nothing larger, but Tools'
+# vmware-resolutionSet asks the VM's display for the size itself (Dec 24). Tart sets it from outside.
+set_res="/Library/Application Support/VMware Tools/vmware-resolutionSet"
+if [ -x "$set_res" ]; then
+    cat > "$TMP/display.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.mojokata.build-mojo.vm.display</string>
+    <key>ProgramArguments</key><array><string>$set_res</string><string>${DISPLAY_SIZE%x*}</string><string>${DISPLAY_SIZE#*x}</string></array>
+    <key>RunAtLoad</key><true/>
+    <key>LimitLoadToSessionType</key><string>Aqua</string>
+</dict>
+</plist>
+EOF
+    put "$HOME/Library/LaunchAgents/com.mojokata.build-mojo.vm.display.plist" "$TMP/display.plist"
+    say "the screen at $DISPLAY_SIZE at each login (VMware Tools' vmware-resolutionSet)"
+fi
+
 # The grants, as Cirrus Labs' update-tcc-database.sh and GitHub's configure-tccdb-macos.sh write
 # theirs: to the shell the jobs run (and the LaunchAgent's program), the runner's programs and
 # osascript, by path
@@ -1268,7 +1289,7 @@ guest_run() {
     rc=0
     # shellcheck disable=SC2016 # expanded in the VM
     {
-        printf "REPO='%s' TRUSTED='%s' ARCH='%s'\n" "$REPO" "$TRUSTED" "$ARCH"
+        printf "REPO='%s' TRUSTED='%s' ARCH='%s' DISPLAY_SIZE='%s'\n" "$REPO" "$TRUSTED" "$ARCH" "$DISPLAY_SIZE"
         printf "RUNNER_VERSION='%s' RUNNER_ARCH='%s' RUNNER_SHA256='%s'\n" "$RUNNER_VERSION" "$RUNNER_ARCH" "$RUNNER_SHA256"
         printf "RUSTUP_VERSION='%s' RUSTUP_TRIPLE='%s' RUSTUP_SHA256='%s'\n" "$RUSTUP_VERSION" "$RUSTUP_TRIPLE" "$RUSTUP_SHA256"
         printf "PYTHON_VERSION='%s' PYTHON_SHA256='%s'\n" "$PYTHON_VERSION" "$PYTHON_SHA256"
@@ -1481,9 +1502,10 @@ mac/runner.sh: the golden VM $VM is in a window of VMware Fusion's. In it, once,
   In macOS:
     6. System Settings > General > Sharing: Remote Login on.
     7. Optional, for a slow VM: System Settings > Accessibility > Display > Reduce transparency.
-    8. System Settings > Displays: 1920 x 1080 (Advanced..., Show all resolutions, if it isn't
-       listed): every clone starts at it.
-  VMware Tools isn't needed: the VM is found by its address on Fusion's network.
+    8. VMware Tools, for a screen larger than 1024 x 768: Fusion's Virtual Machine > Install VMware
+       Tools offers its disc image; put it in the CD/DVD drive (Virtual Machine > Settings), run its
+       installer, allow its software (Privacy & Security), restart. The setup sets the screen.
+  Without Tools, the VM is found by its address on Fusion's network, at 1024 x 768.
   This waits up to 3 hours for the VM's SSH, then goes on by itself. Stopped, it leaves the VM
   running: run it again to go on.
 EOF

@@ -220,17 +220,20 @@ the like: Not Now; Location Services and analytics off), and:
 
 6. **System Settings > General > Sharing:** turn **Remote Login** on.
 7. Optional, for a slow VM: **System Settings > Accessibility > Display > Reduce transparency**.
-8. **System Settings > Displays:** **1920 × 1080** (if it isn't listed: Advanced…, Show resolutions
-   as list, then Show all resolutions). Every clone starts at the resolution set here, and the
-   end-to-end tests measure windows against the screen. `--probe` reports each clone's.
+8. **VMware Tools, for the screen's size.** macOS has no VMware display driver, so without Tools it
+   stays at 1024 × 768. Fusion's Virtual Machine > Install VMware Tools offers the Tools disc image's
+   download (no sign-in needed): put it in the VM's CD/DVD drive (Virtual Machine > Settings >
+   CD/DVD), run its installer in the VM, allow its system software in System Settings > Privacy &
+   Security, and restart. The setup then sets the screen to `BUILD_MOJO_VM_DISPLAY` (1920 × 1080)
+   at each login, by Tools' `vmware-resolutionSet`, and `--probe` reports each clone's.
 
 Once these are done the script restarts the VM headless and carries on over SSH. To change the
 golden VM by hand afterwards (its resolution, say): start it from Fusion's Window > Virtual Machine
 Library, make the change, shut it down from inside, then run `mac/runner.sh`, which sets it up again
 and takes its snapshot again, so the clones get the change.
 
-VMware Tools isn't needed, and Fusion's Virtual Machine > Install VMware Tools no longer installs it:
-the script finds the VM's address from VMware Tools if it's there, else from Fusion's DHCP lease for
+Without VMware Tools the VM still works at 1024 × 768: the script finds the VM's address from VMware
+Tools if it's there, else from Fusion's DHCP lease for
 the VM's MAC address (`/var/db/vmware/vmnet-dhcpd-vmnet8.leases`; `BUILD_MOJO_FUSION_LEASES` names
 another). The VM's memory isn't backed by a file on the Mac's disk (`mainMem.useNamedFile = "FALSE"`),
 which Fusion does by default and which slows the VM.
