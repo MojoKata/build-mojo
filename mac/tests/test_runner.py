@@ -1073,6 +1073,12 @@ class MacRunner(unittest.TestCase):
                       f"alone): sign in there with the token,   {sign_in}", out.stderr)
         probe = self.run_script("intel", "--probe")
         self.assertIn(f"FAIL  gh has no login in build-mojo's own gh folder, {self.gh_dir}", probe.stdout)
+        # signed in there without --insecure-storage: the token is in the keychain, and setting it up says so
+        self.write(os.path.join(self.gh_dir, "hosts.yml"), "github.com:\n    user: dongryphon\n")
+        out = self.run_script("intel")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn(f"the login in build-mojo's own gh folder, {self.gh_dir}, keeps its token in the keychain", out.stderr)
+        self.assertIn("your own gh login for that account may now be this token", out.stderr)
 
     def test_the_organization_is_a_setting(self):
         default = self.run_script("arm", "--status")

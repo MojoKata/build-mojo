@@ -526,6 +526,10 @@ gh_ok() {
         GH_PROBLEM="gh isn't installed (https://cli.github.com)"
     elif [ ! -s "$GH_CONFIG_DIR/hosts.yml" ]; then
         GH_PROBLEM="gh has no login in build-mojo's own gh folder, $GH_CONFIG_DIR (your own gh login is left alone): sign in there with the token,   $SIGN_IN   ($TOKEN_HOW)"
+    # signed in without --insecure-storage: the token went to the keychain, whose entry is gh's for
+    # that account in every folder, so your own gh login may now be this token
+    elif ! grep -q '^ *oauth_token:' "$GH_CONFIG_DIR/hosts.yml"; then
+        GH_PROBLEM="the login in build-mojo's own gh folder, $GH_CONFIG_DIR, keeps its token in the keychain, not in the folder (signed in without --insecure-storage), and gh's keychain entry for an account is the same in every folder, so your own gh login for that account may now be this token: rm -rf $GH_CONFIG_DIR, sign in again with   $SIGN_IN   , then your own gh login again (gh auth login)"
     elif ! gh api "orgs/$ORG/actions/runner-groups" --jq .total_count >/dev/null 2>&1; then
         GH_PROBLEM="gh can't list $ORG's runner groups: $TOKEN_HOW"
     # the loop reads gh's stored login, not a GH_TOKEN of this shell's
