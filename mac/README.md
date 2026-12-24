@@ -180,7 +180,8 @@ What to install first, on the Intel Mac (macOS 26, 64 GB is room for two VMs):
 3. `gh`, logged in as an admin of the repository it serves, as on Apple silicon.
 
 The script installs one thing as root itself, with your password for `sudo`, once: the pf anchor's
-LaunchDaemon (below, "The network on Intel"), as on Apple silicon it installs Softnet.
+LaunchDaemon, with the route and DNS it adds to Fusion's DHCP (below, "The network on Intel"), as on
+Apple silicon it installs Softnet.
 
 Then run `mac/runner.sh --probe` in Terminal. There is no pinned Intel image like Cirrus
 Labs', so the first time, the script makes the golden VM itself in `~/.build-mojo/mac/fusion`:
@@ -192,7 +193,8 @@ Labs', so the first time, the script makes the golden VM itself in `~/.build-moj
   its disk can't grow.
 - **A `.vmx`** for macOS (guest type `darwin25-64`; `BUILD_MOJO_FUSION_GUEST_OS=darwin24-64` if your
   Fusion doesn't know it) of `BUILD_MOJO_VM_CPUS` CPUs (4) and `BUILD_MOJO_VM_MEMORY` MB (16384, so two VMs
-  fit in 64 GB). It is on Fusion's NAT, with no shared folders, drag and drop or clipboard.
+  fit in 64 GB). It is on Fusion's host-only network (`vmnet1`, below, "The network on Intel"), with
+  no shared folders, drag and drop or clipboard.
 
 It then starts the VM in Fusion's window, for what Cirrus Labs' image templates did for Tart. You
 do this once, by hand, as the script also prints it. The VM is slow to draw (macOS guests get no
@@ -237,7 +239,7 @@ and takes its snapshot again, so the clones get the change.
 
 Without VMware Tools the VM still works at 1024 × 768: the script finds the VM's address from VMware
 Tools if it's there, else from Fusion's DHCP lease for
-the VM's MAC address (`/var/db/vmware/vmnet-dhcpd-vmnet8.leases`; `BUILD_MOJO_FUSION_LEASES` names
+the VM's MAC address (`/var/db/vmware/vmnet-dhcpd-vmnet1.leases`; `BUILD_MOJO_FUSION_LEASES` names
 another). The VM's memory isn't backed by a file on the Mac's disk (`mainMem.useNamedFile = "FALSE"`),
 which Fusion does by default and which slows the VM.
 
@@ -260,14 +262,44 @@ Then it shuts the VM down from inside, detaches and deletes the install image, t
 writes), and records it as ready. A later `--probe` reuses it, and `mac/runner.sh` sets it
 up again.
 
-**The network on Intel.** Fusion's clones are on its NAT network (`vmnet8`), which Fusion 26 makes
-with Apple's vmnet: a bridge interface of the Mac's (`bridge101` on the owner's Mac; its name
-differs from Mac to Mac) holding the network's first address, the Mac's side of it, which answers
-the VMs' DHCP and DNS and carries their traffic to the internet by NAT. In Softnet's place, the
-script keeps a pf anchor, `com.apple/build-mojo`, under the `anchor "com.apple/*"` that macOS's own
-`/etc/pf.conf` already has, so that file isn't edited. Its rules, for traffic the VMs start:
+**The network on Intel.** Fusion's clones are on its host-only network, `vmnet1` ("Private to my
+Mac"; `BUILD_MOJO_FUSION_VNET` names another host-only one), not on its NAT network, `vmnet8`.
 
-- **Pass:** DHCP (UDP 68 to 67) and DNS (UDP and TCP 53) to the Mac's side of the network, and
+*Why not Fusion's NAT.* On `vmnet8` the VMs' gateway is VMware's own NAT, `vmnet-natd`, which runs
+as root at the subnet's second address (`.2`), not the Mac's side at `.1`. It takes the VMs' frames
+off vmnet's bridge itself and opens its own connections from the Mac, so pf only ever sees the
+Mac's own traffic. A pf anchor on `vmnet8` (as the script first had) blocked the clones from the Mac,
+but the owner's clones still reached his router, through `vmnet-natd`.
+
+*What replaces it.* A host-only network has no `vmnet-natd`: every packet from a VM enters the Mac's
+own kernel on vmnet's bridge (`bridge100`, say; its name differs from Mac to Mac) and is routed by
+it. So the Mac does the NAT itself, and pf sees each packet in on the bridge before it's forwarded:
+
+- **IP forwarding** on (`sysctl net.inet.ip.forwarding=1`), recorded when the script turned it on,
+  so `--remove` turns it off again (and never when it was on already).
+- **NAT**, in the anchor `com.apple/build-mojo`, under the `nat-anchor "com.apple/*"` that macOS's
+  own `/etc/pf.conf` already has (so that file isn't edited): `nat on <the default route's
+  interface> inet from <the subnet> to any -> (<that interface>)`, following the default route as it
+  moves between Wi-Fi and Ethernet.
+- **A route and DNS** for the VMs. Fusion's DHCP for a host-only network gives a VM its address and
+  the Mac's side for DNS, but no route. Its `dhcpd.conf` (`/Library/Preferences/VMware
+  Fusion/vmnet1/dhcpd.conf`) says it may be changed outside its "DO NOT MODIFY SECTION", which Fusion
+  writes again, keeping the rest. The script adds a block before that section,
+  `option routers <the Mac's side>;` and `option domain-name-servers <the Mac's side>;`, then
+  restarts Fusion's networking (`vmnet-cli --stop`, `--start`) so its DHCP reads it. DNS asked of
+  the Mac's side is sent on by pf (`rdr`, under `rdr-anchor "com.apple/*"`) to `1.1.1.1`
+  (`BUILD_MOJO_FUSION_DNS`), through the NAT, so nothing of the Mac's answers it.
+
+Nothing changes in the VMs themselves: they stay on DHCP. The golden VM's setup checks, over SSH,
+that its route is the Mac's side and that it reaches GitHub. A golden VM made on Fusion's NAT is moved
+by the next `mac/runner.sh` or `--probe`, with no step by hand: its adapter is set to `hostonly`
+while it's off (`ethernet0.connectionType`, as Fusion writes it for "Private to my Mac"; another
+vmnet is `custom` with `ethernet0.vnet`), it's set up again over SSH, and its snapshot is taken
+again. The clones get the same adapter.
+
+*The rules*, for traffic the VMs start:
+
+- **Pass:** DHCP (UDP 68 to 67) to the Mac's side, DNS to the Mac's side (sent on to `1.1.1.1`), and
   everything else to the internet, which is what the jobs need (GitHub, its actions, artifact and
   cache storage, crates.io, `static.rust-lang.org`, PyPI). As with Softnet, these are served from
   CDNs' and clouds' shared ranges, so the rules go by what isn't the internet, not by host name.
@@ -277,41 +309,61 @@ script keeps a pf anchor, `com.apple/build-mojo`, under the `anchor "com.apple/*
   (`224/4`), broadcast and the rest of IANA's ranges that aren't the internet (`0/8`, `192.0.0/24`,
   the documentation ranges, `198.18/15`, `240/4`), as Softnet's default refuses them. So no job
   reaches your local network, your router, the Mac's own services or a tailnet.
-- **Drop:** IPv6 from the VMs (Softnet passes none either), and any packet whose source isn't a
-  VM's address on the network.
+- **Drop:** IPv6 from the VMs (Softnet passes none either), any packet whose source isn't a VM's
+  address on the network, and any packet from a VM's address that comes in from outside, so the NAT
+  is the VMs' alone.
 - **The Mac's own connections** to the VMs (its SSH into each clone) pass, and their replies come
   back by pf's state; nothing from your local network reaches a VM.
 
+Every VM on that network is under these rules, so a VM of your own on `vmnet1` would lose the Mac's
+own services too; give the script another host-only network (`BUILD_MOJO_FUSION_VNET`, made in
+Fusion's Settings > Network) if you use `vmnet1` for other VMs.
+
 A LaunchDaemon of root's, `com.mojokata.build-mojo.mac.pf`, keeps it so, since the script itself
-runs as you and can't run `pfctl`. At load and every 60 seconds it finds the NAT network (its subnet
-in `/Library/Preferences/VMware Fusion/networking`, its interface by the subnet's first address in
-`ifconfig`, as vmnet makes and deletes the bridge as VMs start and stop), loads the rules again when
-pf's differ from them, keeps pf enabled by a hold of its own (`pfctl -E`'s token, given back by
-`--remove`), and writes what it did to `/var/run/build-mojo-pf.status`, readable by all: the time, the
-interface, the subnet, the gateway and the rules' SHA-256, or an error (its log,
-`/var/log/build-mojo-pf.log`). Its program is a copy of the script's own text, root's, in
-`/Library/Application Support/build-mojo` (not `/usr/local`, which Homebrew makes yours, so that
-nothing running as you can have root run another program), and its plist is in `/Library/LaunchDaemons`.
+runs as you and can't run `pfctl`. At load and every 60 seconds it finds the network (its subnet in
+`/Library/Preferences/VMware Fusion/networking`, its interface by the subnet's first address in
+`ifconfig`, as vmnet makes and deletes the bridge as VMs start and stop) and the default route,
+loads the rules again when pf's differ from them, keeps pf enabled by a hold of its own (`pfctl -E`'s
+token, given back by `--remove`), keeps IP forwarding on, checks that Fusion's DHCP still has the
+route and DNS, and writes what it did to `/var/run/build-mojo-pf.status`, readable by all: the time,
+the network, the interface, the subnet, the gateway, the NAT's interface and the rules' SHA-256, or
+an error (its log, `/var/log/build-mojo-pf.log`). When anything fails it turns forwarding off again,
+if it turned it on, so nothing is routed while the rules may not hold. Its program is a copy of the
+script's own text, root's, in `/Library/Application Support/build-mojo` (not `/usr/local`, which
+Homebrew makes yours, so that nothing running as you can have root run another program), and its
+plist is in `/Library/LaunchDaemons`. The block in `dhcpd.conf` and Fusion's restart are done by that
+program run with your `sudo` as the script installs it, not by the LaunchDaemon, so Fusion's
+networking restarts only when you run the script; if Fusion writes the file again without the block
+(a change in its Settings > Network), the LaunchDaemon says so, the loop runs no job, and
+`mac/runner.sh` puts it back (sudo again).
 
 The loop clones the golden VM only while the LaunchDaemon's program is the script's (by its SHA-256)
-and its status is under 3 minutes old, has no error, says pf is enabled, and is for the network as
-Fusion has it now, with the rules the script makes for it. Then, before a clone gets its runner, it
-checks from inside the clone that the clone can't connect to the Mac (at its side of Fusion's network
-and at its address on your local network, on SSH's port and on another port it listens on) nor to
-your router; a clone that connects to any gets no runner. `--status` shows the anchor's state.
+and its status is under 3 minutes old, has no error, says pf is enabled and forwarding on, and is for
+the network and the default route as they are now, with the rules the script makes for them. Then,
+before a clone gets its runner, it checks from inside the clone that the clone can't connect to the
+Mac (at its side of Fusion's network and at its address on your local network, on SSH's port and on
+another port it listens on) nor to your router, and that it does reach the internet
+(`api.github.com` port 443, by its DNS), so a broken NAT stops it too; a clone that fails any gets no
+runner. `--status` shows the anchor's state.
+
+What's by hand: nothing but your password for `sudo`, as the script asks.
 
 To check it by hand on the Mac:
 
 ```sh
-sudo pfctl -a com.apple/build-mojo -s rules   # the rules, as pf has them
+sudo pfctl -a com.apple/build-mojo -s rules   # the filter, as pf has it
+sudo pfctl -a com.apple/build-mojo -s nat     # the NAT, and DNS sent on
+sudo pfctl -s nat                             # nat-anchor and rdr-anchor "com.apple/*", macOS's own
+sysctl net.inet.ip.forwarding                 # 1
 sudo pfctl -s info | head -n 1                # Status: Enabled
 cat /var/run/build-mojo-pf.status             # what the LaunchDaemon last did
 sudo launchctl print system/com.mojokata.build-mojo.mac.pf
+grep -A6 'build-mojo: begin' '/Library/Preferences/VMware Fusion/vmnet1/dhcpd.conf'
 ```
 
-and from inside a running clone (`--probe` does this): `nc -z -G 5 192.168.106.1 22` (the Mac's
-side, on the owner's Mac) and `nc -z -G 5 <your router> 80` both fail, and
-`curl -fsS https://api.github.com/zen` works.
+and from inside a running clone (`--probe` does this): `route -n get default` names the Mac's side
+of `vmnet1` (`192.168.x.1`), `nc -z -G 5 <the Mac's side> 22` and `nc -z -G 5 <your router> 80` both
+fail, and `curl -fsS https://api.github.com/zen` works.
 
 **What `--probe` reports**, a line for each step, `ok`, `FAIL` with what to do, or `WARN`:
 
@@ -330,18 +382,20 @@ side, on the owner's Mac) and `nc -z -G 5 <your router> 80` both fail, and
    LaunchAgent in admin's GUI session runs `/bin/bash`, as the runner's does, and asks for
    Accessibility, Screen Recording and Apple Events to System Events.
 7. That the clone reaches GitHub.
-8. The network: `ok`, the pf anchor on the clone's interface, then a line for each place the clone
-   can't connect to (`ok`), or can (`FAIL`), each saying whether the Mac itself reaches it there
-   (else the check shows little); or `WARN`, not isolated, saying why, while the LaunchDaemon's
-   status doesn't show it.
+8. The network: `ok`, the pf anchor on the clone's interface and its NAT's, then a line for each
+   place the clone can't connect to (`ok`), or can (`FAIL`), each saying whether the Mac itself
+   reaches it there (else the check shows little), and one for the internet, which it must reach
+   (`FAIL` if the NAT doesn't carry it); or `WARN`, not isolated, saying why, while the
+   LaunchDaemon's status doesn't show it.
 9. The clone stopped (`vmrun stop ... hard`) and deleted (`vmrun deleteVM`).
 
 It ends with `ok the probe: every step ok`, or a `FAIL` and exit status 1. `--status` shows the
 golden VM (and whether it's waiting for you in its window), the LaunchDaemon, the network (isolated,
-on which interface and subnet, or not and why), and `HUDKATA_MAC_RUNNER_INTEL`. `--remove` deletes
-the golden VM, its clones and the install image; unloads the LaunchDaemon, empties the anchor
-(`pfctl -a com.apple/build-mojo -F all`), gives back its hold on pf, and deletes its program, plist,
-status and log (sudo asks for your password); and leaves Fusion, the installer and the trusted
+on which interface and subnet, its NAT's interface, or not and why), and `HUDKATA_MAC_RUNNER_INTEL`. `--remove` deletes
+the golden VM, its clones and the install image; unloads the LaunchDaemon, turns IP forwarding off
+if it turned it on, empties the anchor and its NAT (`pfctl -a com.apple/build-mojo -F all`), gives
+back its hold on pf, takes its block out of Fusion's `dhcpd.conf` (restarting Fusion's networking),
+and deletes its program, plist, status and log (sudo asks for your password); and leaves Fusion, the installer and the trusted
 logins (`HUDKATA_MAC_TRUSTED`, the Apple silicon Mac's to delete). `--stop` and `--remove` touch only the Intel switch, never the Apple silicon Mac's.
 
 ## Its own checks

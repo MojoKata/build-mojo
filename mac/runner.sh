@@ -14,7 +14,8 @@
 #                              and its clone deleted
 #     mac/runner.sh --remove   the same, then the golden VM and the image (if the script made the one
 #                              and pulled the other), Softnet, its key and the script's Tart deleted
-#                              (on Intel, the pf anchor and its LaunchDaemon in Softnet's place)
+#                              (on Intel, the pf anchor, its NAT and its LaunchDaemon in Softnet's
+#                              place, and the route and DNS in Fusion's DHCP)
 #     mac/runner.sh --probe    the golden VM set up (steps 3 to 6), or the one there if it's ready,
 #                              then a clone of it started headless and checked, each step ok or FAIL
 #                              with what to do, and deleted: its IP, its SSH, what step 5 put in it,
@@ -112,32 +113,52 @@
 # grade NAT, and Tailscale's addresses), multicast (224/4) or any of the Mac's own addresses; the
 # Mac's SSH into it stays open. Softnet passes no IPv6 at all.
 #
-# On Fusion (Intel, below), which has no Softnet, pf stands in for it: the anchor com.apple/build-mojo,
-# under the anchor "com.apple/*" that macOS's /etc/pf.conf already names (so that file isn't edited),
-# holds rules for Fusion's NAT network, vmnet8: its subnet from Fusion's networking file
-# ($BUILD_MOJO_FUSION_NETWORKING, /Library/Preferences/VMware Fusion/networking), the Mac's side of it
-# the subnet's first address, and its interface the one with that address in ifconfig (vmnet's
-# bridge, named on each Mac as vmnet makes it: bridge101 on the owner's). From the VMs, the rules
-# pass DHCP and DNS to the Mac's side, which answers them, and the internet, which vmnet's NAT carries
-# (GitHub, crates.io, PyPI and the rest, by address as Softnet's are); they refuse at once (a reset,
-# so a job fails fast) anything else to the Mac's side or to any of the Mac's own addresses, and
-# anything to 10/8, 172.16/12, 192.168/16, 169.254/16, 100.64/10, loopback, multicast, broadcast and
-# the rest of IANA's ranges that aren't the internet (Softnet's default); and they drop IPv6 and any
-# packet from an address that isn't a VM's. The Mac's own connections to the VMs (its SSH) pass,
-# their replies by pf's state, and nothing from the local network reaches a VM. A
-# LaunchDaemon of root's, com.mojokata.build-mojo.mac.pf, which setting it up and --probe install
-# with sudo once (step 2), keeps it so: at load and every 60 s it finds the network as above, loads
-# the rules again if pf's differ, keeps pf enabled by a hold of its own (pfctl -E's token), and
-# writes what it did, readable by all, to /var/run/build-mojo-pf.status (the time, the interface, the
-# subnet, the gateway, the rules' SHA-256, pf enabled; or an error). Its program, a copy of the
-# script's own text, is root's in /Library/Application Support/build-mojo (not /usr/local, which
-# Homebrew gives you) and checked by its SHA-256, as Softnet is. The loop clones only while that
-# status is under 3 minutes old, has no error, and is for the network as Fusion has it now, with the
-# rules this script makes for it; and before a clone's runner, it checks from inside the clone that
-# the clone can't connect to the Mac (at its side of Fusion's network and at its address on the local
-# network, on SSH's port and on another it listens on) nor to the local network's router, else the
-# clone gets no runner. `sudo pfctl -a com.apple/build-mojo -s rules` shows the rules as pf has them,
-# and --probe checks them from a clone.
+# On Fusion (Intel, below), which has no Softnet, the Mac's own kernel stands in for it: pf filters
+# and NATs the VMs, and routes them. Not on Fusion's NAT network (vmnet8): there VMware's own NAT,
+# vmnet-natd, root's, is the VMs' gateway (the subnet's .2, not the Mac's .1), takes their frames
+# off the bridge itself and opens its own connections from the Mac, so pf sees only the Mac's own
+# traffic, and the owner's clones reached his router through it (Dec 24). The VMs are on a host-only
+# network instead, $BUILD_MOJO_FUSION_VNET (vmnet1, Fusion's "Private to my Mac", by default), which
+# has no vmnet-natd: its subnet from Fusion's networking file ($BUILD_MOJO_FUSION_NETWORKING,
+# /Library/Preferences/VMware Fusion/networking), the Mac's side of it the subnet's first address,
+# and its interface the one with that address in ifconfig (vmnet's bridge, named on each Mac as
+# vmnet makes it). Each packet of a VM's then enters the Mac's kernel on that bridge and is routed
+# by it: IP forwarding on, and pf's anchor com.apple/build-mojo, under the nat-anchor, rdr-anchor
+# and anchor "com.apple/*" that macOS's /etc/pf.conf already names (so that file isn't edited),
+# NATs it out of the interface of the Mac's default route (Wi-Fi, Ethernet, as it moves) and filters
+# it, in on the bridge, before it's forwarded. Fusion's DHCP for a host-only network gives a VM its
+# address and the Mac's side for DNS, but no route: a block of the script's in that network's
+# dhcpd.conf, outside the section Fusion writes, adds the Mac's side as the route and as DNS, and pf
+# sends DNS asked of the Mac's side on to $BUILD_MOJO_FUSION_DNS (1.1.1.1), through the NAT, so
+# nothing of the Mac's answers it. From the VMs, the rules pass DHCP to the Mac's side, DNS that way,
+# and the internet (GitHub, crates.io, PyPI and the rest, by address as Softnet's are); they refuse
+# at once (a reset, so a job fails fast) anything else to the Mac's side or to any of the Mac's own
+# addresses, and anything to 10/8, 172.16/12, 192.168/16, 169.254/16, 100.64/10, loopback,
+# multicast, broadcast and the rest of IANA's ranges that aren't the internet (Softnet's default);
+# and they drop IPv6, any packet from an address that isn't a VM's, and any from a VM's address
+# that comes from outside (so the NAT is the VMs' alone). The Mac's own connections to the VMs (its
+# SSH) pass, their replies by pf's state, and nothing from the local network reaches a VM. Every VM
+# on that network is under these rules, which keep it off the Mac's own services too.
+# A LaunchDaemon of root's, com.mojokata.build-mojo.mac.pf, which setting it up and --probe install
+# with sudo once (step 2), keeps it so: at load and every 60 s it finds the network and the default
+# route as above, loads the rules again if pf's differ, keeps pf enabled by a hold of its own
+# (pfctl -E's token), turns IP forwarding on (recording that it did, so --remove turns it off again,
+# and off again itself when anything here fails), checks Fusion's DHCP still has the route and DNS,
+# and writes what it did, readable by all, to /var/run/build-mojo-pf.status (the time, the network,
+# the interface, the subnet, the gateway, the NAT's interface, the rules' SHA-256, pf enabled,
+# forwarding on, the DHCP ok; or an error). The block in dhcpd.conf is written, and Fusion's
+# networking restarted for its DHCP to read it (vmnet-cli --stop, --start), by that program run with
+# the same sudo, not by launchd, and again only if Fusion writes the file again without it. Its
+# program, a copy of the script's own text, is root's in /Library/Application Support/build-mojo (not
+# /usr/local, which Homebrew gives you) and checked by its SHA-256, as Softnet is. The loop clones
+# only while that status is under 3 minutes old, has no error, and is for the network and the
+# default route as they are now, with the rules this script makes for them; and before a clone's
+# runner, it checks from inside the clone that the clone can't connect to the Mac (at its side of
+# Fusion's network and at its address on the local network, on SSH's port and on another it listens
+# on) nor to the local network's router, and that it reaches the internet (api.github.com, by its
+# DNS), else the clone gets no runner. `sudo pfctl -a com.apple/build-mojo -s rules` and `-s nat`
+# show the rules as pf has them, `sysctl net.inet.ip.forwarding` the forwarding, and --probe checks
+# them from a clone.
 #
 # The guard: the runner runs a job only from ci.yml's `unit` and `macos` jobs of the repository, on
 # a push to master, a run by hand by one of the trusted logins below, or a pull request by the
@@ -156,7 +177,8 @@
 # Mac's jobs (macos-26-intel), its runners labelled X64 and hudkata-mac-intel and its switch
 # HUDKATA_MAC_RUNNER_INTEL, which ci.yml doesn't read yet. Its steps differ in these:
 #   1, 2. VMware Fusion, opened once (it asks for your password for its helpers); in Softnet's place,
-#      the pf anchor's LaunchDaemon (the network, above), sudo asking for your password once.
+#      the pf anchor's LaunchDaemon and the route and DNS in Fusion's DHCP (the network, above), sudo
+#      asking for your password once.
 #   3. The golden VM, made from Apple's installer, /Applications/Install macOS Tahoe.app (or
 #      $BUILD_MOJO_MACOS_INSTALLER; softwareupdate --fetch-full-installer --full-installer-version 26.x
 #      downloads it), as there's no pinned Intel image like Cirrus Labs': an install image from it
@@ -166,18 +188,20 @@
 #      what Cirrus Labs' image templates did for Tart, which the script prints (and README.md says):
 #      SIP off at the installer (csrutil disable), macOS installed, the account admin with the
 #      password admin, and Remote Login on; it waits up to 3 hours for the VM's SSH.
-#   4. The VM's IP from VMware Tools in it (`vmrun getGuestIPAddress`), else from Fusion's DHCP lease
-#      for its MAC (vmnet8's leases), and the golden VM started
-#      headless (`vmrun start ... nogui`) once it's been set up.
+#   3, 4. The golden VM's adapter on the host-only network (the network, above), moved there while
+#      it's off if it was on Fusion's NAT, and its snapshot taken again; in it, over SSH, its route
+#      checked to be the Mac's side, from Fusion's DHCP. The VM's IP from VMware Tools in it (`vmrun
+#      getGuestIPAddress`), else from Fusion's DHCP lease for its MAC (that network's leases), and the
+#      golden VM started headless (`vmrun start ... nogui`) once it's been set up.
 #   6. Once it's shut down, the install image detached and deleted, and a snapshot of it taken,
 #      build-mojo-ready, which each clone is linked to: a clone takes only what its job writes.
 #   7. a. `vmrun clone ... linked -snapshot=build-mojo-ready`; b. `vmrun start ... nogui`; c. then the
 #      pf anchor for the clone's network, and the clone's checks of it (the network, above), before
 #      its runner; f. `vmrun stop ... hard`, then `vmrun deleteVM`.
-# Fusion has no Softnet: its clones are on Fusion's NAT, kept off the Mac's local network and its own
-# services by the pf anchor (the network, above). While that can't be shown, setting it up stops once
-# the golden VM is ready, the loop runs no job, and --probe and --status say why; the guard would
-# still refuse any job not of the repository's trusted logins.
+# Fusion has no Softnet: its clones are on a host-only network, NATed by the Mac and kept off its
+# local network and its own services by the pf anchor (the network, above). While that can't be
+# shown, setting it up stops once the golden VM is ready, the loop runs no job, and --probe and
+# --status say why; the guard would still refuse any job not of the repository's trusted logins.
 #
 # A failed download stops it, naming the host that refused it.
 set -eu
@@ -289,19 +313,26 @@ WATCHDOG_PLIST=$HOME/Library/LaunchAgents/$WATCHDOG.plist
 NET_ALLOW='in proto tcp @host port 22,out proto udp @host port 53,out proto tcp @host port 53'
 NET_BLOCK='out @host,out 10.0.0.0/8,out 172.16.0.0/12,out 192.168.0.0/16,out 169.254.0.0/16,out 100.64.0.0/10,out 224.0.0.0/4'
 # Fusion's stand-in for Softnet (Intel, below): the pf anchor, the LaunchDaemon that keeps it loaded,
-# its program (a root's copy of pf_program, below), the hold on pf it keeps, its status and its log,
-# and Fusion's networking file, where its NAT network is. BUILD_MOJO_PF_ROOT is the tests' stand-in
-# for /, and nothing else's.
+# its program (a root's copy of pf_program, below), the hold on pf it keeps, the record that it
+# turned the Mac's IP forwarding on, its status and its log; Fusion's networking file, the host-only
+# network the VMs are on (vmnet1, "Private to my Mac", by default), whose DHCP's dhcpd.conf is beside
+# that file in the vmnet's folder, and the public DNS server the VMs' DNS goes to. BUILD_MOJO_PF_ROOT
+# is the tests' stand-in for /, and nothing else's.
 PF_ANCHOR=com.apple/build-mojo
 PF_LABEL=com.mojokata.build-mojo.mac.pf
 PF_ROOT=${BUILD_MOJO_PF_ROOT:-}
 PF_DIR="$PF_ROOT/Library/Application Support/build-mojo"
 PF_PROGRAM=$PF_DIR/pf.sh
 PF_TOKEN=$PF_DIR/token
+PF_FORWARDING=$PF_DIR/forwarding
 PF_PLIST=$PF_ROOT/Library/LaunchDaemons/$PF_LABEL.plist
 PF_STATUS=$PF_ROOT/var/run/build-mojo-pf.status
 PF_LOG=$PF_ROOT/var/log/build-mojo-pf.log
 NETWORKING=${BUILD_MOJO_FUSION_NETWORKING:-/Library/Preferences/VMware Fusion/networking}
+VNET=${BUILD_MOJO_FUSION_VNET:-vmnet1}
+DHCPD_CONF=$(dirname "$NETWORKING")/$VNET/dhcpd.conf
+VMNET_CLI=$FUSION_APP/Contents/Library/vmnet-cli
+DNS=${BUILD_MOJO_FUSION_DNS:-1.1.1.1}
 # ------------------------------------------------------------------------------------------------
 
 say() { echo "mac/runner.sh: $*" >&2; }
@@ -325,9 +356,23 @@ case $IDLE$JOB_LIMIT in
     *[!0-9]*) die "BUILD_MOJO_JIT_IDLE, BUILD_MOJO_JOB_LIMIT: minutes, not '$IDLE' and '$JOB_LIMIT'" ;;
 esac
 # (pf_program writes them into its program, in single quotes)
-case $PF_ROOT$NETWORKING in
-    *[!A-Za-z0-9\ ._/-]*) die "BUILD_MOJO_FUSION_NETWORKING: a path of letters, digits, spaces and ._/-, not '$NETWORKING'" ;;
+case $PF_ROOT$NETWORKING$FUSION_APP in
+    *[!A-Za-z0-9\ ._/-]*) die "BUILD_MOJO_FUSION_NETWORKING, BUILD_MOJO_FUSION_APP: paths of letters, digits, spaces and ._/-, not '$NETWORKING' and '$FUSION_APP'" ;;
 esac
+case $VNET in
+    vmnet[0-9] | vmnet[1-9][0-9] | vmnet[1-9][0-9][0-9]) ;;
+    *) die "BUILD_MOJO_FUSION_VNET: one of Fusion's networks, as vmnet1 (its host-only network), not '$VNET'" ;;
+esac
+# An IPv4 address, as four numbers of 0 to 255
+dotted_ok() {
+    case $1 in *[!0-9.]* | *..* | .* | *. | *.*.*.*.*) return 1 ;; *.*.*.*) ;; *) return 1 ;; esac
+    rest=$1
+    while [ -n "$rest" ]; do
+        [ "${rest%%.*}" -le 255 ] || return 1
+        case $rest in *.*) rest=${rest#*.} ;; *) rest= ;; esac
+    done
+}
+dotted_ok "$DNS" || die "BUILD_MOJO_FUSION_DNS: a public DNS server's IPv4 address, as 1.1.1.1, not '$DNS'"
 
 ACTION=setup FORCE=
 for arg in "$@"; do
@@ -450,26 +495,37 @@ tart_run() {
         --net-softnet-allow="$NET_ALLOW" --net-softnet-block="$(net_block)" "$1"
 }
 
-# --- Fusion's network: a pf anchor in Softnet's place (the network, above) -----------------------
+# --- Fusion's network: a pf anchor and the Mac's own NAT in Softnet's place (the network, above) -
 # The LaunchDaemon's program, as root runs it, its paths written in: with no argument (launchd's
-# run, at load and every 60 s), the anchor's rules made for Fusion's NAT network as it is now and
-# loaded if what pf has differs, pf enabled (by a hold of its own, its token kept), and the status
-# written; "expect", what that status should say now (anyone may run it); "rules", the rules;
-# "remove", the anchor emptied and the hold given back. The script checks the installed copy against
-# this text by its SHA-256, so no job, and no change to the script not installed again, changes it.
+# run, at load and every 60 s), the anchor's rules made for Fusion's host-only network and the Mac's
+# default route as they are now and loaded if what pf has differs, pf enabled (by a hold of its
+# own, its token kept), IP forwarding on (recorded, when it turned it on), Fusion's DHCP checked for
+# the VMs' route and DNS, and the status written; "expect", what that status should say now (anyone
+# may run it); "rules", the rules; "dhcp-ok", whether Fusion's DHCP has the route and DNS (anyone);
+# "dhcp", run by sudo from the script, the route and DNS written into Fusion's DHCP, which is then
+# restarted; "remove", forwarding off again if it turned it on, the anchor emptied, the hold given
+# back and Fusion's DHCP as it was. The script checks the installed copy against this text by its
+# SHA-256, so no job, and no change to the script not installed again, changes it.
 pf_program() {
     sed -e "s|@ANCHOR@|$PF_ANCHOR|g" -e "s|@NETWORKING@|$NETWORKING|g" -e "s|@STATUS@|$PF_STATUS|g" \
-        -e "s|@TOKEN@|$PF_TOKEN|g" -e "s|@LABEL@|$PF_LABEL|g" <<'PF_EOF'
+        -e "s|@TOKEN@|$PF_TOKEN|g" -e "s|@LABEL@|$PF_LABEL|g" -e "s|@VNET@|$VNET|g" \
+        -e "s|@DHCPD@|$DHCPD_CONF|g" -e "s|@VMNET_CLI@|$VMNET_CLI|g" -e "s|@DNS@|$DNS|g" \
+        -e "s|@FORWARDING@|$PF_FORWARDING|g" <<'PF_EOF'
 #!/bin/sh
 # Written by mac/runner.sh (github.com/MojoKata/build-mojo), run as root by its LaunchDaemon
 # @LABEL@: the pf anchor @ANCHOR@, which keeps VMware Fusion's VMs off the Mac's
-# local network and its own services (the network, in mac/runner.sh's header). mac/runner.sh
-# --remove takes it away.
+# local network and its own services and gives them the internet by the Mac's own NAT (the
+# network, in mac/runner.sh's header). mac/runner.sh --remove takes it away.
 set -u
 ANCHOR='@ANCHOR@'
 NETWORKING='@NETWORKING@'
+VNET='@VNET@'
+DHCPD='@DHCPD@'
+VMNET_CLI='@VMNET_CLI@'
+DNS='@DNS@'
 STATUS='@STATUS@'
 TOKEN='@TOKEN@'
+FORWARDING='@FORWARDING@'
 # What isn't the internet, which a VM may not reach: IANA's IPv4 ranges that aren't globally
 # reachable (as Softnet's default): "this network", 10/8, carrier-grade NAT (and Tailscale's), loopback,
 # link-local, 172.16/12, IETF and documentation ranges, 192.168/16, benchmarking (proxies' made-up
@@ -481,30 +537,52 @@ NUM='function num(s,   a, i, v) {
     for (i = 1; i <= 4; i++) { if (a[i] !~ /^[0-9]+$/ || a[i] + 0 > 255) return -1; v = v * 256 + a[i] }
     return v
 }'
+log() { echo "$(date '+%F %T'): $*"; }
 
-# Fusion's NAT network, vmnet8 (the .vmx's connectionType "nat"), from its networking file, as
-# "SUBNET/BITS GATEWAY": the gateway, its first address, is the Mac's side of it
-nat_net() {
-    [ -r "$NETWORKING" ] || return 1
-    awk "$NUM"'
-    function dot(v) { return sprintf("%d.%d.%d.%d", int(v / 16777216), int(v / 65536) % 256, int(v / 256) % 256, v % 256) }
-    NF >= 2 && $(NF - 1) == "VNET_8_NAT" { nat = $NF }
-    NF >= 2 && $(NF - 1) == "VNET_8_HOSTONLY_SUBNET" { net = $NF }
-    NF >= 2 && $(NF - 1) == "VNET_8_HOSTONLY_NETMASK" { mask = $NF }
-    END {
-        n = num(net); m = num(mask)
-        if (nat != "yes" || n < 0 || m < 0) exit 1
-        size = 4294967296 - m
-        for (b = 0; 2 ^ b < size; b++) ;
-        if (2 ^ b != size || b < 2 || b > 24 || n % size != 0) exit 1
-        print dot(n) "/" (32 - b), dot(n + 1)
-    }' "$NETWORKING"
+# Fusion's host-only network VNET, from its networking file: NET (SUBNET/BITS), MAC (its first
+# address, the Mac's side of it) and MASK; fails, WHY saying why. Not a NAT network: there VMware's
+# vmnet-natd, not the Mac's kernel, carries the VMs' traffic, which pf then never sees.
+host_net() {
+    if [ ! -r "$NETWORKING" ]; then WHY="no Fusion networking file, $NETWORKING: open VMware Fusion once"; return 1; fi
+    if n=$(awk -v p="VNET_${VNET#vmnet}_" "$NUM"'
+        function dot(v) { return sprintf("%d.%d.%d.%d", int(v / 16777216), int(v / 65536) % 256, int(v / 256) % 256, v % 256) }
+        NF >= 2 && $(NF - 1) == p "NAT" { nat = $NF }
+        NF >= 2 && $(NF - 1) == p "DHCP" { dhcp = $NF }
+        NF >= 2 && $(NF - 1) == p "HOSTONLY_SUBNET" { net = $NF }
+        NF >= 2 && $(NF - 1) == p "HOSTONLY_NETMASK" { mask = $NF }
+        END {
+            if (nat == "yes") { print "nat"; exit 1 }
+            n = num(net); m = num(mask)
+            if (n < 0 || m < 0) { print "none"; exit 1 }
+            if (dhcp != "yes") { print "dhcp"; exit 1 }
+            size = 4294967296 - m
+            for (b = 0; 2 ^ b < size; b++) ;
+            if (2 ^ b != size || b < 2 || b > 24 || n % size != 0) { print "none"; exit 1 }
+            print dot(n) "/" (32 - b), dot(n + 1), mask
+        }' "$NETWORKING"); then
+        set -- $n
+        NET=$1 MAC=$2 MASK=$3
+        return 0
+    fi
+    case $n in
+        nat) WHY="$VNET is a NAT network in Fusion's networking file, $NETWORKING: VMware's vmnet-natd carries its VMs' traffic, which pf can't filter (BUILD_MOJO_FUSION_VNET names a host-only one)" ;;
+        dhcp) WHY="$VNET has no DHCP in Fusion's networking file, $NETWORKING, which the VMs get their addresses from: Fusion's Settings > Network, its DHCP on" ;;
+        *) WHY="no host-only network $VNET (VNET_${VNET#vmnet}_HOSTONLY_SUBNET and _NETMASK) in Fusion's networking file, $NETWORKING" ;;
+    esac
+    return 1
 }
 
-# The interfaces with the address GATEWAY: vmnet's bridge for the NAT network, whose name differs
-# from Mac to Mac (bridge101 on the owner's, Dec 24), and which may be there only while a VM runs
-nat_ifs() {
+# The interfaces with the address GATEWAY: the bridge vmnet makes for the network, whose name
+# differs from Mac to Mac, and which may be there only while a VM runs
+net_ifs() {
     ifconfig | awk -v gw="$1" '/^[^ \t]/ { i = $1; sub(/:$/, "", i) } $1 == "inet" && $2 == gw { print i }'
+}
+
+# The interface of the Mac's default route (Wi-Fi, Ethernet, a VPN's), which the VMs' NAT goes out
+# on, or none
+ext_if() {
+    e=$(route -n get default 2>/dev/null | awk '$1 == "interface:" { print $2; exit }')
+    case $e in '' | *[!A-Za-z0-9]*) echo none ;; *) echo "$e" ;; esac
 }
 
 # The Mac's own addresses that aren't in NOT_INTERNET, which the rules block too
@@ -520,30 +598,37 @@ own() {
     }'
 }
 
-# The network now: NET, MAC (the gateway), IFACE (none while there's no interface with the gateway),
-# OWN; fails, WHY saying why, when it can't be told
+# The network now: NET, MAC (the gateway), MASK, IFACE (none while there's no interface with the
+# gateway), EXT (the default route's interface, or none), OWN; fails, WHY saying why, when it can't
+# be told
 now_net() {
-    if ! n=$(nat_net); then
-        WHY="no NAT network (VNET_8) in Fusion's networking file, $NETWORKING"
-        return 1
-    fi
-    NET=${n% *} MAC=${n#* }
-    i=$(nat_ifs "$MAC" | tr '\n' ' ')
+    host_net || return 1
+    i=$(net_ifs "$MAC" | tr '\n' ' ')
     case $i in
         '') IFACE=none ;;
-        *' '?*) WHY="more than one interface has $MAC, the NAT network's gateway: $i"; return 1 ;;
+        *' '?*) WHY="more than one interface has $MAC, the gateway of Fusion's $VNET: $i"; return 1 ;;
         *) IFACE=${i% } ;;
     esac
+    EXT=$(ext_if)
+    if [ "$EXT" != none ] && [ "$EXT" = "$IFACE" ]; then WHY="the Mac's default route is on $EXT, Fusion's $VNET itself"; return 1; fi
     OWN=$(own | tr '\n' ' ')
 }
 
-# The rules, for the network now_net found. pf's state lets back what the Mac starts (its SSH into
-# a VM), and only that, as each VM's own packets are matched by the rules, in on the bridge.
+# The rules, for the network now_net found: translation first, as pf requires, then the filter.
+# Every packet of a VM's enters the Mac's kernel on the bridge and is routed (no VMware NAT), so
+# the filter sees each one, in on the bridge, before it's forwarded; pf's state lets back what the
+# Mac starts (its SSH into a VM) and the replies to what the rules pass.
 rules() {
     macs=$MAC
     for a in $OWN; do macs="$macs, $a"; done
     not=$(echo "$NOT_INTERNET" | sed 's/ /, /g')
-    echo "# $ANCHOR, by mac/runner.sh: VMware Fusion's NAT network $NET, the Mac's side $MAC, on $IFACE"
+    echo "# $ANCHOR, by mac/runner.sh: VMware Fusion's host-only network $VNET, $NET, the Mac's side $MAC, on $IFACE; its NAT on $EXT"
+    if [ "$EXT" != none ]; then
+        echo "# The VMs' internet: the Mac's own NAT, out of its default route's interface"
+        echo "nat on $EXT inet from $NET to any -> ($EXT)"
+    fi
+    echo "# DNS, which Fusion's DHCP has the VMs ask of the Mac's side: answered by $DNS, through the NAT"
+    echo "rdr on ! lo0 inet proto { udp, tcp } from $NET to $MAC port 53 -> $DNS port 53"
     echo "# What the Mac starts to the VMs (its SSH), and its replies, by its state; nothing else to them"
     echo "pass out quick on ! lo0 inet from $MAC to $NET keep state"
     echo "block return out quick on ! lo0 inet from ! $MAC to $NET"
@@ -557,25 +642,94 @@ rules() {
         echo "# Nothing else from an address that isn't a VM's"
         echo "block drop in quick on $IFACE inet from ! $NET to any"
     fi
-    echo "# DNS to the Mac's side, which answers for the VMs; nothing else to the Mac's own addresses,"
-    echo "# nor to what isn't the internet"
-    echo "pass in quick on ! lo0 inet proto { udp, tcp } from $NET to $MAC port 53 keep state"
+    if [ "$EXT" != none ]; then
+        echo "# Nothing from the VMs' addresses from outside, so the NAT is theirs alone"
+        echo "block drop in quick on $EXT inet from $NET to any"
+    fi
+    echo "# Nothing else to the Mac's own addresses (its side of the network too), nor to what isn't"
+    echo "# the internet"
     echo "block return in quick on ! lo0 inet from $NET to { $macs }"
     echo "block return in quick on ! lo0 inet from $NET to { $not }"
-    echo "# The rest, the internet, which vmnet's NAT carries"
+    echo "# The rest, the internet, which the NAT carries"
     echo "pass in quick on ! lo0 inet from $NET to any keep state"
 }
 
 sha() { shasum -a 256 | cut -d' ' -f1; }
 field() { sed -n "s/^$1 //p" "$STATUS" 2>/dev/null; }
 
+# Fusion's DHCP for VNET, given what it doesn't give a host-only network's VMs: a route, and DNS
+# (the Mac's side, which pf sends on to DNS), by a block of the program's own in its dhcpd.conf.
+# That file may be changed outside its "DO NOT MODIFY SECTION", which Fusion writes again from its
+# networking file, keeping the rest, as its own comments say. The block goes before that section,
+# at the top level, where the subnet's own options leave it in effect: a host-only subnet's name the
+# Mac's side for DNS, as the block does, and give no route. ISC's vmnet-dhcpd reads it only as it
+# starts.
+DHCP_BEGIN='# build-mojo: begin'
+DHCP_END='# build-mojo: end'
+DHCP_SECTION='Start of "DO NOT MODIFY SECTION"'
+dhcp_block() {
+    echo "$DHCP_BEGIN. Written by mac/runner.sh (github.com/MojoKata/build-mojo), whose LaunchDaemon"
+    echo "# @LABEL@ NATs the VMs and answers their DNS at the Mac's side; its --remove"
+    echo "# takes it out."
+    echo "option routers $MAC;"
+    echo "option domain-name-servers $MAC;"
+    echo "$DHCP_END"
+}
+# dhcpd.conf without the block
+dhcp_without() {
+    awk -v b="$DHCP_BEGIN" -v e="$DHCP_END" 'index($0, b) == 1 { skip = 1 } !skip { print } skip && $0 == e { skip = 0 }' "$DHCPD"
+}
+# Whether Fusion's own section of dhcpd.conf is as the block needs it: for the subnet host_net
+# found, with no route or DNS of its own but the Mac's side; else WHY says why
+dhcp_fusion_ok() {
+    if [ ! -r "$DHCPD" ]; then WHY="no $DHCPD, Fusion's DHCP for $VNET: open VMware Fusion once"; return 1; fi
+    if s=$(awk -v s="$DHCP_SECTION" -v net="${NET%/*}" -v mask="$MASK" -v gw="$MAC" '
+        index($0, s) { sec = 1; seen = 1; next }
+        /End of "DO NOT MODIFY SECTION"/ { sec = 0; next }
+        !sec { next }
+        $1 == "subnet" { blk = "subnet"; if ($2 == net && $4 == mask) mine = 1; else other = other " " $2 "/" $4; next }
+        $1 == "host" { blk = "host"; next }
+        $1 == "}" { blk = ""; next }
+        blk == "subnet" && $1 == "option" && ($2 == "routers" || $2 == "domain-name-servers") {
+            v = $0; sub(/^[ \t]*option[ \t]+[a-z-]+[ \t]+/, "", v); sub(/[ \t]*;.*$/, "", v)
+            if (v != gw) bad = bad " " $2 " " v
+        }
+        END {
+            if (!seen) { print "it has no DO NOT MODIFY SECTION, as Fusion writes it"; exit 1 }
+            if (!mine) { print "its subnet is" other ", not " net "/" mask; exit 1 }
+            if (bad != "") { print "its subnet has option" bad ", not the Mac side " gw; exit 1 }
+        }' "$DHCPD"); then
+        return 0
+    fi
+    WHY="Fusion's DHCP for $VNET, $DHCPD: $s"
+    return 1
+}
+# dhcpd.conf as it should be: as it is, with the block once, before Fusion's section
+dhcp_text() {
+    dhcp_without | awk -v s="$DHCP_SECTION" 'index($0, s) { stop = 1 } !stop { print }'
+    dhcp_block
+    dhcp_without | awk -v s="$DHCP_SECTION" 'index($0, s) { go = 1 } go { print }'
+}
+dhcp_in() { dhcp_text | cmp -s - "$DHCPD"; }
+# Fusion's networking stopped and started again, as Fusion's own vmnet-cli does it, so its DHCP
+# reads dhcpd.conf (run from the script's sudo, not by launchd: the Mac's own password says when)
+vmnet_restart() {
+    [ -x "$VMNET_CLI" ] || { echo "no $VMNET_CLI, Fusion's" >&2; return 1; }
+    "$VMNET_CLI" --stop >/dev/null 2>&1
+    "$VMNET_CLI" --start >/dev/null 2>&1 || { echo "$VMNET_CLI --start failed" >&2; return 1; }
+}
+
 # The status, from KEY VALUE lines on stdin, written whole
 status() {
     cat > "$STATUS.new" && mv "$STATUS.new" "$STATUS"
 }
-# A failure: the status says it (and so the loop runs no job), and the log, when it's new
+# A failure: IP forwarding off again if this turned it on (so nothing is routed while the rules
+# may not hold), the status says it (and so the loop runs no job), and the log, when it's new
 fail() {
-    if [ "$(field error)" != "$1" ]; then echo "$(date '+%F %T'): $1"; fi
+    if [ -f "$FORWARDING" ] && [ "$(sysctl -n net.inet.ip.forwarding 2>/dev/null)" = 1 ]; then
+        sysctl -w net.inet.ip.forwarding=0 >/dev/null 2>&1 && log "IP forwarding off, until this works again"
+    fi
+    if [ "$(field error)" != "$1" ]; then log "$1"; fi
     printf 'time %s\nerror %s\n' "$(date +%s)" "$1" | status
     exit 1
 }
@@ -586,34 +740,68 @@ apply() {
     r=$(rules)
     sum=$(printf '%s\n' "$r" | sha)
     shown=$(pfctl -a "$ANCHOR" -s rules 2>/dev/null | sha)
-    if [ "$sum" != "$(field rules)" ] || [ "$shown" != "$(field shown)" ]; then
+    shownat=$(pfctl -a "$ANCHOR" -s nat 2>/dev/null | sha)
+    if [ "$sum" != "$(field rules)" ] || [ "$shown" != "$(field shown)" ] || [ "$shownat" != "$(field shownat)" ]; then
         out=$(printf '%s\n' "$r" | pfctl -a "$ANCHOR" -f - 2>&1) || fail "pfctl didn't load the rules: $(echo "$out" | tr '\n' ' ')"
         shown=$(pfctl -a "$ANCHOR" -s rules 2>/dev/null | sha)
-        echo "$(date '+%F %T'): loaded, for $NET on $IFACE: $sum"
+        shownat=$(pfctl -a "$ANCHOR" -s nat 2>/dev/null | sha)
+        log "loaded, for $VNET $NET on $IFACE, its NAT on $EXT: $sum"
     fi
+    # the anchor's translation takes effect only under the main ruleset's nat-anchor and rdr-anchor
+    # "com.apple/*", which macOS's /etc/pf.conf has, as its anchor "com.apple/*"
+    main=$(pfctl -s nat 2>/dev/null)
+    for a in nat-anchor rdr-anchor; do
+        printf '%s\n' "$main" | awk -v a="$a" '$1 == a && $2 == "\"com.apple/*\"" { found = 1 } END { exit !found }' ||
+            fail "pf's main ruleset has no $a \"com.apple/*\", which macOS's /etc/pf.conf has, so the VMs' NAT can't take effect: was it loaded from another file? (sudo pfctl -s nat)"
+    done
     # a hold of its own on pf, so it stays enabled when others give theirs back
     if [ ! -s "$TOKEN" ] || ! pfctl -s info 2>/dev/null | grep -q '^Status: Enabled'; then
         t=$(pfctl -E 2>&1 | sed -n 's/^Token : *//p')
         [ -n "$t" ] || fail "pfctl -E gave no token"
         echo "$t" > "$TOKEN"
-        echo "$(date '+%F %T'): pf enabled, its token $t"
+        log "pf enabled, its token $t"
     fi
     pfctl -s info 2>/dev/null | grep -q '^Status: Enabled' || fail "pf isn't enabled, after pfctl -E"
-    printf 'time %s\ninterface %s\nsubnet %s\ngateway %s\nrules %s\nshown %s\npf enabled\n' \
-        "$(date +%s)" "$IFACE" "$NET" "$MAC" "$sum" "$shown" | status
+    # the VMs' packets routed, now that the rules are in place: recorded when this turned it on, so
+    # --remove turns it off again
+    f=$(sysctl -n net.inet.ip.forwarding 2>/dev/null)
+    if [ "$f" != 1 ]; then
+        sysctl -w net.inet.ip.forwarding=1 >/dev/null 2>&1 || fail "sysctl didn't turn IP forwarding on"
+        [ -f "$FORWARDING" ] || log "IP forwarding was ${f:-unknown}, now on" > "$FORWARDING"
+        log "IP forwarding on"
+    fi
+    [ "$(sysctl -n net.inet.ip.forwarding 2>/dev/null)" = 1 ] || fail "IP forwarding isn't on, after sysctl -w net.inet.ip.forwarding=1"
+    dhcp_fusion_ok || fail "$WHY"
+    dhcp_in || fail "Fusion's DHCP for $VNET doesn't give the VMs their route and DNS ($DHCPD has no block of build-mojo's for $MAC; did Fusion write it again?): mac/runner.sh puts it back (sudo)"
+    printf 'time %s\nvnet %s\ninterface %s\nsubnet %s\ngateway %s\nnat %s\nrules %s\nshown %s\nshownat %s\npf enabled\nforwarding on\ndhcp ok\n' \
+        "$(date +%s)" "$VNET" "$IFACE" "$NET" "$MAC" "$EXT" "$sum" "$shown" "$shownat" | status
 }
 
 case ${1:-} in
     '') apply ;;
     expect)
         now_net || { echo "$WHY"; exit 1; }
-        printf 'interface %s\nsubnet %s\ngateway %s\nrules %s\n' "$IFACE" "$NET" "$MAC" "$(rules | sha)" ;;
+        printf 'interface %s\nsubnet %s\ngateway %s\nnat %s\nrules %s\n' "$IFACE" "$NET" "$MAC" "$EXT" "$(rules | sha)" ;;
     rules) now_net || { echo "$WHY" >&2; exit 1; }; rules ;;
+    dhcp-ok) host_net && dhcp_fusion_ok && dhcp_in ;;
+    dhcp)
+        host_net || { echo "$WHY" >&2; exit 1; }
+        dhcp_fusion_ok || { echo "$WHY" >&2; exit 1; }
+        dhcp_in && exit 0
+        umask 022
+        { dhcp_text > "$DHCPD.build-mojo" && mv "$DHCPD.build-mojo" "$DHCPD"; } || { rm -f "$DHCPD.build-mojo"; exit 1; }
+        echo "$DHCPD: the VMs' route and DNS, $MAC, written in; Fusion's networking restarted (vmnet-cli), for its DHCP to read it" >&2
+        vmnet_restart ;;
     remove)
+        if [ -f "$FORWARDING" ]; then sysctl -w net.inet.ip.forwarding=0 >/dev/null 2>&1; fi
         pfctl -a "$ANCHOR" -F all 2>/dev/null
         if [ -s "$TOKEN" ]; then pfctl -X "$(cat "$TOKEN")" 2>/dev/null; fi
-        rm -f "$TOKEN" "$STATUS" "$STATUS.new" ;;
-    *) echo "$0: [expect | rules | remove]" >&2; exit 2 ;;
+        if [ -f "$DHCPD" ] && grep -q "^$DHCP_BEGIN" "$DHCPD"; then
+            { dhcp_without > "$DHCPD.build-mojo" && mv "$DHCPD.build-mojo" "$DHCPD"; } || rm -f "$DHCPD.build-mojo"
+            vmnet_restart
+        fi
+        rm -f "$TOKEN" "$FORWARDING" "$STATUS" "$STATUS.new" ;;
+    *) echo "$0: [expect | rules | dhcp-ok | dhcp | remove]" >&2; exit 2 ;;
 esac
 PF_EOF
 }
@@ -654,15 +842,18 @@ pf_installed() {
 # KEY's value in the text TEXT of KEY VALUE lines
 kv() { printf '%s\n' "$2" | sed -n "s/^$1 //p"; }
 
-# Whether pf keeps Fusion's VMs off the Mac's network now: the LaunchDaemon installed, and its
-# status under 3 minutes old, with no error, pf enabled, for the network as Fusion has it now (its
-# subnet, the interface with its gateway, or none while there's none) and with the rules' SHA-256
-# this script makes for it. Else PF_PROBLEM says why, and PF_SOON is set when the LaunchDaemon is
-# to catch up within a minute (the network changed: vmnet makes and deletes its bridge as VMs start
-# and stop). PF_IF, PF_NET and PF_GW are the network's.
-PF_PROBLEM='' PF_SOON='' PF_IF='' PF_NET='' PF_GW='' PF_AT=''
+# Whether pf keeps Fusion's VMs off the Mac's network now, and the Mac's NAT carries them to the
+# internet: the LaunchDaemon installed, and its status under 3 minutes old, with no error, pf
+# enabled, IP forwarding on, Fusion's DHCP giving the VMs their route and DNS, for the network as
+# Fusion and the Mac have it now (the host-only network's subnet, the interface with its gateway, or
+# none while there's none, and the default route's interface the NAT goes out on) and with the
+# rules' SHA-256 this script makes for it; and the Mac with a default route, for the NAT. Else
+# PF_PROBLEM says why, and PF_SOON is set when the LaunchDaemon is to catch up within a minute (the
+# network changed: vmnet makes and deletes its bridge as VMs start and stop, and the default route
+# moves between Wi-Fi and Ethernet). PF_IF, PF_NET, PF_GW and PF_EXT are the network's.
+PF_PROBLEM='' PF_SOON='' PF_IF='' PF_NET='' PF_GW='' PF_EXT='' PF_AT=''
 pf_isolated() {
-    PF_PROBLEM='' PF_SOON='' PF_IF='' PF_NET='' PF_GW='' PF_AT=''
+    PF_PROBLEM='' PF_SOON='' PF_IF='' PF_NET='' PF_GW='' PF_EXT='' PF_AT=''
     if ! pf_installed; then
         PF_PROBLEM="its pf LaunchDaemon, $PF_LABEL, isn't installed as this script installs it ($PF_PLIST, $PF_PROGRAM, root's, in folders only root can change): mac/runner.sh installs it (sudo, once)"
         return 1
@@ -684,19 +875,26 @@ pf_isolated() {
         return 1
     fi
     if [ "$(kv pf "$st")" != enabled ]; then PF_PROBLEM="$PF_LABEL doesn't say pf is enabled"; return 1; fi
+    if [ "$(kv forwarding "$st")" != on ]; then PF_PROBLEM="$PF_LABEL doesn't say IP forwarding is on, which the VMs' NAT needs (sysctl net.inet.ip.forwarding)"; return 1; fi
+    if [ "$(kv dhcp "$st")" != ok ]; then PF_PROBLEM="$PF_LABEL doesn't say Fusion's DHCP gives the VMs their route and DNS ($DHCPD_CONF)"; return 1; fi
     if ! want=$(pf_program | sh -s expect); then PF_PROBLEM=$want; return 1; fi
-    for k in subnet interface rules; do
+    for k in subnet interface nat rules; do
         [ "$(kv "$k" "$st")" = "$(kv "$k" "$want")" ] && continue
         case $k in
-            subnet) PF_PROBLEM="$PF_LABEL's rules are for $(kv subnet "$st"), and Fusion's NAT network is $(kv subnet "$want") now" ;;
-            interface) PF_PROBLEM="$PF_LABEL's rules are on $(kv interface "$st"), and Fusion's NAT network is on $(kv interface "$want") now" ;;
+            subnet) PF_PROBLEM="$PF_LABEL's rules are for $(kv subnet "$st"), and Fusion's $VNET is $(kv subnet "$want") now" ;;
+            interface) PF_PROBLEM="$PF_LABEL's rules are on $(kv interface "$st"), and Fusion's $VNET is on $(kv interface "$want") now" ;;
+            nat) PF_PROBLEM="$PF_LABEL's NAT is on $(kv nat "$st"), and the Mac's default route is on $(kv nat "$want") now" ;;
             rules) PF_PROBLEM="the rules $PF_LABEL loaded aren't the ones this script makes for the network now" ;;
         esac
-        PF_PROBLEM="$PF_PROBLEM (it loads them again within a minute; sudo pfctl -a $PF_ANCHOR -s rules shows what pf has)"
+        PF_PROBLEM="$PF_PROBLEM (it loads them again within a minute; sudo pfctl -a $PF_ANCHOR -s rules, and -s nat, show what pf has)"
         PF_SOON=1
         return 1
     done
-    PF_IF=$(kv interface "$want") PF_NET=$(kv subnet "$want") PF_GW=$(kv gateway "$want") PF_AT=$t
+    if [ "$(kv nat "$want")" = none ]; then
+        PF_PROBLEM="the Mac has no default route, so no NAT carries the VMs to the internet (route -n get default)"
+        return 1
+    fi
+    PF_IF=$(kv interface "$want") PF_NET=$(kv subnet "$want") PF_GW=$(kv gateway "$want") PF_EXT=$(kv nat "$want") PF_AT=$t
 }
 
 # isolated_within SECONDS: isolated, or on Fusion within SECONDS while its LaunchDaemon catches up
@@ -708,14 +906,14 @@ isolated_within() {
     done
 }
 
-# pf_wait SECONDS: pf_isolated with the NAT network's interface there, as it is while a clone runs,
-# within SECONDS, while the LaunchDaemon catches up with the bridge vmnet made for the clone
+# pf_wait SECONDS: pf_isolated with the host-only network's interface there, as it is while a clone
+# runs, within SECONDS, while the LaunchDaemon catches up with the bridge vmnet made for the clone
 pf_wait() {
     deadline=$(($(now) + $1))
     while :; do
         if pf_isolated; then
             [ "$PF_IF" = none ] || return 0
-            PF_PROBLEM="no interface has $PF_GW, Fusion's NAT network's gateway, while a clone runs: is the clone on Fusion's NAT?"
+            PF_PROBLEM="no interface has $PF_GW, the gateway of Fusion's $VNET, while a clone runs: is the clone on $VNET?"
         elif [ -z "$PF_SOON" ]; then
             return 1
         fi
@@ -724,11 +922,36 @@ pf_wait() {
     done
 }
 
-# The LaunchDaemon installed (step 2, on Intel): its program and plist root's, then loaded, which
-# runs it at once. sudo asks for your password for it, once, and again when the script changes it.
+# The LaunchDaemon's first status, within 30 seconds of its start
+pf_first_status() {
+    deadline=$(($(now) + 30))
+    until [ -f "$PF_STATUS" ] && [ "$(sed -n 's/^time //p' "$PF_STATUS")" -ge $((deadline - 30)) ] 2>/dev/null; do
+        [ "$(now)" -lt "$deadline" ] || { say "$PF_LABEL has written no status in 30 seconds (its log: $PF_LOG)"; return 0; }
+        sleep 1
+    done
+}
+
+# The VMs' route and DNS in Fusion's DHCP for the network (the program's "dhcp"), by sudo, from the
+# root's copy of the program: Fusion's networking restarted for its DHCP to read them
+pf_dhcp() {
+    say "Fusion's DHCP for $VNET, the VMs' route and DNS ($DHCPD_CONF), then Fusion's networking restarted (vmnet-cli): sudo asks for your password"
+    sudo sh "$PF_PROGRAM" dhcp || die "Fusion's DHCP for $VNET couldn't be given the VMs' route and DNS (above)"
+}
+
+# The LaunchDaemon installed (step 2, on Intel): its program and plist root's, Fusion's DHCP given
+# the VMs' route and DNS, then loaded, which runs it at once. sudo asks for your password for it,
+# once, and again when the script changes it or Fusion writes its DHCP's file again.
 install_pf() {
-    pf_installed && return
-    say "the pf anchor $PF_ANCHOR, which keeps Fusion's VMs off your network, and its LaunchDaemon $PF_LABEL, root's (it runs pfctl): sudo asks for your password"
+    if pf_installed; then
+        pf_program | sh -s dhcp-ok 2>/dev/null && return
+        pf_dhcp
+        # run again at once; loaded first, if a failed install never loaded it
+        sudo launchctl kickstart -k "system/$PF_LABEL" 2>/dev/null || sudo launchctl bootstrap system "$PF_PLIST" ||
+            die "launchctl didn't start $PF_LABEL (above)"
+        pf_first_status
+        return
+    fi
+    say "the pf anchor $PF_ANCHOR, which keeps Fusion's VMs off your network and NATs them to the internet, and its LaunchDaemon $PF_LABEL, root's (it runs pfctl and sysctl): sudo asks for your password"
     x=$STATE/pf.x
     rm -rf "${x:?}"
     mkdir -p "$x"
@@ -740,20 +963,18 @@ install_pf() {
     sudo install -o root -g wheel -m 644 "$x/pf.plist" "$PF_PLIST"
     rm -rf "${x:?}"
     pf_installed || die "$PF_PLIST or $PF_PROGRAM isn't root's and this script's after its install"
+    pf_dhcp
     sudo launchctl bootstrap system "$PF_PLIST" || die "launchctl didn't load $PF_PLIST (above)"
     # its first status, at once (RunAtLoad)
-    deadline=$(($(now) + 30))
-    until [ -f "$PF_STATUS" ] && [ "$(sed -n 's/^time //p' "$PF_STATUS")" -ge $((deadline - 30)) ] 2>/dev/null; do
-        [ "$(now)" -lt "$deadline" ] || { say "$PF_LABEL has written no status in 30 seconds (its log: $PF_LOG)"; return 0; }
-        sleep 1
-    done
+    pf_first_status
 }
 
-# --remove's: the LaunchDaemon unloaded, the anchor emptied and pf's hold given back (by this
-# script's copy of the program), then its program, plist, status and log deleted
+# --remove's: the LaunchDaemon unloaded; IP forwarding off if it turned it on, the anchor emptied,
+# pf's hold given back and Fusion's DHCP as it was (by this script's copy of the program); then its
+# program, plist, status and log deleted
 remove_pf() {
     [ -e "$PF_PLIST" ] || [ -e "$PF_DIR" ] || [ -e "$PF_STATUS" ] || return 0
-    say "the pf anchor $PF_ANCHOR and its LaunchDaemon $PF_LABEL: sudo asks for your password"
+    say "the pf anchor $PF_ANCHOR, the VMs' NAT and its LaunchDaemon $PF_LABEL: sudo asks for your password"
     sudo launchctl bootout "system/$PF_LABEL" 2>/dev/null || true
     pf_program | sudo sh -s remove
     sudo rm -f "$PF_PLIST" "$PF_STATUS" "$PF_LOG"
@@ -764,9 +985,11 @@ remove_pf() {
 if_addr() { ifconfig | awk -v want="$1" '/^[^ \t]/ { i = $1; sub(/:$/, "", i) } i == want && $1 == "inet" { print $2; exit }'; }
 dotted() { case $1 in *[!0-9.]* | '' | *..* | .* | *.) return 1 ;; *.*.*.*) return 0 ;; *) return 1 ;; esac; }
 
-# What a clone must not reach, "HOST PORT WHAT" a line: the Mac at its side of Fusion's network
-# (PF_GW) and at its own address on the local network, on SSH's port and on the first other port it
-# listens on for any address, and the local network's router, on DNS's and HTTP's
+# What a clone must not reach, and must, "WANT HOST PORT WHAT" a line, WANT refused or connected:
+# not the Mac at its side of Fusion's network (PF_GW) nor at its own address on the local network,
+# on SSH's port and on the first other port it listens on for any address (DNS's goes on to the DNS
+# server), nor the local network's router, on DNS's and HTTP's; and the internet, by GitHub's API,
+# which only the Mac's NAT, its forwarding, and the route and DNS from Fusion's DHCP carry it to
 net_targets() {
     port=$(netstat -an -p tcp 2>/dev/null | awk '$NF == "LISTEN" && $4 ~ /^\*\.[0-9]+$/ { p = substr($4, 3); if (p != 22 && p != 53) print p }' | sort -n | head -n 1)
     lanif=$(route -n get default 2>/dev/null | awk '$1 == "interface:" { print $2 }')
@@ -774,31 +997,35 @@ net_targets() {
     lan=
     if [ -n "$lanif" ]; then lan=$(if_addr "$lanif"); fi
     for p in 22 $port; do
-        echo "$PF_GW $p the Mac, at its side of Fusion's network,"
-        if dotted "$lan"; then echo "$lan $p the Mac, at its address on $lanif,"; fi
+        echo "refused $PF_GW $p the Mac, at its side of Fusion's network,"
+        if dotted "$lan"; then echo "refused $lan $p the Mac, at its address on $lanif,"; fi
     done
     if dotted "$router"; then
-        for p in 53 80; do echo "$router $p the local network's router,"; done
+        for p in 53 80; do echo "refused $router $p the local network's router,"; done
     fi
+    echo "connected api.github.com 443 the internet, GitHub's API,"
 }
 
-# Whether a clone at IP can't reach what net_targets names, from inside it (nc, 5 seconds each): an
-# ok line for each it can't, FAIL for each it can; when PROBING, whether the Mac itself reaches it
+# Whether a clone at IP can't reach what net_targets says it mustn't, and reaches what it must, from
+# inside it (nc, 5 seconds each, a host name by the clone's DNS): an ok line for each as it should
+# be, FAIL for each that isn't; when PROBING, whether the Mac itself reaches what the clone mustn't
 net_checks() {
     targets=$(net_targets)
     out=$(printf '%s\n' "$targets" | awk 'BEGIN { print "# build-mojo-net-checks"
             print "check() { if nc -z -G 5 -w 5 \"$1\" \"$2\" < /dev/null > /dev/null 2>&1; then echo \"connected $1 $2\"; else echo \"refused $1 $2\"; fi; }" }
-            { print "check " $1 " " $2 }' | vm_ssh 'sh -s' 2>/dev/null) || true
+            { print "check " $2 " " $3 }' | vm_ssh 'sh -s' 2>/dev/null) || true
     bad=0
-    while read -r h p what; do
+    while read -r want h p what; do
         [ -n "$h" ] || continue
         mac=
-        if [ -n "${PROBING:-}" ]; then
+        if [ -n "${PROBING:-}" ] && [ "$want" = refused ]; then
             if nc -z -G 5 -w 5 "$h" "$p" < /dev/null > /dev/null 2>&1; then mac=" (the Mac itself reaches it)"; else mac=" (nothing answers the Mac there either: a weak check)"; fi
         fi
-        case $(printf '%s\n' "$out" | grep -xF -e "connected $h $p" -e "refused $h $p") in
-            "refused $h $p") echo "ok    the network: the clone can't reach $what $h port $p$mac" ;;
-            "connected $h $p") echo "FAIL  the network: the clone reaches $what $h port $p: pf doesn't keep it off (sudo pfctl -a $PF_ANCHOR -s rules; sudo pfctl -s rules)"; bad=1 ;;
+        case $want/$(printf '%s\n' "$out" | grep -xF -e "connected $h $p" -e "refused $h $p") in
+            "refused/refused $h $p") echo "ok    the network: the clone can't reach $what $h port $p$mac" ;;
+            "refused/connected $h $p") echo "FAIL  the network: the clone reaches $what $h port $p: pf doesn't keep it off (sudo pfctl -a $PF_ANCHOR -s rules; sudo pfctl -s rules)"; bad=1 ;;
+            "connected/connected $h $p") echo "ok    the network: the clone reaches $what $h port $p, through the Mac's NAT" ;;
+            "connected/refused $h $p") echo "FAIL  the network: the clone doesn't reach $what $h port $p: the Mac's NAT doesn't carry it (sudo pfctl -a $PF_ANCHOR -s nat; sysctl net.inet.ip.forwarding; in the clone, route -n get default and scutil --dns, from Fusion's DHCP, $DHCPD_CONF)"; bad=1 ;;
             *) echo "FAIL  the network: the check of $what $h port $p didn't run in the clone"; bad=1 ;;
         esac
     done <<EOF
@@ -828,10 +1055,33 @@ not_isolated() {
 # --- the VMs, by the tool: Tart's by name, Fusion's by their .vmx, named for the VM ------------
 vmx() { echo "$FUSION_VMS/$1.vmwarevm/$1.vmx"; }
 fusion() { "$VMRUN" -T fusion "$@"; }
-# vmx_set FILE KEY VALUE: KEY = "VALUE" in the .vmx FILE, in place of what it had (not while it runs)
+# vmx_set FILE KEY VALUE: KEY = "VALUE" in the .vmx FILE, in place of what it had (not while it
+# runs); vmx_unset FILE KEY: no KEY; vmx_get FILE KEY: its value. Keys in any case, as Fusion
+# reads them
+vmx_unset() {
+    awk -v k="$2 =" 'tolower(substr($0, 1, length(k))) != tolower(k)' "$1" > "$1.new" && mv "$1.new" "$1"
+}
 vmx_set() {
-    awk -v k="$2 =" 'index($0, k) != 1' "$1" > "$1.new" && printf '%s = "%s"\n' "$2" "$3" >> "$1.new" &&
-        mv "$1.new" "$1"
+    vmx_unset "$1" "$2" && printf '%s = "%s"\n' "$2" "$3" >> "$1"
+}
+vmx_get() {
+    awk -v k="$2 =" 'tolower(substr($0, 1, length(k))) == tolower(k) { v = substr($0, length(k) + 1); sub(/^[ \t]*"/, "", v); sub(/"[ \t]*$/, "", v) } END { print v }' "$1" 2>/dev/null
+}
+# The VM's network adapter on Fusion's host-only network VNET (the network, above), as Fusion's own
+# settings write it: "hostonly" for vmnet1 ("Private to my Mac"), "custom" and the vmnet for another
+vmx_net() {
+    if [ "$VNET" = vmnet1 ]; then
+        vmx_unset "$1" ethernet0.vnet && vmx_set "$1" ethernet0.connectionType hostonly
+    else
+        vmx_set "$1" ethernet0.connectionType custom && vmx_set "$1" ethernet0.vnet "$VNET"
+    fi
+}
+vmx_on_net() {
+    if [ "$VNET" = vmnet1 ]; then
+        [ "$(vmx_get "$1" ethernet0.connectionType)" = hostonly ] && [ -z "$(vmx_get "$1" ethernet0.vnet)" ]
+    else
+        [ "$(vmx_get "$1" ethernet0.connectionType)" = custom ] && [ "$(vmx_get "$1" ethernet0.vnet)" = "$VNET" ]
+    fi
 }
 # The VM's size (above) in its .vmx, which Fusion reads as it starts it
 vmx_size() {
@@ -855,8 +1105,9 @@ vm_running() {
 vm_alive() {
     if [ "$BACKEND" = fusion ]; then vm_running "$1"; else [ -z "${2:-}" ] || kill -0 "$2" 2>/dev/null; fi
 }
-# Fusion's NAT network's DHCP leases (vmnet8), where a VM without VMware Tools is found by its MAC
-LEASES=${BUILD_MOJO_FUSION_LEASES:-/var/db/vmware/vmnet-dhcpd-vmnet8.leases}
+# Fusion's DHCP leases for its host-only network (the network, above), where a VM without VMware
+# Tools is found by its MAC
+LEASES=${BUILD_MOJO_FUSION_LEASES:-/var/db/vmware/vmnet-dhcpd-$VNET.leases}
 # The IP of the newest lease Fusion's DHCP gave the MAC address of the .vmx VMX, if any
 fusion_lease_ip() {
     mac=$(sed -n 's/^ethernet0\.generatedAddress = "\(.*\)"$/\1/p' "$1" 2>/dev/null | tr 'A-F' 'a-f')
@@ -882,7 +1133,7 @@ vm_clone() {
     if [ "$BACKEND" = fusion ]; then
         mkdir -p "$(dirname "$(vmx "$2")")"
         fusion clone "$(vmx "$1")" "$(vmx "$2")" linked -snapshot="$SNAPSHOT" -cloneName="$2" &&
-            vmx_size "$(vmx "$2")"
+            vmx_size "$(vmx "$2")" && vmx_net "$(vmx "$2")"
     else
         # set, even empty, it keeps tart from pruning other images and VMs for room
         TART_NO_AUTO_PRUNE='' "$TART" clone "$1" "$2"
@@ -949,7 +1200,7 @@ SERVES=$STATE/repo
 ours() { [ -f "$OWNED" ] && [ "$(cat "$OWNED")" = "$VM" ]; }
 by_hand_done() { [ "$(cat "$BY_HAND" 2>/dev/null)" = "$VM" ]; }
 golden_made() { ours && [ "$(cat "$GOLDEN" 2>/dev/null)" = "$VM" ]; }
-golden_ok() { golden_made && [ "$(cat "$READY" 2>/dev/null)" = "$VM" ] && { [ "$BACKEND" = tart ] || snapshot_ok; }; }
+golden_ok() { golden_made && [ "$(cat "$READY" 2>/dev/null)" = "$VM" ] && { [ "$BACKEND" = tart ] || { snapshot_ok && vmx_on_net "$(vmx "$VM")"; }; }; }
 # Fusion's golden VM's snapshot, which its clones link to (step 6)
 snapshot_ok() { [ -x "$VMRUN" ] && fusion listSnapshots "$(vmx "$VM")" 2>/dev/null | grep -qxF "$SNAPSHOT"; }
 # The golden VM stopped from outside: Tart's by tart, Fusion's asked to shut down by VMware Tools first
@@ -1165,7 +1416,7 @@ one_job() {
     if [ "$BACKEND" = fusion ]; then
         pf_wait 180 || { log "$name: no runner for it: $(not_isolated)"; return 1; }
         if ! checks=$(net_checks); then
-            log "$name: no runner for it, as it isn't kept off the Mac's network: $(printf '%s\n' "$checks" | sed -n 's/^FAIL *the network: //p' | tr '\n' ' ')"
+            log "$name: no runner for it, as its network isn't as it must be: $(printf '%s\n' "$checks" | sed -n 's/^FAIL *the network: //p' | tr '\n' ' ')"
             return 1
         fi
     fi
@@ -1496,6 +1747,17 @@ if softwareupdate --schedule 2>/dev/null | grep -q 'is on'; then
     changed updates
 fi
 
+# On Fusion, the VM on its host-only network with the route and DNS its DHCP gives (the host's
+# LaunchDaemon writes them in): the Mac's side, which NATs it and sends its DNS on. A network
+# service of the VM's of its own (a manual address, a router) wouldn't follow the network
+if [ -n "$GW" ]; then
+    r=$(route -n get default 2>/dev/null | awk '$1 == "gateway:" { print $2; exit }')
+    [ "$r" = "$GW" ] || die "the VM's default route is via ${r:-nothing}, not $GW, the Mac's side of Fusion's host-only network: its network service should be by DHCP (System Settings > Network > Ethernet > Details > TCP/IP), which gives it"
+    curl -fsS -o /dev/null --max-time 20 https://api.github.com/zen ||
+        die "the VM doesn't reach GitHub (api.github.com) by the Mac's NAT: sudo pfctl -a com.apple/build-mojo -s nat, and sysctl net.inet.ip.forwarding, on the Mac"
+    say "on the Mac's NAT, by $GW"
+fi
+
 # The disk grown to what the VM has (Cirrus Labs' Packer plugin does the same over SSH)
 store=$(diskutil info / | sed -n 's/^ *APFS Physical Store: *//p')
 if [ -n "$store" ]; then
@@ -1726,7 +1988,7 @@ guest_run() {
     rc=0
     # shellcheck disable=SC2016 # expanded in the VM
     {
-        printf "REPO='%s' TRUSTED='%s' ARCH='%s' DISPLAY_SIZE='%s'\n" "$REPO" "$TRUSTED" "$ARCH" "$DISPLAY_SIZE"
+        printf "REPO='%s' TRUSTED='%s' ARCH='%s' DISPLAY_SIZE='%s' GW='%s'\n" "$REPO" "$TRUSTED" "$ARCH" "$DISPLAY_SIZE" "$GUEST_GW"
         printf "RUNNER_VERSION='%s' RUNNER_ARCH='%s' RUNNER_SHA256='%s'\n" "$RUNNER_VERSION" "$RUNNER_ARCH" "$RUNNER_SHA256"
         printf "RUSTUP_VERSION='%s' RUSTUP_TRIPLE='%s' RUSTUP_SHA256='%s'\n" "$RUSTUP_VERSION" "$RUSTUP_TRIPLE" "$RUSTUP_SHA256"
         printf "PYTHON_VERSION='%s' PYTHON_SHA256='%s'\n" "$PYTHON_VERSION" "$PYTHON_SHA256"
@@ -1748,7 +2010,14 @@ key_only() {
     case $out in *"Permission denied (publickey)"*) return 0 ;; *) return 1 ;; esac
 }
 
+# The route the golden VM must have, on Fusion: the gateway of its host-only network (the network,
+# above); none on Tart
+GUEST_GW=
 provision() {
+    if [ "$BACKEND" = fusion ]; then
+        GUEST_GW=$(pf_program | sh -s expect | sed -n 's/^gateway //p')
+        dotted "$GUEST_GW" || die "Fusion's host-only network $VNET: $(pf_program | sh -s expect)"
+    fi
     rc=0
     guest_script | guest_run || rc=$?
     case $rc in
@@ -1844,8 +2113,9 @@ fusion_iso() {
 }
 
 # The golden VM's .vmx, NAME's, as Fusion makes one for macOS: EFI, Apple's SMC, USB, a SATA disk and
-# the install image as its CD, and vmxnet3 on Fusion's NAT. Nothing shared with the Mac: no shared
-# folders, drag and drop or clipboard; dialogs answered by themselves, as no one sees them headless.
+# the install image as its CD, and vmxnet3 (vmx_net puts it on the host-only network). Nothing
+# shared with the Mac: no shared folders, drag and drop or clipboard; dialogs answered by
+# themselves, as no one sees them headless.
 fusion_vmx() {
     cat <<EOF
 .encoding = "UTF-8"
@@ -1877,7 +2147,6 @@ sata0:1.deviceType = "cdrom-image"
 sata0:1.fileName = "$ISO"
 sata0:1.startConnected = "TRUE"
 ethernet0.present = "TRUE"
-ethernet0.connectionType = "nat"
 ethernet0.virtualDev = "vmxnet3"
 ethernet0.addressType = "generated"
 tools.syncTime = "TRUE"
@@ -1893,7 +2162,9 @@ EOF
 }
 
 # Fusion's: made from the installer, with the install image as its CD; its snapshot deleted, so
-# what setup writes goes to its own disk, and taken again once it's ready (step 6)
+# what setup writes goes to its own disk, and taken again once it's ready (step 6); its adapter on
+# the host-only network (the network, above), which moves a golden VM made on Fusion's NAT, while
+# it's off
 golden_make_fusion() {
     f=$(vmx "$VM")
     if ! vm_exists "$VM"; then
@@ -1913,7 +2184,10 @@ golden_make_fusion() {
     if snapshot_ok; then
         fusion deleteSnapshot "$f" "$SNAPSHOT" || die "vmrun deleteSnapshot failed (above)"
     fi
-    vm_running "$VM" || vmx_size "$f"
+    if ! vm_running "$VM"; then
+        if ! vmx_on_net "$f"; then say "the golden VM's network adapter, onto Fusion's host-only network $VNET (from $(vmx_get "$f" ethernet0.connectionType))"; fi
+        vmx_size "$f" && vmx_net "$f"
+    fi
 }
 
 # Fusion's golden VM in its window, for what you do in it once by hand (step 3), until its SSH
@@ -1976,7 +2250,7 @@ golden_up() {
     trap golden_down EXIT
     trap 'exit 130' INT TERM HUP
     IP=$(ip_wait "$VM" 300 "$GOLDEN_PID") ||
-        die "the golden VM has no IP after 5 minutes ($STATE/vm.log)$([ "$BACKEND" = tart ] || echo ": its address comes from VMware Tools, else Fusion's DHCP lease ($LEASES): is Remote Login on, and is the VM on Fusion's NAT?")"
+        die "the golden VM has no IP after 5 minutes ($STATE/vm.log)$([ "$BACKEND" = tart ] || echo ": its address comes from VMware Tools, else Fusion's DHCP lease ($LEASES): is Remote Login on, and is the VM on Fusion's $VNET?")"
 }
 # shut down from inside, so what it wrote is on its disk (tart's SIGINT is a hard stop); fails when
 # it had to be stopped from outside
@@ -2163,7 +2437,7 @@ rm -rf "$p"
 if curl -fsS -o /dev/null --max-time 20 https://api.github.com/zen; then
     ok "it reaches GitHub (api.github.com)"
 else
-    no "it doesn't reach GitHub (api.github.com): the Mac's network, or Fusion's NAT"
+    no "it doesn't reach GitHub (api.github.com): the Mac's network, or on Intel its NAT for the VMs (mac/README.md, The network on Intel)"
 fi
 [ "$fails" = 0 ]
 CHECKS_EOF
@@ -2226,7 +2500,7 @@ probe() {
     fi
     if [ "$BACKEND" = fusion ]; then
         if pf_wait 180; then
-            report ok "the network: pf, the anchor $PF_ANCHOR on $PF_IF for Fusion's NAT network $PF_NET, kept by $PF_LABEL (the network, in the script's header; sudo pfctl -a $PF_ANCHOR -s rules shows it)"
+            report ok "the network: pf, the anchor $PF_ANCHOR on $PF_IF for Fusion's host-only network $VNET, $PF_NET, its NAT on $PF_EXT, kept by $PF_LABEL (the network, in the script's header; sudo pfctl -a $PF_ANCHOR -s rules, and -s nat, show it)"
             net_checks || fails=$((fails + 1))
         else
             report WARN "the network: NOT isolated. $(not_isolated); the guard would still refuse any job not of $REPO's trusted logins"
@@ -2261,6 +2535,7 @@ status() {
     else
         if golden_ok; then g=ready
         elif [ "$BACKEND" = fusion ] && ! by_hand_done; then g="waiting for what you do in its window (mac/runner.sh says what)"
+        elif [ "$BACKEND" = fusion ] && ! vmx_on_net "$(vmx "$VM")"; then g="not on Fusion's host-only network $VNET (mac/runner.sh moves it)"
         elif golden_made; then g="not set up (mac/runner.sh)"
         else g="from before per-job clones (setup makes it again)"; fi
         echo "golden VM $VM: $g, $(vm_running "$VM" && echo running || echo "shut down")"
@@ -2268,7 +2543,7 @@ status() {
     if [ "$BACKEND" = fusion ]; then
         if pf_installed; then echo "LaunchDaemon $PF_LABEL: installed ($PF_PROGRAM; its log, $PF_LOG)"; else echo "LaunchDaemon $PF_LABEL: not installed as this script installs it"; fi
         if isolated; then
-            echo "the network: isolated by pf, the anchor $PF_ANCHOR $([ "$PF_IF" = none ] && echo "(no interface until a VM runs)" || echo "on $PF_IF") for Fusion's NAT network $PF_NET, loaded as of $(($(now) - PF_AT)) seconds ago"
+            echo "the network: isolated by pf, the anchor $PF_ANCHOR $([ "$PF_IF" = none ] && echo "(no interface until a VM runs)" || echo "on $PF_IF") for Fusion's host-only network $VNET, $PF_NET, its NAT on $PF_EXT, loaded as of $(($(now) - PF_AT)) seconds ago"
         else
             echo "the network: NOT isolated: $(not_isolated)"
         fi
