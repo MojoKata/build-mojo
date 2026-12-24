@@ -167,11 +167,18 @@
 # vmnet-natd, root's, is the VMs' gateway (the subnet's .2, not the Mac's .1), takes their frames
 # off the bridge itself and opens its own connections from the Mac, so pf sees only the Mac's own
 # traffic, and the owner's clones reached his router through it (Dec 24). The VMs are on a host-only
-# network instead, $BUILD_MOJO_FUSION_VNET (vmnet1, Fusion's "Private to my Mac", by default), which
-# has no vmnet-natd: its subnet from Fusion's networking file ($BUILD_MOJO_FUSION_NETWORKING,
-# /Library/Preferences/VMware Fusion/networking), the Mac's side of it the subnet's first address,
-# and its interface the one with that address in ifconfig (vmnet's bridge, named on each Mac as
-# vmnet makes it). Each packet of a VM's then enters the Mac's kernel on that bridge and is routed
+# network instead, which has no vmnet-natd: build-mojo's own, which setting it up makes in Fusion's
+# networking file ($BUILD_MOJO_FUSION_NETWORKING, /Library/Preferences/VMware Fusion/networking), as
+# Fusion writes a host-only network's lines (DHCP on, a /24, a UUID of its own, a virtual adapter),
+# with sudo: the first number free from vmnet77 (no line of that number in the file), and the lowest
+# /24 from 172.22.0.0 to 172.31.255.0 that no network in the file, no address of the Mac's and no
+# route of its has; then Fusion's vmnet-cli --configure (which writes its DHCP's file) and its
+# networking restarted. If Fusion refuses it, it stops with Fusion's message, the file as it was.
+# Its lines are recorded (~/.build-mojo/mac/network), and every run after uses that network alone,
+# and stops (the loop runs no job) when its lines aren't as recorded, as it never takes over a
+# network someone else changed; Fusion's own networks (vmnet1, vmnet8) it leaves alone. The Mac's
+# side of it is the subnet's first address, and its interface the one with that address in ifconfig
+# (vmnet's bridge, named on each Mac as vmnet makes it). Each packet of a VM's then enters the Mac's kernel on that bridge and is routed
 # by it: IP forwarding on, and pf's anchor com.apple/build-mojo, under the nat-anchor, rdr-anchor
 # and anchor "com.apple/*" that macOS's /etc/pf.conf already names (so that file isn't edited),
 # NATs it out of the interface of the Mac's default route (Wi-Fi, Ethernet, as it moves) and filters
@@ -228,8 +235,8 @@
 # Mac's jobs (macos-26-intel), its name in the projects files intel and its runners labelled X64
 # (and with the projects' labels for intel). Its steps differ in these:
 #   1, 2. VMware Fusion, opened once (it asks for your password for its helpers); in Softnet's place,
-#      the pf anchor's LaunchDaemon and the route and DNS in Fusion's DHCP (the network, above), sudo
-#      asking for your password once.
+#      build-mojo's network in Fusion, the pf anchor's LaunchDaemon and the route and DNS in that
+#      network's DHCP (the network, above), sudo asking for your password once.
 #   3. The golden VM, made from Apple's installer, /Applications/Install macOS Tahoe.app (or
 #      $BUILD_MOJO_MACOS_INSTALLER; softwareupdate --fetch-full-installer --full-installer-version 26.x
 #      downloads it), as there's no pinned Intel image like Cirrus Labs': an install image from it
@@ -239,7 +246,7 @@
 #      what Cirrus Labs' image templates did for Tart, which the script prints (and README.md says):
 #      SIP off at the installer (csrutil disable), macOS installed, the account admin with the
 #      password admin, and Remote Login on; it waits up to 3 hours for the VM's SSH.
-#   3, 4. The golden VM's adapter on the host-only network (the network, above), as it's made (one
+#   3, 4. The golden VM's adapter on build-mojo's network (the network, above), as it's made (one
 #      found on another stops it, which moves no VM); in it, over SSH, its route checked to be the
 #      Mac's side, from Fusion's DHCP. The VM's IP from VMware Tools in it (`vmrun
 #      getGuestIPAddress`), else from Fusion's DHCP lease for its MAC (that network's leases), and the
@@ -378,10 +385,9 @@ NET_ALLOW='in proto tcp @host port 22,out proto udp @host port 53,out proto tcp 
 NET_BLOCK='out @host,out 10.0.0.0/8,out 172.16.0.0/12,out 192.168.0.0/16,out 169.254.0.0/16,out 100.64.0.0/10,out 224.0.0.0/4'
 # Fusion's stand-in for Softnet (Intel, below): the pf anchor, the LaunchDaemon that keeps it loaded,
 # its program (a root's copy of pf_program, below), the hold on pf it keeps, the record that it
-# turned the Mac's IP forwarding on, its status and its log; Fusion's networking file, the host-only
-# network the VMs are on (vmnet1, "Private to my Mac", by default), whose DHCP's dhcpd.conf is beside
-# that file in the vmnet's folder, and the public DNS server the VMs' DNS goes to. BUILD_MOJO_PF_ROOT
-# is the tests' stand-in for /, and nothing else's.
+# turned the Mac's IP forwarding on, its status and its log; Fusion's networking file, and the public
+# DNS server the VMs' DNS goes to. BUILD_MOJO_PF_ROOT is the tests' stand-in for /, and nothing
+# else's.
 PF_ANCHOR=com.apple/build-mojo
 PF_LABEL=com.mojokata.build-mojo.mac.pf
 PF_ROOT=${BUILD_MOJO_PF_ROOT:-}
@@ -393,9 +399,14 @@ PF_PLIST=$PF_ROOT/Library/LaunchDaemons/$PF_LABEL.plist
 PF_STATUS=$PF_ROOT/var/run/build-mojo-pf.status
 PF_LOG=$PF_ROOT/var/log/build-mojo-pf.log
 NETWORKING=${BUILD_MOJO_FUSION_NETWORKING:-/Library/Preferences/VMware Fusion/networking}
-VNET=${BUILD_MOJO_FUSION_VNET:-vmnet1}
-DHCPD_CONF=$(dirname "$NETWORKING")/$VNET/dhcpd.conf
 VMNET_CLI=$FUSION_APP/Contents/Library/vmnet-cli
+# build-mojo's own host-only network in Fusion (the network, below), which setting it up makes: the
+# first number free from NET_FIRST, and the first /24 free in NET_FROM to NET_TO; recorded as its
+# lines in Fusion's networking file, as they were written ($NET_RECORD), which every run reads (net_vars)
+NET_RECORD=$STATE/network
+NET_FIRST=77
+NET_FROM=172.22.0.0
+NET_TO=172.31.255.0
 DNS=${BUILD_MOJO_FUSION_DNS:-1.1.1.1}
 # ------------------------------------------------------------------------------------------------
 
@@ -427,10 +438,6 @@ esac
 case $PF_ROOT$NETWORKING$FUSION_APP in
     *[!A-Za-z0-9\ ._/-]*) die "BUILD_MOJO_FUSION_NETWORKING, BUILD_MOJO_FUSION_APP: paths of letters, digits, spaces and ._/-, not '$NETWORKING' and '$FUSION_APP'" ;;
 esac
-case $VNET in
-    vmnet[0-9] | vmnet[1-9][0-9] | vmnet[1-9][0-9][0-9]) ;;
-    *) die "BUILD_MOJO_FUSION_VNET: one of Fusion's networks, as vmnet1 (its host-only network), not '$VNET'" ;;
-esac
 # An IPv4 address, as four numbers of 0 to 255
 dotted_ok() {
     case $1 in *[!0-9.]* | *..* | .* | *. | *.*.*.*.*) return 1 ;; *.*.*.*) ;; *) return 1 ;; esac
@@ -441,6 +448,25 @@ dotted_ok() {
     done
 }
 dotted_ok "$DNS" || die "BUILD_MOJO_FUSION_DNS: a public DNS server's IPv4 address, as 1.1.1.1, not '$DNS'"
+# build-mojo's network, from its record: VNET (vmnet77, say), NET_SUBNET (its /24's address), its
+# DHCP's file beside Fusion's networking file (DHCPD_CONF) and its leases (LEASES); none before it's
+# made
+net_vars() {
+    VNET='' NET_SUBNET='' DHCPD_CONF=''
+    if [ -f "$NET_RECORD" ]; then
+        nv_n=$(sed -n 's/^answer VNET_\([0-9]*\)_HOSTONLY_SUBNET .*$/\1/p' "$NET_RECORD")
+        NET_SUBNET=$(sed -n 's/^answer VNET_[0-9]*_HOSTONLY_SUBNET \(.*\)$/\1/p' "$NET_RECORD")
+        case $nv_n in
+            [1-9] | [1-9][0-9] | [1-9][0-9][0-9]) ;;
+            *) die "$NET_RECORD, build-mojo's network as setting it up recorded it, has no one network's HOSTONLY_SUBNET line: is it the script's?" ;;
+        esac
+        dotted_ok "$NET_SUBNET" || die "$NET_RECORD: its subnet, '$NET_SUBNET', isn't an IPv4 address"
+        VNET=vmnet$nv_n DHCPD_CONF=$(dirname "$NETWORKING")/vmnet$nv_n/dhcpd.conf
+    fi
+    # Fusion's DHCP leases for it, where a VM without VMware Tools is found by its MAC
+    LEASES=${BUILD_MOJO_FUSION_LEASES:-/var/db/vmware/vmnet-dhcpd-$VNET.leases}
+}
+net_vars
 
 ACTION=setup FORCE='' SLOT_ARG=''
 for arg in "$@"; do
@@ -575,13 +601,15 @@ tart_run() {
 # the VMs' route and DNS, and the status written; "expect", what that status should say now (anyone
 # may run it); "rules", the rules; "dhcp-ok", whether Fusion's DHCP has the route and DNS (anyone);
 # "dhcp", run by sudo from the script, the route and DNS written into Fusion's DHCP, which is then
-# restarted; "remove", forwarding off again if it turned it on, the anchor emptied, the hold given
-# back and Fusion's DHCP as it was. The script checks the installed copy against this text by its
+# restarted; "net-make UUID" and "net-remove", run by sudo from the script, build-mojo's network made
+# in Fusion's networking file and taken out of it; "remove", forwarding off again if it turned it
+# on, the anchor emptied and the hold given back. The script checks the installed copy against this text by its
 # SHA-256, so no job, and no change to the script not installed again, changes it.
 pf_program() {
     sed -e "s|@ANCHOR@|$PF_ANCHOR|g" -e "s|@NETWORKING@|$NETWORKING|g" -e "s|@STATUS@|$PF_STATUS|g" \
         -e "s|@TOKEN@|$PF_TOKEN|g" -e "s|@LABEL@|$PF_LABEL|g" -e "s|@VNET@|$VNET|g" \
         -e "s|@DHCPD@|$DHCPD_CONF|g" -e "s|@VMNET_CLI@|$VMNET_CLI|g" -e "s|@DNS@|$DNS|g" \
+        -e "s|@SUBNET@|$NET_SUBNET|g" \
         -e "s|@FORWARDING@|$PF_FORWARDING|g" <<'PF_EOF'
 #!/bin/sh
 # Written by mac/runner.sh (github.com/MojoKata/build-mojo), run as root by its LaunchDaemon
@@ -592,6 +620,7 @@ set -u
 ANCHOR='@ANCHOR@'
 NETWORKING='@NETWORKING@'
 VNET='@VNET@'
+SUBNET='@SUBNET@'
 DHCPD='@DHCPD@'
 VMNET_CLI='@VMNET_CLI@'
 DNS='@DNS@'
@@ -611,12 +640,14 @@ NUM='function num(s,   a, i, v) {
 }'
 log() { echo "$(date '+%F %T'): $*"; }
 
-# Fusion's host-only network VNET, from its networking file: NET (SUBNET/BITS), MAC (its first
-# address, the Mac's side of it) and MASK; fails, WHY saying why. Not a NAT network: there VMware's
-# vmnet-natd, not the Mac's kernel, carries the VMs' traffic, which pf then never sees.
+# build-mojo's host-only network VNET, from Fusion's networking file: NET (SUBNET/BITS), MAC (its
+# first address, the Mac's side of it) and MASK; fails, WHY saying why. Its subnet SUBNET, as
+# mac/runner.sh made it; not a NAT network: there VMware's vmnet-natd, not the Mac's kernel, carries
+# the VMs' traffic, which pf then never sees.
 host_net() {
+    if [ -z "$VNET" ]; then WHY="build-mojo has no network of its own in Fusion yet: mac/runner.sh makes it"; return 1; fi
     if [ ! -r "$NETWORKING" ]; then WHY="no Fusion networking file, $NETWORKING: open VMware Fusion once"; return 1; fi
-    if n=$(awk -v p="VNET_${VNET#vmnet}_" "$NUM"'
+    if n=$(awk -v p="VNET_${VNET#vmnet}_" -v want="$SUBNET" "$NUM"'
         function dot(v) { return sprintf("%d.%d.%d.%d", int(v / 16777216), int(v / 65536) % 256, int(v / 256) % 256, v % 256) }
         NF >= 2 && $(NF - 1) == p "NAT" { nat = $NF }
         NF >= 2 && $(NF - 1) == p "DHCP" { dhcp = $NF }
@@ -624,6 +655,7 @@ host_net() {
         NF >= 2 && $(NF - 1) == p "HOSTONLY_NETMASK" { mask = $NF }
         END {
             if (nat == "yes") { print "nat"; exit 1 }
+            if (net != want) { print "moved"; exit 1 }
             n = num(net); m = num(mask)
             if (n < 0 || m < 0) { print "none"; exit 1 }
             if (dhcp != "yes") { print "dhcp"; exit 1 }
@@ -637,7 +669,8 @@ host_net() {
         return 0
     fi
     case $n in
-        nat) WHY="$VNET is a NAT network in Fusion's networking file, $NETWORKING: VMware's vmnet-natd carries its VMs' traffic, which pf can't filter (BUILD_MOJO_FUSION_VNET names a host-only one)" ;;
+        nat) WHY="$VNET is a NAT network in Fusion's networking file, $NETWORKING: VMware's vmnet-natd carries its VMs' traffic, which pf can't filter (mac/runner.sh made it host-only)" ;;
+        moved) WHY="$VNET's subnet in Fusion's networking file, $NETWORKING, isn't $SUBNET, as mac/runner.sh made it" ;;
         dhcp) WHY="$VNET has no DHCP in Fusion's networking file, $NETWORKING, which the VMs get their addresses from: Fusion's Settings > Network, its DHCP on" ;;
         *) WHY="no host-only network $VNET (VNET_${VNET#vmnet}_HOSTONLY_SUBNET and _NETMASK) in Fusion's networking file, $NETWORKING" ;;
     esac
@@ -788,7 +821,54 @@ dhcp_in() { dhcp_text | cmp -s - "$DHCPD"; }
 vmnet_restart() {
     [ -x "$VMNET_CLI" ] || { echo "no $VMNET_CLI, Fusion's" >&2; return 1; }
     "$VMNET_CLI" --stop >/dev/null 2>&1
-    "$VMNET_CLI" --start >/dev/null 2>&1 || { echo "$VMNET_CLI --start failed" >&2; return 1; }
+    if ! o=$("$VMNET_CLI" --start 2>&1); then echo "$VMNET_CLI --start failed: $o" >&2; return 1; fi
+}
+# build-mojo's network made in Fusion's networking file, its UUID UUID: VNET's lines, as Fusion
+# writes a host-only network's (Fusion adds its DHCP's hash), then Fusion's vmnet-cli --configure,
+# which writes its DHCP's file, and its networking restarted. Refused while the file has any line of
+# VNET's number (another's network); if Fusion refuses it, the file and the folders as they were,
+# Fusion's networking restarted on them, and Fusion's message said
+net_make() {
+    n=${VNET#vmnet}
+    [ -n "$n" ] && [ -n "$SUBNET" ] || { echo "no network to make" >&2; return 1; }
+    [ -r "$NETWORKING" ] || { echo "no Fusion networking file, $NETWORKING: open VMware Fusion once" >&2; return 1; }
+    if grep -q "^answer VNET_${n}_" "$NETWORKING"; then echo "$VNET is in Fusion's networking file, $NETWORKING, already: not the script's to make" >&2; return 1; fi
+    d=$(dirname "$NETWORKING")/$VNET
+    had=
+    if [ -e "$d" ]; then had=1; fi
+    umask 022
+    cp -p "$NETWORKING" "$NETWORKING.build-mojo" || return 1
+    printf 'answer VNET_%s_%s\n' "$n" "DHCP yes" "$n" "HOSTONLY_NETMASK 255.255.255.0" "$n" "HOSTONLY_SUBNET $SUBNET" \
+        "$n" "HOSTONLY_UUID $1" "$n" "VIRTUAL_ADAPTER yes" >> "$NETWORKING" || { cat "$NETWORKING.build-mojo" > "$NETWORKING"; rm -f "$NETWORKING.build-mojo"; return 1; }
+    why=
+    if ! o=$("$VMNET_CLI" --configure 2>&1); then why="$VMNET_CLI --configure refused it: $o"
+    elif [ ! -f "$d/dhcpd.conf" ]; then why="$VMNET_CLI --configure wrote no $d/dhcpd.conf for it${o:+: $o}"
+    elif ! o=$(vmnet_restart 2>&1); then why=$o
+    fi
+    if [ -n "$why" ]; then
+        cat "$NETWORKING.build-mojo" > "$NETWORKING"
+        if [ -z "$had" ]; then rm -rf "${d:?}"; fi
+        "$VMNET_CLI" --configure >/dev/null 2>&1
+        vmnet_restart >/dev/null 2>&1
+        rm -f "$NETWORKING.build-mojo"
+        echo "Fusion didn't take build-mojo's network $VNET, $SUBNET/24: $why" >&2
+        return 1
+    fi
+    rm -f "$NETWORKING.build-mojo"
+}
+# build-mojo's network taken out of Fusion: VNET's lines, its folder, and Fusion's networking
+# configured and restarted without it
+net_remove() {
+    n=${VNET#vmnet}
+    [ -n "$n" ] || return 0
+    if [ -f "$NETWORKING" ] && grep -q "^answer VNET_${n}_" "$NETWORKING"; then
+        umask 022
+        grep -v "^answer VNET_${n}_" "$NETWORKING" > "$NETWORKING.build-mojo" &&
+            cat "$NETWORKING.build-mojo" > "$NETWORKING" && rm -f "$NETWORKING.build-mojo" || return 1
+    fi
+    rm -rf "$(dirname "$NETWORKING")/${VNET:?}"
+    "$VMNET_CLI" --configure >/dev/null 2>&1 || true
+    vmnet_restart
 }
 
 # The status, from KEY VALUE lines on stdin, written whole
@@ -856,6 +936,8 @@ case ${1:-} in
         printf 'interface %s\nsubnet %s\ngateway %s\nnat %s\nrules %s\n' "$IFACE" "$NET" "$MAC" "$EXT" "$(rules | sha)" ;;
     rules) now_net || { echo "$WHY" >&2; exit 1; }; rules ;;
     dhcp-ok) host_net && dhcp_fusion_ok && dhcp_in ;;
+    net-make) net_make "${2:?}" ;;
+    net-remove) net_remove ;;
     dhcp)
         host_net || { echo "$WHY" >&2; exit 1; }
         dhcp_fusion_ok || { echo "$WHY" >&2; exit 1; }
@@ -868,12 +950,8 @@ case ${1:-} in
         if [ -f "$FORWARDING" ]; then sysctl -w net.inet.ip.forwarding=0 >/dev/null 2>&1; fi
         pfctl -a "$ANCHOR" -F all 2>/dev/null
         if [ -s "$TOKEN" ]; then pfctl -X "$(cat "$TOKEN")" 2>/dev/null; fi
-        if [ -f "$DHCPD" ] && grep -q "^$DHCP_BEGIN" "$DHCPD"; then
-            { dhcp_without > "$DHCPD.build-mojo" && mv "$DHCPD.build-mojo" "$DHCPD"; } || rm -f "$DHCPD.build-mojo"
-            vmnet_restart
-        fi
         rm -f "$TOKEN" "$FORWARDING" "$STATUS" "$STATUS.new" ;;
-    *) echo "$0: [expect | rules | dhcp-ok | dhcp | remove]" >&2; exit 2 ;;
+    *) echo "$0: [expect | rules | dhcp-ok | dhcp | net-make UUID | net-remove | remove]" >&2; exit 2 ;;
 esac
 PF_EOF
 }
@@ -926,6 +1004,7 @@ kv() { printf '%s\n' "$2" | sed -n "s/^$1 //p"; }
 PF_PROBLEM='' PF_SOON='' PF_IF='' PF_NET='' PF_GW='' PF_EXT='' PF_AT=''
 pf_isolated() {
     PF_PROBLEM='' PF_SOON='' PF_IF='' PF_NET='' PF_GW='' PF_EXT='' PF_AT=''
+    if ! net_ok; then PF_PROBLEM=$WHY; return 1; fi
     if ! pf_installed; then
         PF_PROBLEM="its pf LaunchDaemon, $PF_LABEL, isn't installed as this script installs it ($PF_PLIST, $PF_PROGRAM, root's, in folders only root can change): mac/runner.sh installs it (sudo, once)"
         return 1
@@ -1003,6 +1082,109 @@ pf_first_status() {
     done
 }
 
+# --- build-mojo's own network in Fusion (the network, above) -------------------------------------
+# Its lines in Fusion's networking file now, but the hash of its DHCP's file, which Fusion writes
+net_now() {
+    grep "^answer VNET_${VNET#vmnet}_" "$NETWORKING" 2>/dev/null | grep -v '^answer VNET_[0-9]*_DHCP_CFG_HASH ' | sort
+}
+# Whether its lines are the ones setting it up wrote (its record), else WHY says how not: it's never
+# taken over, or written again, once someone else changed it
+net_ok() {
+    if [ -z "$VNET" ]; then WHY="build-mojo has no network of its own in Fusion yet: mac/runner.sh makes it"; return 1; fi
+    if [ ! -r "$NETWORKING" ]; then WHY="no Fusion networking file, $NETWORKING: open VMware Fusion once"; return 1; fi
+    no_now=$(net_now)
+    [ "$no_now" != "$(sort "$NET_RECORD")" ] || return 0
+    if [ -z "$no_now" ]; then
+        WHY="build-mojo's network $VNET is gone from Fusion's networking file, $NETWORKING (by Fusion's Settings > Network?): mac/runner.sh --remove, then mac/runner.sh, makes another"
+    else
+        WHY="build-mojo's network $VNET isn't in Fusion's networking file, $NETWORKING, as setting it up wrote it ($NET_RECORD): changed by hand, or by Fusion's Settings > Network? The script won't take it over: put its lines back as the record has them, or mac/runner.sh --remove (which leaves it to you), then mac/runner.sh makes another"
+    fi
+    return 1
+}
+# The lowest /24 from NET_FROM to NET_TO that no network in Fusion's networking file, no address of
+# the Mac's and no route of its (of a /12 or narrower: a VPN's catch-all isn't a network here) has
+net_free() {
+    {
+        awk '$1 == "answer" && $2 ~ /^VNET_[0-9]+_HOSTONLY_(SUBNET|NETMASK)$/ {
+                split($2, p, "_"); if ($2 ~ /SUBNET$/) s[p[2]] = $3; else m[p[2]] = $3 }
+            END { for (k in s) print "net", s[k], (k in m ? m[k] : "255.255.255.0") }' "$NETWORKING"
+        ifconfig | awk '$1 == "inet" { print "net", $2, "255.255.255.255" }'
+        netstat -rn -f inet 2>/dev/null | awk '$1 ~ /^[0-9]/ { print "route", $1 }'
+    } | awk -v from="$NET_FROM" -v to="$NET_TO" '
+        function num(s,   a, i, n, v) {
+            n = split(s, a, ".")
+            if (n < 1 || n > 4) return -1
+            v = 0
+            for (i = 1; i <= 4; i++) {
+                if (i > n) { v = v * 256; continue }
+                if (a[i] !~ /^[0-9]+$/ || a[i] + 0 > 255) return -1
+                v = v * 256 + a[i]
+            }
+            return v
+        }
+        function bits(m,   v, b) { v = num(m); for (b = 0; b < 32 && v >= 2 ^ (31 - b); b++) v -= 2 ^ (31 - b); return b }
+        function dot(v) { return sprintf("%d.%d.%d.%d", int(v / 16777216), int(v / 65536) % 256, int(v / 256) % 256, v % 256) }
+        function add(v, b) { if (v >= 0) { k++; base[k] = v; len[k] = b } }
+        $1 == "net" { add(num($2), bits($3)) }
+        $1 == "route" {
+            r = $2; b = -1
+            if (index(r, "/")) { b = substr(r, index(r, "/") + 1) + 0; r = substr(r, 1, index(r, "/") - 1) }
+            if (b < 0) b = 8 * split(r, x, ".")
+            if (b >= 12) add(num(r), b)
+        }
+        END {
+            for (c = num(from); c <= num(to); c += 256) {
+                free = 1
+                for (i = 1; i <= k; i++) {
+                    p = len[i] < 24 ? len[i] : 24
+                    if (int(c / 2 ^ (32 - p)) == int(base[i] / 2 ^ (32 - p))) { free = 0; break }
+                }
+                if (free) { print dot(c); exit 0 }
+            }
+            exit 1
+        }'
+}
+# build-mojo's network: made, once, if there's none (the first number from NET_FIRST with no line in
+# Fusion's networking file, and net_free's /24), by the program's net-make, with sudo, and recorded;
+# Fusion's refusal stops it, saying Fusion's message, with its networking file as it was. Then, made
+# now or before, its lines as recorded, else it stops (net_ok)
+fusion_net() {
+    if [ -z "$VNET" ]; then
+        [ -r "$NETWORKING" ] || die "no Fusion networking file, $NETWORKING: open VMware Fusion once"
+        fn_n=$NET_FIRST
+        while grep -q "^answer VNET_${fn_n}_" "$NETWORKING"; do
+            fn_n=$((fn_n + 1))
+            [ "$fn_n" -le 999 ] || die "no number free for build-mojo's network in Fusion's networking file, $NETWORKING, from vmnet$NET_FIRST to vmnet999"
+        done
+        fn_s=$(net_free) ||
+            die "no /24 free for build-mojo's network from $NET_FROM to $NET_TO: each is a network's in Fusion's networking file ($NETWORKING), or an address or a route of the Mac's (ifconfig, netstat -rn)"
+        fn_u=$(uuidgen) || die "uuidgen didn't make the network's UUID"
+        VNET=vmnet$fn_n NET_SUBNET=$fn_s
+        say "build-mojo's own host-only network in Fusion, $VNET, $NET_SUBNET/24, in Fusion's networking file ($NETWORKING), then Fusion's networking restarted: sudo asks for your password"
+        if ! pf_program | sudo sh -s net-make "$fn_u"; then
+            die "build-mojo's network isn't made (above): Fusion's networking file is as it was"
+        fi
+        mkdir -p "$STATE"
+        net_now > "$NET_RECORD.new" && mv "$NET_RECORD.new" "$NET_RECORD"
+        net_vars
+    fi
+    net_ok || die "$WHY"
+}
+# --remove's: build-mojo's network taken out of Fusion if its lines are as setting it up wrote them,
+# else left, saying so; then its record deleted
+fusion_net_off() {
+    [ -n "$VNET" ] || return 0
+    if net_ok; then
+        say "build-mojo's network $VNET, from Fusion's networking file, then Fusion's networking restarted: sudo asks for your password"
+        pf_program | sudo sh -s net-remove || die "build-mojo's network $VNET isn't taken out of Fusion's networking file (above)"
+    elif [ -z "$(net_now)" ]; then
+        say "build-mojo's network $VNET was gone from Fusion's networking file already"
+    else
+        say "build-mojo's network $VNET isn't as setting it up wrote it in Fusion's networking file ($NETWORKING): left as it is, for you (its lines: answer VNET_${VNET#vmnet}_...)"
+    fi
+    rm -f "$NET_RECORD"
+}
+
 # The VMs' route and DNS in Fusion's DHCP for the network (the program's "dhcp"), by sudo, from the
 # root's copy of the program: Fusion's networking restarted for its DHCP to read them
 pf_dhcp() {
@@ -1041,9 +1223,9 @@ install_pf() {
     pf_first_status
 }
 
-# --remove's: the LaunchDaemon unloaded; IP forwarding off if it turned it on, the anchor emptied,
-# pf's hold given back and Fusion's DHCP as it was (by this script's copy of the program); then its
-# program, plist, status and log deleted
+# --remove's: the LaunchDaemon unloaded; IP forwarding off if it turned it on, the anchor emptied and
+# pf's hold given back (by this script's copy of the program); then its program, plist, status and
+# log deleted (build-mojo's network, with its DHCP's file, goes next: fusion_net_off)
 remove_pf() {
     [ -e "$PF_PLIST" ] || [ -e "$PF_DIR" ] || [ -e "$PF_STATUS" ] || return 0
     say "the pf anchor $PF_ANCHOR, the VMs' NAT and its LaunchDaemon $PF_LABEL: sudo asks for your password"
@@ -1139,21 +1321,13 @@ vmx_set() {
 vmx_get() {
     awk -v k="$2 =" 'tolower(substr($0, 1, length(k))) == tolower(k) { v = substr($0, length(k) + 1); sub(/^[ \t]*"/, "", v); sub(/"[ \t]*$/, "", v) } END { print v }' "$1" 2>/dev/null
 }
-# The VM's network adapter on Fusion's host-only network VNET (the network, above), as Fusion's own
-# settings write it: "hostonly" for vmnet1 ("Private to my Mac"), "custom" and the vmnet for another
+# The VM's network adapter on build-mojo's network VNET (the network, above), as Fusion's own
+# settings write a network that isn't one of its three: "custom", and the vmnet
 vmx_net() {
-    if [ "$VNET" = vmnet1 ]; then
-        vmx_unset "$1" ethernet0.vnet && vmx_set "$1" ethernet0.connectionType hostonly
-    else
-        vmx_set "$1" ethernet0.connectionType custom && vmx_set "$1" ethernet0.vnet "$VNET"
-    fi
+    vmx_set "$1" ethernet0.connectionType custom && vmx_set "$1" ethernet0.vnet "$VNET"
 }
 vmx_on_net() {
-    if [ "$VNET" = vmnet1 ]; then
-        [ "$(vmx_get "$1" ethernet0.connectionType)" = hostonly ] && [ -z "$(vmx_get "$1" ethernet0.vnet)" ]
-    else
-        [ "$(vmx_get "$1" ethernet0.connectionType)" = custom ] && [ "$(vmx_get "$1" ethernet0.vnet)" = "$VNET" ]
-    fi
+    [ -n "$VNET" ] && [ "$(vmx_get "$1" ethernet0.connectionType)" = custom ] && [ "$(vmx_get "$1" ethernet0.vnet)" = "$VNET" ]
 }
 # The VM's size (above) in its .vmx, which Fusion reads as it starts it
 vmx_size() {
@@ -1177,9 +1351,6 @@ vm_running() {
 vm_alive() {
     if [ "$BACKEND" = fusion ]; then vm_running "$1"; else [ -z "${2:-}" ] || kill -0 "$2" 2>/dev/null; fi
 }
-# Fusion's DHCP leases for its host-only network (the network, above), where a VM without VMware
-# Tools is found by its MAC
-LEASES=${BUILD_MOJO_FUSION_LEASES:-/var/db/vmware/vmnet-dhcpd-$VNET.leases}
 # The IP of the newest lease Fusion's DHCP gave the MAC address of the .vmx VMX, if any
 fusion_lease_ip() {
     mac=$(sed -n 's/^ethernet0\.generatedAddress = "\(.*\)"$/\1/p' "$1" 2>/dev/null | tr 'A-F' 'a-f')
@@ -2685,13 +2856,13 @@ golden_make_fusion() {
     if ! vm_running "$VM"; then vmx_size "$f"; fi
 }
 
-# Fusion's golden VM of the script's, there, on the host-only network as golden_make_fusion makes it,
+# Fusion's golden VM of the script's, there, on build-mojo's network as golden_make_fusion makes it,
 # else it stops: a VM's adapter elsewhere was changed by hand, and the script moves no VM
 golden_net_ok() {
     if [ "$BACKEND" != fusion ] || ! ours || ! vm_exists "$VM"; then return 0; fi
     f=$(vmx "$VM")
     vmx_on_net "$f" ||
-        die "the golden VM $VM isn't on Fusion's host-only network $VNET, as the script makes it (its .vmx, $f: ethernet0.connectionType $(vmx_get "$f" ethernet0.connectionType)$([ -z "$(vmx_get "$f" ethernet0.vnet)" ] || echo ", ethernet0.vnet $(vmx_get "$f" ethernet0.vnet)")), and the script moves no VM: put its network adapter back on $VNET in Fusion's Virtual Machine > Settings > Network Adapter while it's shut down (\"Private to my Mac\" is vmnet1), or mac/runner.sh --remove, then mac/runner.sh, makes it again"
+        die "the golden VM $VM isn't on build-mojo's network in Fusion, ${VNET:-not made yet}, as the script makes it (its .vmx, $f: ethernet0.connectionType $(vmx_get "$f" ethernet0.connectionType)$([ -z "$(vmx_get "$f" ethernet0.vnet)" ] || echo ", ethernet0.vnet $(vmx_get "$f" ethernet0.vnet)")), and the script moves no VM: mac/runner.sh --remove, then mac/runner.sh, makes it again"
 }
 
 # Fusion's golden VM in its window, for what you do in it once by hand (step 3), until its SSH
@@ -2840,10 +3011,11 @@ setup() {
         install_tart
         install_softnet
     else
+        golden_net_ok
+        fusion_net
         install_pf
     fi
     claim # before the loop is stopped: a VM not this script's leaves it as it is
-    golden_net_ok
     if [ -d "$SET_UP" ] && c=$(projects_changed) && [ -n "$c" ]; then
         say "the projects files changed since the golden VM was set up ($c): it's set up again with them"
     fi
@@ -3020,10 +3192,11 @@ probe() {
         install_tart
         install_softnet
     else
+        golden_net_ok
+        fusion_net
         install_pf
     fi
     claim
-    golden_net_ok
     # a slot for its clone, beside the loop's (the slots, above): with one clone of the loop's, the
     # other at once; with two, the first to finish its job, or whose runner has none, gives way
     slots_take one $(((JOB_LIMIT + 30) * 60)) ||
@@ -3126,11 +3299,14 @@ status() {
     else
         if golden_ok; then g=ready
         elif [ "$BACKEND" = fusion ] && ! by_hand_done; then g="waiting for what you do in its window (mac/runner.sh says what)"
-        elif [ "$BACKEND" = fusion ] && ! vmx_on_net "$(vmx "$VM")"; then g="not on Fusion's host-only network $VNET, as the script makes it: changed by hand? (mac/runner.sh says what to do)"
+        elif [ "$BACKEND" = fusion ] && ! vmx_on_net "$(vmx "$VM")"; then g="not on build-mojo's network in Fusion, ${VNET:-not made yet}, as the script makes it (mac/runner.sh says what to do)"
         else g="not set up (mac/runner.sh)"; fi
         echo "golden VM $VM: $g, $(vm_running "$VM" && echo running || echo "shut down")"
     fi
     if [ "$BACKEND" = fusion ]; then
+        if [ -z "$VNET" ]; then echo "build-mojo's network in Fusion: none yet (mac/runner.sh makes it)"
+        elif net_ok; then echo "Fusion's host-only network $VNET, build-mojo's own, $NET_SUBNET/24"
+        else echo "Fusion's host-only network $VNET, build-mojo's own, $NET_SUBNET/24: NOT as setting it up wrote it: $WHY"; fi
         if pf_installed; then echo "LaunchDaemon $PF_LABEL: installed ($PF_PROGRAM; its log, $PF_LOG)"; else echo "LaunchDaemon $PF_LABEL: not installed as this script installs it"; fi
         if isolated; then
             echo "the network: isolated by pf, the anchor $PF_ANCHOR $([ "$PF_IF" = none ] && echo "(no interface until a VM runs)" || echo "on $PF_IF") for Fusion's host-only network $VNET, $PF_NET, its NAT on $PF_EXT, loaded as of $(($(now) - PF_AT)) seconds ago"
@@ -3215,7 +3391,7 @@ remove() {
         sudo rm -rf "$SOFTNET_DIR"
     fi
     # Fusion's pf anchor and its LaunchDaemon
-    if [ "$BACKEND" = fusion ]; then remove_pf; fi
+    if [ "$BACKEND" = fusion ]; then remove_pf; fusion_net_off; fi
     # Fusion's install image, the golden VM's folder and the clones', all the script's (in $STATE),
     # then ~/.build-mojo if nothing else is in it
     rm -rf "$STATE"
