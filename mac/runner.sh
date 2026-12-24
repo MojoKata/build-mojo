@@ -10,8 +10,7 @@
 #
 #     mac/runner.sh            set it up, or again after a change (the projects files' too): each
 #                              step below checks first
-#     mac/runner.sh --status   the golden VM, its projects, the loop, its clones and runners, and
-#                              the loop's health as the watchdog saw it
+#     mac/runner.sh --status   the golden VM, its projects, the loop, its clones and runners
 #     mac/runner.sh --stop     the loop stopped, its clones and their runners deleted (the jobs that
 #                              the routing sends to this Mac wait for it meanwhile)
 #     mac/runner.sh --remove   the same, then this Mac's runners in the organization, the golden VM
@@ -25,7 +24,6 @@
 #                              the grants as the jobs' shell sees them, and the network
 #     mac/runner.sh --loop     the loop (step 7: its LaunchAgent runs it)
 #     mac/runner.sh --slot=K   one of the loop's slots, 1 or 2 (two runners at once: the loop runs it)
-#     mac/runner.sh --watchdog the watchdog's check, once (step 8: its LaunchAgent runs it)
 #
 # Setting it up, --stop and --remove each delete the loop's idle runners on GitHub first, so no job
 # lands on one while they work, then refuse while a clone's runner is running a job (GitHub won't
@@ -53,7 +51,7 @@
 # first each time, so a plan that allows it moves the runners there. gh signs in with a fine-grained token for the
 # organization whose only permission is the organization's "Self-hosted runners: Read and write"
 # (mac/README.md, "The token"), kept in your login keychain (gh auth login --with-token), which the
-# loop and the watchdog read; setting it up checks it lists the runner groups and makes a
+# loop reads; setting it up checks it lists the runner groups and makes a
 # just-in-time runner (one for the check, deleted at once). The script writes nothing to GitHub but
 # its runners and that group, and no repository's variable. A Mac serves one organization: setting
 # it up and --probe record it (~/.build-mojo/mac/org), with this Mac's ID (~/.build-mojo/mac/mac-id:
@@ -76,7 +74,7 @@
 # Two runners at once: BUILD_MOJO_RUNNER_COUNT, 1 (the default) or 2, is how many clones the loop
 # keeps at once, each with its own just-in-time runner, so two jobs run at once (two runners online
 # with the same labels take two jobs; nothing in a project changes). Setting it up writes it
-# into the loop's and the watchdog's LaunchAgents, as it does BUILD_MOJO_ORG, where it stays until
+# into the loop's LaunchAgent, as it does BUILD_MOJO_ORG, where it stays until
 # setting it up again names another (BUILD_MOJO_RUNNER_COUNT=1 mac/runner.sh goes back to one);
 # --status shows it. Any other count is refused: macOS's licence lets a Mac run two macOS VMs at
 # once, and the golden VM counts while it runs. So each VM the script runs holds one of two slots
@@ -147,14 +145,9 @@
 #         stopped and deleted, and again from a. A failure waits a minute more each time, up to 10.
 #      The Mac is kept from sleeping when idle while the loop runs (caffeinate -i; BUILD_MOJO_VM_AWAKE=0
 #      not; a closed laptop lid still sleeps it). Its log is ~/.build-mojo/mac/loop.log, and the
-#      clones' Tart's clone.log (slot 2's: loop-2.log and clone-2.log).
-#   8. The watchdog, a LaunchAgent of yours, com.mojokata.build-mojo.mac.watchdog: every minute
-#      (and on waking), the copy of this script sees whether the loop runs and a slot of its has
-#      seen its runner online on GitHub in the last 10 minutes (one slot's is enough: it takes the
-#      jobs in turn), keeps that for --status (~/.build-mojo/mac/health) and logs it when it changes
-#      (~/.build-mojo/mac/watchdog.log). It changes nothing on GitHub: the jobs routed to this Mac
-#      wait for it while the loop is down, and launchd starts the loop again whenever it stops.
-#      --stop and --remove stop it first.
+#      clones' Tart's clone.log (slot 2's: loop-2.log and clone-2.log). launchd starts it again
+#      whenever it stops (its KeepAlive), and nothing else does; while it's down, the jobs routed to
+#      this Mac wait for it.
 #
 # The network: each clone, and the golden VM while it's set up, runs on Softnet, a packet filter
 # between the VM and the Mac's network that, by default, lets the VM send only to globally routable
@@ -228,7 +221,7 @@
 # Virtualization framework runs macOS guests only on Apple silicon, and Fusion only on Intel. Fusion
 # is free (Broadcom's; its vmrun, in $BUILD_MOJO_FUSION_APP, /Applications/VMware Fusion.app), and
 # yours to install: the script stops without it, saying where it's from. All but the tool is the
-# same, from step 4 on: the runner, the guard, the grants, the loop and the watchdog, for the Intel
+# same, from step 4 on: the runner, the guard, the grants and the loop, for the Intel
 # Mac's jobs (macos-26-intel), its name in the projects files intel and its runners labelled X64
 # (and with the projects' labels for intel). Its steps differ in these:
 #   1, 2. VMware Fusion, opened once (it asks for your password for its helpers); in Softnet's place,
@@ -350,8 +343,8 @@ SLOTS=2
 BASE_LABELS="self-hosted macOS $ARCH_LABEL"
 STATE=$HOME/.build-mojo/mac
 # The projects (above): the checkout's projects files and the routing action's rule, route.sh, which
-# checks them and is the guard; or, in the script's copy the loop and the watchdog run, none (they
-# read what the golden VM was set up with, $SET_UP). BUILD_MOJO_PROJECTS is the tests' stand-in for
+# checks them and is the guard; or, in the script's copy the loop runs, none (it reads what the
+# golden VM was set up with, $SET_UP). BUILD_MOJO_PROJECTS is the tests' stand-in for
 # the checkout's projects/, and nothing else's.
 HERE=$(cd "$(dirname "$0")" && pwd)
 if [ -f "$HERE/../.github/actions/mac-runner/route.sh" ]; then
@@ -364,11 +357,9 @@ SET_UP=$STATE/projects
 # Fusion's VMs, each in its own folder: the golden VM, its clones and the install image
 FUSION_VMS=$STATE/fusion
 ISO=$FUSION_VMS/install-macos.iso
-# The loop's LaunchAgent and the watchdog's, by their labels
+# The loop's LaunchAgent, by its label
 AGENT=com.mojokata.build-mojo.mac.runner
 AGENT_PLIST=$HOME/Library/LaunchAgents/$AGENT.plist
-WATCHDOG=com.mojokata.build-mojo.mac.watchdog
-WATCHDOG_PLIST=$HOME/Library/LaunchAgents/$WATCHDOG.plist
 # How many clones the loop keeps at once, each with its runner (two runners at once, above):
 # BUILD_MOJO_RUNNER_COUNT, else what the loop's LaunchAgent has (setting it up writes it there),
 # else 1
@@ -456,7 +447,6 @@ for arg in "$@"; do
         --remove) ACTION=remove ;;
         --loop) ACTION=loop ;;
         --slot=1 | --slot=2) ACTION=slot SLOT_ARG=${arg#--slot=} ;;
-        --watchdog) ACTION=watchdog ;;
         --probe) ACTION=probe ;;
         --force) FORCE=1 ;;
         *) usage ;;
@@ -501,7 +491,7 @@ gh_ok() {
         GH_PROBLEM="gh isn't installed (https://cli.github.com)"
     elif ! gh api "orgs/$ORG/actions/runner-groups" --jq .total_count >/dev/null 2>&1; then
         GH_PROBLEM="gh can't list $ORG's runner groups: $TOKEN_HOW"
-    # the loop and the watchdog read gh's stored login, not a GH_TOKEN of this shell's
+    # the loop reads gh's stored login, not a GH_TOKEN of this shell's
     elif ! env -i HOME="$HOME" PATH="$PATH" GH_CONFIG_DIR="${GH_CONFIG_DIR:-}" \
         gh api "orgs/$ORG/actions/runner-groups" --jq .total_count >/dev/null 2>&1; then
         GH_PROBLEM="gh works here only by this shell's environment (GH_TOKEN?): the loop needs gh's own login, the token kept in your login keychain (gh auth login --with-token: mac/README.md, \"The token\")"
@@ -1990,8 +1980,8 @@ slot_loop() {
     done
 }
 
-# The script's copy, which the loop and the watchdog run, so they don't hang on a checkout that
-# moves or changes branch; they read gh's stored login (on_this_mac checks it)
+# The script's copy, which the loop runs, so it doesn't hang on a checkout that moves or changes
+# branch; it reads gh's stored login (on_this_mac checks it)
 script_copy() {
     mkdir -p "$STATE"
     cp "$0" "$STATE/runner.sh.new" && mv "$STATE/runner.sh.new" "$STATE/runner.sh"
@@ -2071,22 +2061,9 @@ loop_off() {
     if [ -n "$free" ] && ours && vm_running "$VM" && { [ "$BACKEND" = tart ] || by_hand_done; }; then golden_stop || true; fi
 }
 
-# The watchdog (step 8)
-watchdog_loaded() { launchctl print "gui/$(id -u)/$WATCHDOG" >/dev/null 2>&1; }
-watchdog_off() {
-    if watchdog_loaded; then launchctl bootout "gui/$(id -u)/$WATCHDOG" || true; fi
-}
-watchdog_on() {
-    script_copy
-    mkdir -p "$(dirname "$WATCHDOG_PLIST")"
-    agent_plist "$WATCHDOG" --watchdog '    <key>StartInterval</key><integer>60</integer>
-    <key>ProcessType</key><string>Background</string>' watchdog.log > "$WATCHDOG_PLIST"
-    watchdog_off
-    launchctl bootstrap "gui/$(id -u)" "$WATCHDOG_PLIST"
-}
-
 # Whether a slot of the loop's, 1 to $RUNNER_COUNT, has seen its runner online in the last 10
-# minutes (more than a clone's start takes): one is enough, as it takes the jobs in turn
+# minutes (more than a clone's start takes), which setting it up waits for: one is enough, as it
+# takes the jobs in turn
 slots_healthy() {
     k=1
     while [ "$k" -le "$RUNNER_COUNT" ]; do
@@ -2094,27 +2071,6 @@ slots_healthy() {
         k=$((k + 1))
     done
     return 1
-}
-
-# The watchdog's check: whether the loop runs and a slot of its has seen its runner online in the
-# last 10 minutes, kept in $HEALTH for --status, and logged when it changes. It changes nothing on
-# GitHub: a trusted run's Mac jobs go to the Macs its project lists whatever this says, and wait
-# while a Mac is down (launchd starts the loop again whenever it stops: its KeepAlive)
-HEALTH=$STATE/health
-watchdog() {
-    wlog=$STATE/watchdog.log
-    if [ -f "$wlog" ] && [ "$(wc -c < "$wlog")" -gt 1000000 ]; then : > "$wlog"; fi
-    if loop_running && slots_healthy; then
-        h="healthy: it runs, and a runner of its was online in the last 10 minutes"
-    elif loop_running; then
-        h="NOT healthy: it runs, but no runner of its was online in the last 10 minutes ($STATE/loop.log)"
-    else
-        h="NOT healthy: it isn't running (launchctl print gui/$(id -u)/$AGENT)"
-    fi
-    if [ "$h" != "$(cat "$HEALTH" 2>/dev/null)" ]; then
-        log "the loop: $h"
-        echo "$h" > "$HEALTH"
-    fi
 }
 
 # --- the golden VM (steps 3 to 6) ---------------------------------------------------------------
@@ -2880,13 +2836,12 @@ setup() {
             die "the loop's runner isn't online after 15 minutes ($STATE/loop.log)"
         sleep 20
     done
-    watchdog_on
     if [ "$(group_kind)" = default ]; then say "Note: $DEFAULT_ONLY"; fi
     say "a clone's runner is online in $ORG, $(group_said), labelled $(runner_labels): the $CHIP Mac jobs of $(mac_repos "$SET_UP") that the routing action sends to those labels run here, each in its own clone"
     if [ "$RUNNER_COUNT" -gt 1 ]; then
         say "$RUNNER_COUNT clones at once, each in its slot, with its own log (slot 2's: $STATE/loop-2.log); mac/runner.sh --status shows each"
     fi
-    say "a project added or changed in projects/ needs mac/runner.sh run again, for the golden VM's guard and the runners' labels; while this Mac is down, its jobs wait for it (the watchdog's log: $STATE/watchdog.log)"
+    say "a project added or changed in projects/ needs mac/runner.sh run again, for the golden VM's guard and the runners' labels; while this Mac is down, its jobs wait for it (the loop's log: $STATE/loop.log)"
 }
 
 # What --probe checks in its clone, as admin: what step 5 put in it, and the grants as the jobs'
@@ -3180,14 +3135,11 @@ status() {
         k=$((k + 1))
     done
     slot_files 1
-    if watchdog_loaded; then echo "LaunchAgent $WATCHDOG: loaded"; else echo "LaunchAgent $WATCHDOG: not loaded"; fi
-    if [ -f "$HEALTH" ]; then echo "the loop, as the watchdog last saw it: $(cat "$HEALTH") (since $(stat -f '%Sm' -t '%F %T' "$HEALTH"))"; fi
 }
 
 stop() {
     same_vm
     same_org
-    watchdog_off
     hold
     loop_off
     slots_release
@@ -3197,13 +3149,12 @@ stop() {
 remove() {
     same_vm
     same_org
-    watchdog_off
     hold
     loop_off
     # nothing deleted from under a --probe's clone
     slots_take all 0 || die "a --probe has a slot ($(slots_held)): the loop is stopped; --remove again once it's done"
     org_runners_off
-    rm -f "$AGENT_PLIST" "$WATCHDOG_PLIST"
+    rm -f "$AGENT_PLIST"
     if vm_exists "$VM" && ours; then
         if [ "$BACKEND" = fusion ] && vm_running "$VM"; then vm_stop "$VM" || true; fi
         vm_delete "$VM" || die "the golden VM $VM couldn't be deleted (above)"
@@ -3242,5 +3193,4 @@ case $ACTION in
     probe) probe ;;
     loop) loop ;;
     slot) slot_loop ;;
-    watchdog) watchdog ;;
 esac

@@ -35,14 +35,14 @@ with `gh` logged in by the organization's token (below, "The token"):
 
 ```sh
 mac/runner.sh            # set it up, or again after a change (its header says each step)
-mac/runner.sh --status   # the golden VM, its projects, the loop, its clones and runners, its health
+mac/runner.sh --status   # the golden VM, its projects, the loop, its clones and runners
 mac/runner.sh --stop     # the loop and its clones gone (the jobs routed here wait for it)
 mac/runner.sh --remove   # the same, then the golden VM, Softnet (Intel: the pf anchor) and the script's Tart gone
 mac/runner.sh --probe    # the golden VM set up (or the one there), then a clone checked
 ```
 
 For another organization, each run names it, `BUILD_MOJO_ORG=NAME mac/runner.sh --probe`; the loop
-and the watchdog keep the one the setting up named. A Mac serves one organization at a time
+keeps the one the setting up named. A Mac serves one organization at a time
 (`~/.build-mojo/mac/org`): a run naming another stops, saying which it serves (`--remove` first).
 
 The script picks its tool by the Mac's chip: Tart on Apple silicon, VMware Fusion on an Intel Mac
@@ -87,11 +87,8 @@ Mac's labels whenever the project lists it, whether the Mac is up or not, so whi
 laptop asleep, the loop stopped, `--stop`) they wait for it, and GitHub fails them after a day.
 Nothing on the Mac changes that: to send a project's jobs to GitHub's runners instead, take the Mac
 out of the project's `macs` by a commit to build-mojo (its README, "The projects"), which the next
-run reads. **The watchdog**, a LaunchAgent of yours, `com.mojokata.build-mojo.mac.watchdog`, still
-watches the loop every minute, and on waking: whether it runs and has seen a runner of its online
-on GitHub in 10 minutes (more than a clone's start takes), kept for `--status`
-(`~/.build-mojo/mac/health`) and logged when it changes (`~/.build-mojo/mac/watchdog.log`). It asks
-GitHub nothing and changes nothing there; launchd starts the loop again whenever it stops.
+run reads. launchd starts the loop again whenever it stops (its LaunchAgent's `KeepAlive`), and
+nothing else does.
 
 **What it costs the Mac:** each job's cold start, a minute or two before its first step: the clone
 (seconds, as APFS copies on write), macOS booting and logging in, the runner registering, and the
@@ -109,7 +106,7 @@ wait for it to wake. The size variables apply when the script runs; the disk onl
 **Two runners at once.** `BUILD_MOJO_RUNNER_COUNT=2 mac/runner.sh` has the loop keep two clones at
 once, each with its own just-in-time runner, so two jobs run at once: two runners online with the
 same labels take two jobs, and nothing in a project changes. Setting it up writes the count
-into the loop's and the watchdog's LaunchAgents, as it does `BUILD_MOJO_ORG`, where it stays when
+into the loop's LaunchAgent, as it does `BUILD_MOJO_ORG`, where it stays when
 `mac/runner.sh` runs again without it; `BUILD_MOJO_RUNNER_COUNT=1 mac/runner.sh` goes back to one, and
 `--status` shows which. It is 1 or 2, nothing else: macOS's licence lets a Mac run two macOS VMs
 at once, and the golden VM counts while it runs. So every VM the script runs holds one of two
@@ -120,8 +117,7 @@ slot 2's end in `-2` (`loop-2.log`), as do its clones' names. `--probe` takes th
 doesn't use, or with two waits for the first one free: a slot gives it up between jobs, and at once
 when its runner has no job. Each clone keeps `BUILD_MOJO_VM_CPUS` and `BUILD_MOJO_VM_MEMORY`, so two
 want twice those: setting it up warns (and goes on) when the Mac's memory is under twice the VM's
-and 8 GB for itself, or its physical cores under twice the VM's CPUs. The watchdog counts the loop
-healthy while either slot's runner is online.
+and 8 GB for itself, or its physical cores under twice the VM's CPUs.
 
 **The network:** each clone, and the golden VM while it's set up, runs on Tart's
 [Softnet](https://github.com/openai/softnet), a packet filter between the VM and the Mac's network
@@ -222,7 +218,7 @@ owner's to change):
    ```
 
 gh keeps the token in your login keychain, encrypted at rest and opened by your login, which the
-loop's and the watchdog's LaunchAgents (in your login session) read as gh's own login. That's the
+loop's LaunchAgent (in your login session) reads as gh's own login. That's the
 safer of the two ways for an unattended Mac: `GH_TOKEN` in a LaunchAgent's environment instead would
 be the token in plain text in `~/Library/LaunchAgents` (a file other programs of yours, and your
 backups, read) and in the environment of every program the loop starts. Setting it up checks that
@@ -254,8 +250,8 @@ jobs to GitHub's runners (`--stop` then frees the Mac itself).
 Tart can't run a macOS VM on an Intel Mac (Apple's Virtualization framework runs macOS guests only
 on Apple silicon), so there the script uses [VMware Fusion](https://www.vmware.com/products/desktop-hypervisor/workstation-and-fusion),
 free from Broadcom, which runs macOS 26 (Tahoe) guests only on Intel. Everything but the tool is
-the same: the golden VM's setting up over SSH, the just-in-time runner, the guard, the grants, the
-loop and the watchdog. The jobs it takes are the Intel ones (`macos-26-intel`), its name in the
+the same: the golden VM's setting up over SSH, the just-in-time runner, the guard, the grants and
+the loop. The jobs it takes are the Intel ones (`macos-26-intel`), its name in the
 projects files `intel`, and its runners labelled `X64` and with the projects' labels for it
 (`hudkata-mac-intel`). Fusion has no Softnet, so **pf keeps its clones off
 the Mac's local network and its own services** instead (below, "The network on Intel"). While that
@@ -487,7 +483,7 @@ fail, and `curl -fsS https://api.github.com/zen` works.
 
 It ends with `ok the probe: every step ok`, or a `FAIL` and exit status 1. `--status` shows the
 golden VM (and whether it's waiting for you in its window), its projects, the LaunchDaemon, the network (isolated,
-on which interface and subnet, its NAT's interface, or not and why), and the loop's health. `--remove` deletes
+on which interface and subnet, its NAT's interface, or not and why), and the loop. `--remove` deletes
 the golden VM, its clones and the install image; unloads the LaunchDaemon, turns IP forwarding off
 if it turned it on, empties the anchor and its NAT (`pfctl -a com.apple/build-mojo -F all`), gives
 back its hold on pf, takes its block out of Fusion's `dhcpd.conf` (restarting Fusion's networking),

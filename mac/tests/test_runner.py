@@ -1292,7 +1292,7 @@ class MacRunner(unittest.TestCase):
 
     def test_no_variable_is_written_anywhere(self):
         self.pf_installed()
-        for args in ((), ("--status",), ("--watchdog",), ("--stop",), ("--probe",), ("--remove",)):
+        for args in ((), ("--status",), ("--stop",), ("--probe",), ("--remove",)):
             out = self.run_script("intel", *args)
             self.assertEqual(out.returncode, 0, (args, out.stdout + out.stderr))
         self.no_writes_but_runners()
@@ -1446,8 +1446,7 @@ class MacRunner(unittest.TestCase):
 
     def test_setting_it_up_writes_the_count_into_the_launchagents_where_it_sticks(self):
         self.pf_installed()
-        plists = [os.path.join(self.home, "Library", "LaunchAgents", f"com.mojokata.build-mojo.mac.{a}.plist")
-                  for a in ("runner", "watchdog")]
+        plists = [os.path.join(self.home, "Library", "LaunchAgents", "com.mojokata.build-mojo.mac.runner.plist")]
         # two, on a Mac with 32 GB and 6 cores: a warning, not a refusal
         out = self.run_script("intel", BUILD_MOJO_RUNNER_COUNT="2", STUB_MEMSIZE=str(32 << 30), STUB_CORES="6")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
@@ -1475,6 +1474,10 @@ class MacRunner(unittest.TestCase):
         out = self.run_script("intel", BUILD_MOJO_RUNNER_COUNT="2")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertNotIn("warning", out.stderr)
+        # the loop's LaunchAgent alone: no other (launchd's KeepAlive restarts the loop)
+        self.assertEqual(os.listdir(os.path.join(self.home, "Library", "LaunchAgents")),
+                         ["com.mojokata.build-mojo.mac.runner.plist"])
+        self.assertIn("<key>KeepAlive</key><true/>", read(plists[0]))
 
     def test_the_golden_vm_is_set_up_holding_every_slot(self):
         self.pf_installed()
@@ -1497,28 +1500,6 @@ class MacRunner(unittest.TestCase):
         # given back once it's ready
         self.assertIsNone(self.holder(1))
         self.assertIsNone(self.holder(2))
-
-    def test_the_watchdog_judges_the_loop_by_its_slots(self):
-        self.golden_ready()
-        open(os.path.join(self.stub_dir, "loop-on"), "w").close()
-        # slot 2's runner online, slot 1's not: with two slots the loop is healthy, with one it isn't
-        open(os.path.join(self.state, "healthy-2"), "w").close()
-        out = self.run_script("intel", "--watchdog", BUILD_MOJO_RUNNER_COUNT="1")
-        self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertIn("the loop: NOT healthy: it runs, but no runner of its was online in the last 10 minutes", out.stderr)
-        out = self.run_script("intel", "--watchdog", BUILD_MOJO_RUNNER_COUNT="2")
-        self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertIn("the loop: healthy", out.stderr)
-        # logged only when it changes
-        out = self.run_script("intel", "--watchdog", BUILD_MOJO_RUNNER_COUNT="2")
-        self.assertEqual(out.stderr, "")
-        os.remove(os.path.join(self.stub_dir, "loop-on"))
-        out = self.run_script("intel", "--watchdog", BUILD_MOJO_RUNNER_COUNT="2")
-        self.assertIn("the loop: NOT healthy: it isn't running", out.stderr)
-        # it asks GitHub nothing (and so changes nothing there)
-        self.assertEqual(self.calls("gh"), [])
-        self.assertIn("the loop, as the watchdog last saw it: NOT healthy: it isn't running",
-                      self.run_script("intel", "--status").stdout)
 
     def test_stop_takes_down_every_slot(self):
         self.golden_ready()
