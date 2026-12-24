@@ -289,11 +289,14 @@ def read(path):
         return f.read()
 
 
-# GitHub as the tests start it: MojoKata's runner group build-mojo, as setting it up leaves it, for
+# GitHub as the tests start it: MojoKata's Default runner group, as GitHub makes it (for every
+# repository, no public one), and its runner group build-mojo, as setting it up leaves it, for
 # MojoKata/HudKata (ID 501), and no runner
+DEFAULT = {"id": 1, "name": "Default", "default": True, "visibility": "all", "allows_public_repositories": False,
+           "repos": []}
 GITHUB = {
-    "groups": [{"id": 7, "name": "build-mojo", "visibility": "selected", "allows_public_repositories": True,
-                "repos": [501]}],
+    "groups": [DEFAULT, {"id": 7, "name": "build-mojo", "visibility": "selected", "allows_public_repositories": True,
+                         "repos": [501]}],
     "repo_ids": {"MojoKata/HudKata": 501, "MojoKata/Other": 502},
     "runners": {},
     "deny": [],
@@ -967,15 +970,15 @@ class MacRunner(unittest.TestCase):
 
     def test_setting_it_up_makes_the_group_and_checks_the_token(self):
         self.pf_installed()
-        self.set_github(dict(GITHUB, groups=[]))
+        self.set_github(dict(GITHUB, groups=[DEFAULT]))
         out = self.run_script("intel")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertIn("the runner group build-mojo, made in MojoKata, for the projects' repositories alone", out.stderr)
         gh = self.calls("gh")
         self.assertIn("api -X POST orgs/MojoKata/actions/runner-groups -f name=build-mojo -f visibility=selected "
                       "-F allows_public_repositories=true -F selected_repository_ids[]=501 "
-                      "--jq \"\\(.id) \\(.visibility) \\(.allows_public_repositories)\"", gh)
-        group = self.get_github()["groups"][0]
+                      "--jq \"\\(.id) \\(.visibility) \\(.allows_public_repositories) \\(.name)\"", gh)
+        group = self.get_github()["groups"][1]
         self.assertEqual((group["name"], group["visibility"], group["allows_public_repositories"], group["repos"]),
                          ("build-mojo", "selected", True, [501]))
         # the token made a just-in-time runner in it, which was deleted at once
@@ -992,7 +995,7 @@ class MacRunner(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertFalse(any(c.startswith(("api -X POST orgs/MojoKata/actions/runner-groups", "api -X PUT",
                                            "api -X PATCH")) for c in self.calls("gh")), self.calls("gh"))
-        self.assertIn(f"in MojoKata's runner group build-mojo, labelled self-hosted macOS X64 hudkata-mac-intel: the "
+        self.assertIn(f"in MojoKata, its runner group build-mojo, labelled self-hosted macOS X64 hudkata-mac-intel: the "
                       "Intel Mac jobs of MojoKata/HudKata that the routing action sends to those labels run here",
                       out.stderr)
         self.no_writes_but_runners()
@@ -1003,7 +1006,7 @@ class MacRunner(unittest.TestCase):
         # group as someone left it, for every repository, no public one
         self.project("other", repo="MojoKata/Other", macs=["apple-silicon"])
         state = self.get_github()
-        state["groups"][0].update(visibility="all", allows_public_repositories=False)
+        state["groups"][1].update(visibility="all", allows_public_repositories=False)
         self.set_github(state)
         out = self.run_script("intel")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
@@ -1012,7 +1015,7 @@ class MacRunner(unittest.TestCase):
                       "-F allows_public_repositories=true", gh)
         self.assertIn("api -X PUT orgs/MojoKata/actions/runner-groups/7/repositories "
                       "-F selected_repository_ids[]=501 -F selected_repository_ids[]=502", gh)
-        group = self.get_github()["groups"][0]
+        group = self.get_github()["groups"][1]
         self.assertEqual((group["visibility"], group["allows_public_repositories"], group["repos"]),
                          ("selected", True, [501, 502]))
         self.assertIn("the runner group build-mojo's repositories, as the projects files have them: MojoKata/HudKata "
@@ -1021,7 +1024,7 @@ class MacRunner(unittest.TestCase):
         os.remove(os.path.join(self.projects, "other.json"))
         self.forget()
         self.assertEqual(self.run_script("intel").returncode, 0)
-        self.assertEqual(self.get_github()["groups"][0]["repos"], [501])
+        self.assertEqual(self.get_github()["groups"][1]["repos"], [501])
         # a repository the token can't read stops it before the loop is touched
         self.project("other", repo="MojoKata/Private")
         self.forget()
@@ -1030,15 +1033,94 @@ class MacRunner(unittest.TestCase):
         self.assertIn("gh can't read the repository MojoKata/Private", out.stderr)
         self.assertNotIn(f"bootout gui/{os.getuid()}/com.mojokata.build-mojo.mac.runner", self.calls("launchctl"))
 
-    def test_a_free_plans_organization_stops_it(self):
+    def free_plan(self, **github):
+        """Setting it up on an organization on GitHub's Free plan, its Default group alone: the
+        result, and what it said."""
         self.pf_installed()
-        self.set_github(dict(GITHUB, groups=[], no_groups=True))
+        self.set_github(dict(dict(GITHUB, groups=[dict(DEFAULT)], no_groups=True), **github))
+        return self.run_script("intel")
+
+    def test_on_the_free_plan_the_runners_go_in_the_default_group(self):
+        out = self.free_plan()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        # the group tried first, and refused for the plan
+        self.assertTrue(any(c.startswith("api -X POST orgs/MojoKata/actions/runner-groups ") for c in self.calls("gh")))
+        self.assertIn("GitHub refused the runner group build-mojo for MojoKata's plan (gh: Runner groups are not "
+                      "available on your organization's current plan (HTTP 403)): the runners go in MojoKata's Default "
+                      "runner group (Default, ID 1)", out.stderr)
+        # the Default group, by default: true, made to allow public repositories
+        self.assertIn("api -X PATCH orgs/MojoKata/actions/runner-groups/1 -f name=Default "
+                      "-F allows_public_repositories=true", self.calls("gh"))
+        self.assertTrue(self.get_github()["groups"][0]["allows_public_repositories"])
+        self.assertEqual(len(self.get_github()["groups"]), 1)
+        # said plainly: the guard is the only barrier
+        said = ("with the Default group, every repository in MojoKata can target the runners' labels, so the guard "
+                "in the VM is the only barrier: a job from a repository that isn't a project's, or from an untrusted "
+                "login, is refused by its job-started hook before any of its steps run, which costs that job's clone "
+                "and nothing more")
+        self.assertEqual(out.stderr.count(said), 2, out.stderr)
+        self.assertIn("in MojoKata, its Default runner group (GitHub's Free plan: every repository in MojoKata can "
+                      "target the runners' labels, and the guard in the VM is the only barrier), labelled", out.stderr)
+        self.assertIn("the organization: MojoKata, its Default runner group (GitHub's Free plan",
+                      self.run_script("intel", "--status").stdout)
+        # the token's check and the loop's runners there
+        check = next(c for c in self.calls("gh") if "token-check" in c and "generate-jitconfig" in c)
+        self.assertIn(" -F runner_group_id=1 ", check)
+        self.forget()
+        loop, err = self.start_loop(STUB_JIT="1")
+        self.until(lambda: "waiting for a job" in (self.record("phase") or ""), "slot 1's runner waiting")
+        self.stop_loop(loop)
+        jit = next(c for c in self.calls("gh") if "generate-jitconfig" in c)
+        self.assertIn(" -F runner_group_id=1 ", jit)
+        # set up again: public already allowed, so nothing changed; the group still tried first
+        self.forget()
         out = self.run_script("intel")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertFalse(any(c.startswith("api -X PATCH") for c in self.calls("gh")), self.calls("gh"))
+        self.assertTrue(any(c.startswith("api -X POST orgs/MojoKata/actions/runner-groups ") for c in self.calls("gh")))
+        # --remove leaves the organization's own group
+        out = self.run_script("intel", "--remove")
+        self.assertIn("MojoKata's Default runner group stays, as it's the organization's own", out.stderr)
+        self.no_writes_but_runners()
+
+    def test_a_plan_github_shows_is_taken_at_its_word(self):
+        out = self.free_plan(plan="free", no_groups=False)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("GitHub says MojoKata is on its Free plan, which allows no runner group but the Default one: the "
+                      "runners go in MojoKata's Default runner group", out.stderr)
+        self.assertFalse(any(c.startswith("api -X POST orgs/MojoKata/actions/runner-groups ") for c in self.calls("gh")))
+        # a plan that allows groups: the group made, as on the Team plan
+        shutil.rmtree(os.path.dirname(self.state))
+        self.forget()
+        out = self.free_plan(plan="team", no_groups=False)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("the runner group build-mojo, made in MojoKata", out.stderr)
+        self.assertNotIn("Default runner group", out.stderr)
+        self.assertIn("the organization: MojoKata, its runner group build-mojo;", self.run_script("intel", "--status").stdout)
+
+    def test_a_default_group_that_cant_allow_public_repositories_stops_it(self):
+        out = self.free_plan(default_locked=True)
         self.assertEqual(out.returncode, 1)
-        self.assertIn("GitHub didn't make the runner group build-mojo in MojoKata (gh, above): an organization on "
-                      "GitHub's Free plan has only its Default group", out.stderr)
+        self.assertIn("and GitHub didn't let its Default runner group allow public repositories (gh, above), which a "
+                      "public project's jobs need (HudKata's): in MojoKata's Settings > Actions > Runner groups > Default, "
+                      "check Allow public repositories, then run mac/runner.sh again", out.stderr)
         # before the loop was stopped
         self.assertFalse(any("bootout" in c for c in self.calls("launchctl")), self.calls("launchctl"))
+
+    def test_only_a_refusal_for_the_plan_falls_back(self):
+        for error, why in (
+            ("Resource not accessible by personal access token", "the token is a fine-grained one"),
+            ("Something else went wrong", "that isn't a refusal for the organization's plan, so the script doesn't "
+                                          "fall back to its Default group"),
+        ):
+            out = self.free_plan(post_error=error)
+            self.assertEqual(out.returncode, 1, error)
+            self.assertIn(why, out.stderr, error)
+            self.assertNotIn("Default runner group", out.stderr)
+            self.assertFalse(any("bootout" in c for c in self.calls("launchctl")), self.calls("launchctl"))
+            self.assertFalse(any(c.startswith("api -X PATCH") for c in self.calls("gh")), self.calls("gh"))
+            shutil.rmtree(os.path.dirname(self.state))
+            self.forget()
 
     def test_a_token_that_cant_stops_it(self):
         self.pf_installed()
@@ -1198,7 +1280,7 @@ class MacRunner(unittest.TestCase):
         self.assertEqual(sorted(self.get_github()["runners"]["orgs/MojoKata"]), ["300"])
         self.assertIn("this Mac's runners in MojoKata (intel-0a1b2c3d-...) are deleted", out.stderr)
         self.assertIn("the runner group build-mojo stays in MojoKata, as other Macs' runners are in it", out.stderr)
-        self.assertEqual(len(self.get_github()["groups"]), 1)
+        self.assertEqual(len(self.get_github()["groups"]), 2)
         self.no_writes_but_runners()
         self.assertFalse(any("runner-groups" in c and " -X " in c for c in self.calls("gh")), self.calls("gh"))
 

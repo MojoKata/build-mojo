@@ -39,7 +39,18 @@
 # are registered there, in its runner group build-mojo, which setting it up makes (or finds) for
 # selected repositories alone, every projects file's (whichever Macs it lists), public ones allowed
 # (HudKata is public: safe here, as the routing and the guard admit no job but a trusted login's),
-# and keeps in step with the projects files. gh signs in with a fine-grained token for the
+# and keeps in step with the projects files. GitHub's Free plan allows no group but the organization's
+# Default one: when GitHub says the organization is on it (its plan, where the token sees it), or
+# refuses the group with a 403 or 422 naming the plan (that alone, not any other failure, which
+# stops it), the runners go in the Default group instead (found by GitHub's default: true), made to
+# allow public repositories (when GitHub refuses that too, it stops, saying what to check in the
+# organization's Settings > Actions > Runner groups > Default). With the Default group, every
+# repository in the organization can target the runners' labels, so the guard in the VM is the only
+# barrier: a job from a repository that isn't a project's, or from an untrusted login, is refused by
+# its job-started hook before any of its steps run, which costs that job's clone and nothing more
+# (--probe checks, in a clone, that it refuses a repository that isn't a project's). Setting it up,
+# --status and --probe say which group it is (~/.build-mojo/mac/group), and it tries its own group
+# first each time, so a plan that allows it moves the runners there. gh signs in with a fine-grained token for the
 # organization whose only permission is the organization's "Self-hosted runners: Read and write"
 # (mac/README.md, "The token"), kept in your login keychain (gh auth login --with-token), which the
 # loop and the watchdog read; setting it up checks it lists the runner groups and makes a
@@ -1393,25 +1404,40 @@ projects_record() {
 # Where the runners are, for GitHub's API: the organization's (a Mac set up before it: its
 # repository's, while it's moved, migrate)
 RUNNERS_AT=orgs/$ORG/actions
-# The runner group's "ID VISIBILITY ALLOWS-PUBLIC", or nothing when there's none; fails when GitHub
-# doesn't answer
-group_get() {
-    gh api --paginate "orgs/$ORG/actions/runner-groups" \
-        --jq ".runner_groups[] | select(.name == \"$GROUP_NAME\") | \"\\(.id) \\(.visibility) \\(.allows_public_repositories)\""
+# The group the runners are in, as setting it up last found it (GROUP_RECORD): build-mojo, the
+# script's own for the projects' repositories alone, or default, the organization's Default group,
+# where GitHub's Free plan, which allows no other, leaves them; build-mojo before it's set up
+GROUP_RECORD=$STATE/group
+group_kind() { if [ "$(cat "$GROUP_RECORD" 2>/dev/null)" = default ]; then echo default; else echo build-mojo; fi; }
+# What the Default group means, said by setting it up, --status, the header and mac/README.md
+DEFAULT_ONLY="with the Default group, every repository in $ORG can target the runners' labels, so the guard in the VM is the only barrier: a job from a repository that isn't a project's, or from an untrusted login, is refused by its job-started hook before any of its steps run, which costs that job's clone and nothing more (on GitHub's Team plan, setting it up makes the group $GROUP_NAME, for the projects' repositories alone, in its place)"
+# The group, for what the script says: "its runner group build-mojo", or the Default one's
+group_said() {
+    if [ "$(group_kind)" = default ]; then
+        echo "its Default runner group (GitHub's Free plan: every repository in $ORG can target the runners' labels, and the guard in the VM is the only barrier)"
+    else
+        echo "its runner group $GROUP_NAME"
+    fi
 }
-# The runner group's ID; fails when there's none or GitHub doesn't answer
+# group_get [KIND]: the group of KIND (build-mojo, by its name; default, by GitHub's default: true,
+# whatever its name), "ID VISIBILITY ALLOWS-PUBLIC NAME", or nothing when there's none; fails when
+# GitHub doesn't answer
+group_get() {
+    if [ "${1:-$(group_kind)}" = default ]; then sel='.default == true'; else sel=".name == \"$GROUP_NAME\""; fi
+    gg=$(gh api --paginate "orgs/$ORG/actions/runner-groups" \
+        --jq ".runner_groups[] | select($sel) | \"\\(.id) \\(.visibility) \\(.allows_public_repositories) \\(.name)\"") || return 1
+    printf '%s\n' "$gg" | sed -n 1p
+}
+# The ID of the group the runners go in (group_kind); fails when there's none or GitHub doesn't answer
 group_id() {
     g=$(group_get) || return 1
     [ -n "$g" ] || return 1
     echo "${g%% *}"
 }
 
-# The runner group made, or found, and kept as the projects files say: for selected repositories
-# alone, every projects file's (whichever Macs it lists: each Mac's runners take only the jobs for
-# its labels, and its guard only its projects'), public ones allowed, as a public project's are
-# (HudKata's), which is safe here as no job but a trusted login's gets past the routing and the guard.
-# GROUP_ID, its ID.
-group_sync() {
+# The projects' repositories' IDs, sorted, space separated (WANT), and their -F arguments for
+# GitHub's API (WANT_ARGS: set -- $WANT_ARGS is unsafe, so group_repos rebuilds them)
+projects_repo_ids() {
     want=
     for repo in $(jq -r .repo "$PROJECTS"/*.json | sort -u); do
         id=$(gh api "repos/$repo" --jq .id 2>/dev/null) ||
@@ -1419,34 +1445,104 @@ group_sync() {
         want="$want $id"
     done
     # shellcheck disable=SC2086 # its words
-    want=$(printf '%s\n' $want | sort -n | tr '\n' ' ')
-    g=$(group_get) || die "gh can't list $ORG's runner groups (above): $TOKEN_HOW"
+    WANT=$(printf '%s\n' $want | sort -n | tr '\n' ' ')
+}
+# group_repos ID NAME: the group's repositories, as the projects files have them
+group_repos() {
+    gr_id=$1 gr_name=$2
+    have=$(gh api --paginate "orgs/$ORG/actions/runner-groups/$gr_id/repositories" --jq '.repositories[].id') ||
+        die "gh can't list the runner group $gr_name's repositories (above)"
+    # shellcheck disable=SC2086 # its words
+    have=$(printf '%s\n' $have | sort -n | tr '\n' ' ')
+    [ "$have" != "$WANT" ] || return 0
     set --
-    for id in $want; do set -- "$@" -F "selected_repository_ids[]=$id"; done
+    for id in $WANT; do set -- "$@" -F "selected_repository_ids[]=$id"; done
+    gh api -X PUT "orgs/$ORG/actions/runner-groups/$gr_id/repositories" "$@" > /dev/null ||
+        die "GitHub didn't set the runner group $gr_name's repositories (gh, above)"
+    say "the runner group $gr_name's repositories, as the projects files have them: $(jq -r .repo "$PROJECTS"/*.json | sort -u | tr '\n' ' ' | sed 's/ $//')"
+}
+
+# The runner group made, or found, and kept as the projects files say: build-mojo, for selected
+# repositories alone, every projects file's (whichever Macs it lists: each Mac's runners take only
+# the jobs for its labels, and its guard only its projects'), public ones allowed, as a public
+# project's are (HudKata's), which is safe here as no job but a trusted login's gets past the routing
+# and the guard. When GitHub refuses that group for the organization's plan (its Free plan allows
+# only the Default group), and only then, the Default group in its place (default_group). GROUP_ID,
+# its ID; GROUP_RECORD, which.
+group_sync() {
+    projects_repo_ids
+    g=$(group_get build-mojo) || die "gh can't list $ORG's runner groups (above): $TOKEN_HOW"
     if [ -z "$g" ]; then
-        g=$(gh api -X POST "orgs/$ORG/actions/runner-groups" -f name="$GROUP_NAME" -f visibility=selected \
-            -F allows_public_repositories=true "$@" \
-            --jq '"\(.id) \(.visibility) \(.allows_public_repositories)"') ||
-            die "GitHub didn't make the runner group $GROUP_NAME in $ORG (gh, above): an organization on GitHub's Free plan has only its Default group, and others need its Team plan; else $TOKEN_HOW"
-        say "the runner group $GROUP_NAME, made in $ORG, for the projects' repositories alone"
+        free=
+        if [ "$(gh api "orgs/$ORG" --jq '.plan.name // ""' 2>/dev/null)" = free ]; then
+            free="GitHub says $ORG is on its Free plan, which allows no runner group but the Default one"
+        else
+            set --
+            for id in $WANT; do set -- "$@" -F "selected_repository_ids[]=$id"; done
+            if ! out=$(gh api -X POST "orgs/$ORG/actions/runner-groups" -f name="$GROUP_NAME" -f visibility=selected \
+                -F allows_public_repositories=true "$@" \
+                --jq '"\(.id) \(.visibility) \(.allows_public_repositories) \(.name)"' 2>&1); then
+                out=$(printf '%s' "$out" | tr '\n' ' ' | sed 's/ *$//')
+                # a refusal for the plan, precisely: GitHub's 403 or 422 naming the plan, not the
+                # token's permission (which is the token's to fix) nor any other failure
+                low=$(printf '%s' "$out" | tr '[:upper:]' '[:lower:]')
+                case $low in
+                    *"http 403"* | *"http 422"*) ;;
+                    *) die "GitHub didn't make the runner group $GROUP_NAME in $ORG ($out): $TOKEN_HOW" ;;
+                esac
+                case $low in
+                    *"not accessible by"* | *"must have admin"* | *"permission"*)
+                        die "GitHub didn't make the runner group $GROUP_NAME in $ORG ($out): $TOKEN_HOW" ;;
+                    *plan* | *upgrade*) free="GitHub refused the runner group $GROUP_NAME for $ORG's plan ($out)" ;;
+                    *) die "GitHub didn't make the runner group $GROUP_NAME in $ORG ($out): that isn't a refusal for the organization's plan, so the script doesn't fall back to its Default group" ;;
+                esac
+            else
+                g=$out
+                say "the runner group $GROUP_NAME, made in $ORG, for the projects' repositories alone"
+            fi
+        fi
+        if [ -n "$free" ]; then
+            default_group "$free"
+            return
+        fi
     fi
     GROUP_ID=${g%% *}
     case $GROUP_ID in '' | *[!0-9]*) die "GitHub's runner group $GROUP_NAME in $ORG has no ID ('$g')" ;; esac
-    if [ "${g#* }" != "selected true" ]; then
+    # shellcheck disable=SC2086 # its words
+    set -- $g
+    if [ "$2 $3" != "selected true" ]; then
         gh api -X PATCH "orgs/$ORG/actions/runner-groups/$GROUP_ID" -f name="$GROUP_NAME" -f visibility=selected \
             -F allows_public_repositories=true > /dev/null ||
             die "GitHub didn't set the runner group $GROUP_NAME for selected repositories, public ones allowed (gh, above)"
-        say "the runner group $GROUP_NAME: for selected repositories, public ones allowed (it was: ${g#* })"
+        say "the runner group $GROUP_NAME: for selected repositories, public ones allowed (it was: $2 $3)"
     fi
-    have=$(gh api --paginate "orgs/$ORG/actions/runner-groups/$GROUP_ID/repositories" --jq '.repositories[].id') ||
-        die "gh can't list the runner group $GROUP_NAME's repositories (above)"
-    # shellcheck disable=SC2086 # its words
-    have=$(printf '%s\n' $have | sort -n | tr '\n' ' ')
-    if [ "$have" != "$want" ]; then
-        gh api -X PUT "orgs/$ORG/actions/runner-groups/$GROUP_ID/repositories" "$@" > /dev/null ||
-            die "GitHub didn't set the runner group $GROUP_NAME's repositories (gh, above)"
-        say "the runner group $GROUP_NAME's repositories, as the projects files have them: $(jq -r .repo "$PROJECTS"/*.json | sort -u | tr '\n' ' ' | sed 's/ $//')"
+    group_repos "$GROUP_ID" "$GROUP_NAME"
+    mkdir -p "$STATE"
+    echo build-mojo > "$GROUP_RECORD"
+}
+
+# default_group WHY: the organization's Default group (GitHub's default: true, whatever its name) as
+# the runners' group, public repositories allowed (a public project's jobs need it); its repositories
+# the projects' when it's for selected ones. What that means is said ($DEFAULT_ONLY).
+default_group() {
+    d=$(group_get default) || die "gh can't list $ORG's runner groups (above): $TOKEN_HOW"
+    [ -n "$d" ] || die "$1; but $ORG's runner groups have no Default group (default: true): gh api orgs/$ORG/actions/runner-groups"
+    GROUP_ID=${d%% *}
+    case $GROUP_ID in '' | *[!0-9]*) die "GitHub's Default runner group in $ORG has no ID ('$d')" ;; esac
+    rest=${d#* }
+    vis=${rest%% *}
+    rest=${rest#* }
+    pub=${rest%% *}
+    dname=${rest#* }
+    if [ "$pub" != true ]; then
+        gh api -X PATCH "orgs/$ORG/actions/runner-groups/$GROUP_ID" -f name="$dname" -F allows_public_repositories=true > /dev/null ||
+            die "$1, and GitHub didn't let its Default runner group allow public repositories (gh, above), which a public project's jobs need (HudKata's): in $ORG's Settings > Actions > Runner groups > Default, check Allow public repositories, then run mac/runner.sh again"
+        say "$ORG's Default runner group ($dname): public repositories allowed"
     fi
+    if [ "$vis" = selected ]; then group_repos "$GROUP_ID" "$dname"; fi
+    mkdir -p "$STATE"
+    echo default > "$GROUP_RECORD"
+    say "$1: the runners go in $ORG's Default runner group ($dname, ID $GROUP_ID). Note: $DEFAULT_ONLY"
 }
 
 # The token makes a just-in-time runner in the group, as the loop does for each clone: one named for
@@ -1455,7 +1551,7 @@ jit_check() {
     n="$(mac_id)-token-check-$(date +%s)"
     r=$(gh api -X POST "orgs/$ORG/actions/runners/generate-jitconfig" -f name="$n" -F runner_group_id="$GROUP_ID" \
         -f work_folder=_work -f 'labels[]=build-mojo-token-check' --jq .runner.id) ||
-        die "gh can't make a just-in-time runner in $ORG's runner group $GROUP_NAME (above): $TOKEN_HOW"
+        die "gh can't make a just-in-time runner in $ORG's runner group $(group_get | cut -d' ' -f4-) (above): $TOKEN_HOW"
     gh api -X DELETE "orgs/$ORG/actions/runners/$r" > /dev/null 2>&1 ||
         say "the token check's runner $n isn't deleted on GitHub: it never runs, and GitHub deletes it within a day"
 }
@@ -1503,7 +1599,11 @@ org_runners_off() {
             say "GitHub didn't list $ORG's runners ($rs): any of this Mac's left there ($p...) go by themselves, as GitHub deletes a just-in-time runner offline for a day"
         fi
     fi
-    say "the runner group $GROUP_NAME stays in $ORG, as other Macs' runners are in it: its Settings > Actions > Runner groups deletes it once no Mac is left"
+    if [ "$(group_kind)" = default ]; then
+        say "$ORG's Default runner group stays, as it's the organization's own"
+    else
+        say "the runner group $GROUP_NAME stays in $ORG, as other Macs' runners are in it: its Settings > Actions > Runner groups deletes it once no Mac is left"
+    fi
 }
 
 # Whether a runner of the script's, any slot's, is running a job. Each is deleted on GitHub first,
@@ -1788,7 +1888,7 @@ one_job() {
     fi
     # at the organization, in its runner group, named for this Mac and the clone, with the labels of
     # the projects that list this Mac (as the golden VM was set up with them)
-    gid=$(group_id) || { log "$name: no runner group $GROUP_NAME in $ORG, or GitHub didn't answer (mac/runner.sh makes it)"; return 1; }
+    gid=$(group_id) || { log "$name: no runner group for it in $ORG ($(group_kind)), or GitHub didn't answer (mac/runner.sh makes or finds it)"; return 1; }
     set --
     for l in $(runner_labels); do set -- "$@" -f "labels[]=$l"; done
     jit=$(gh api -X POST "orgs/$ORG/actions/runners/generate-jitconfig" -f name="$(mac_id)-$name" \
@@ -2855,7 +2955,8 @@ setup() {
         sleep 20
     done
     watchdog_on
-    say "a clone's runner is online in $ORG's runner group $GROUP_NAME, labelled $(runner_labels): the $CHIP Mac jobs of $(mac_repos "$SET_UP") that the routing action sends to those labels run here, each in its own clone"
+    if [ "$(group_kind)" = default ]; then say "Note: $DEFAULT_ONLY"; fi
+    say "a clone's runner is online in $ORG, $(group_said), labelled $(runner_labels): the $CHIP Mac jobs of $(mac_repos "$SET_UP") that the routing action sends to those labels run here, each in its own clone"
     if [ "$RUNNER_COUNT" -gt 1 ]; then
         say "$RUNNER_COUNT clones at once, each in its slot, with its own log (slot 2's: $STATE/loop-2.log); mac/runner.sh --status shows each"
     fi
@@ -2993,6 +3094,7 @@ probe() {
     if [ "$BACKEND" = fusion ]; then tool="VMware Fusion $(fusion_version), $VMRUN"; else tool="Tart $TART_VERSION"; fi
     report ok "the Mac: $CHIP, macOS $(sw_vers -productVersion), logged in; its VMs by $tool"
     if gh_ok; then report ok "gh: lists $ORG's runner groups, by its own login"; else report FAIL "$GH_PROBLEM"; fails=$((fails + 1)); fi
+    if [ "$(group_kind)" = default ]; then report note "the runners are in $ORG's Default runner group: $DEFAULT_ONLY"; fi
     if [ -n "$(mac_labels "$PROJECTS")" ]; then
         report ok "the projects that list this Mac, $MAC_NAME: $(mac_repos "$PROJECTS")"
     else
@@ -3089,7 +3191,7 @@ status() {
     else
         echo "the Mac: $CHIP; Tart $TART_VERSION: $TART"
     fi
-    echo "the organization: $ORG, its runner group $GROUP_NAME; this Mac: $MAC_NAME$([ ! -s "$MAC_ID_FILE" ] || echo ", its runners named $(cat "$MAC_ID_FILE")-<clone>")"
+    echo "the organization: $ORG, $(group_said); this Mac: $MAC_NAME$([ ! -s "$MAC_ID_FILE" ] || echo ", its runners named $(cat "$MAC_ID_FILE")-<clone>")"
     b=$(before_org)
     if [ -n "$b" ]; then echo "set up before the organization step, its runners $b's own: mac/runner.sh moves it to $ORG's"; fi
     if [ -d "$SET_UP" ]; then

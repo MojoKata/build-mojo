@@ -4,11 +4,14 @@ first argument) that the tests set and read. Its errors are gh's ("... (HTTP 404
 its --jq is jq's own. Anything else it's asked (a repository's variables, say) is a 404, so a test
 sees it in the calls the wrapper logs.
 
-The state: "groups", each {"id", "name", "visibility", "allows_public_repositories", "repos": [IDs]};
+The state: "groups", each {"id", "name", "default", "visibility", "allows_public_repositories",
+"repos": [IDs]}; "plan", the organization's plan as GET orgs/ORG shows it (none: not shown, as to a
+token that isn't an owner's classic one);
 "repo_ids", {"OWNER/NAME": ID}; "runners", {"orgs/ORG" or "repos/OWNER/NAME": {ID: {"name",
 "status", "busy", "labels", "group"}}}; "deny", the prefixes ("repos/OWNER/NAME/actions/runners")
 it answers 403 to, as for a token without that repository's administration; "no_groups", that
-making a runner group is refused (GitHub's Free plan). With $STUB_JIT, a clone's just-in-time runner is
+making a runner group is refused, with a 403 naming the plan (GitHub's Free plan), or "post_error",
+with that 403's message instead; "default_locked", that the Default group can't be changed. With $STUB_JIT, a clone's just-in-time runner is
 given (the token check's always is)."""
 
 import fcntl
@@ -71,7 +74,8 @@ def main():
 
 
 def group_view(g):
-    return {k: g[k] for k in ("id", "name", "visibility", "allows_public_repositories")}
+    return dict({k: g[k] for k in ("id", "name", "visibility", "allows_public_repositories")},
+                default=g.get("default", False))
 
 
 def answer(state, method, path, fields):
@@ -88,9 +92,13 @@ def answer(state, method, path, fields):
             if method == "GET":
                 return {"total_count": len(groups), "runner_groups": [group_view(g) for g in groups]}
             if method == "POST":
+                if state.get("post_error"):
+                    fail(403, state["post_error"])
                 if state.get("no_groups"):
-                    fail(403, "Your organization's plan doesn't allow runner groups")
-                g = {"id": 7 + len(groups), "name": one["name"], "visibility": one.get("visibility", "all"),
+                    fail(403, "Runner groups are not available on your organization's current plan")
+                ids = [g["id"] for g in groups]
+                g = {"id": 7 if 7 not in ids else max(ids) + 1, "name": one["name"], "default": False,
+                     "visibility": one.get("visibility", "all"),
                      "allows_public_repositories": one.get("allows_public_repositories", False),
                      "repos": many("selected_repository_ids")}
                 groups.append(g)
@@ -99,6 +107,8 @@ def answer(state, method, path, fields):
         if g is None:
             fail(404, "Not Found")
         if len(parts) == 5 and method == "PATCH":
+            if g.get("default") and state.get("default_locked"):
+                fail(403, "Resource not accessible by personal access token")
             for k in ("name", "visibility", "allows_public_repositories"):
                 if k in one:
                     g[k] = one[k]
@@ -110,6 +120,9 @@ def answer(state, method, path, fields):
                 g["repos"] = many("selected_repository_ids")
                 return None
         fail(404, "Not Found")
+    # orgs/ORG
+    if parts[:1] == ["orgs"] and len(parts) == 2 and method == "GET":
+        return dict({"login": parts[1]}, **({"plan": {"name": state["plan"]}} if "plan" in state else {}))
     # repos/OWNER/NAME
     if parts[:1] == ["repos"] and len(parts) == 3 and method == "GET":
         ids = state.setdefault("repo_ids", {})

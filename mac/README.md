@@ -147,7 +147,9 @@ to a Mac only when the run is trusted, and the runner's own job-started hook, th
 golden VM, which no job can change and which fails any job that isn't of a project that lists this
 Mac, from its repository and its workflow file, one of its `jobs`, and on a push to its branch, a
 run by hand by trusted logins, or a pull request by a trusted login whose head is the project's
-repository or a trusted login's. An organization's member or a collaborator is not enough. An
+repository or a trusted login's. While the runners are in the organization's Default group
+(GitHub's Free plan, below), any repository there can ask for their labels, and the guard is the
+only barrier. An organization's member or a collaborator is not enough. An
 admin's approval before a fork's pull request runs is no barrier to count on: GitHub's default asks
 it only of a first-time contributor, and HudKata's setting
 ([`scripts/repo-admin.sh`](https://github.com/MojoKata/HudKata/blob/master/scripts/repo-admin.sh)) of anyone outside the organization. As a pull request runs its own copy of
@@ -175,11 +177,29 @@ runner, `hudkata-mac`, deregistered.
 **The runner group.** Setting it up makes the organization's runner group `build-mojo`, or finds
 it: for selected repositories (every projects file's, whichever Macs it lists, as each Mac's runners
 take only the jobs for their labels and its guard only its projects'), public ones allowed, and
-keeps its repositories in step with the projects files each time it runs. A custom runner group
-needs the organization on GitHub's Team plan; on the Free plan GitHub refuses it, and setting it up
-stops, saying so. `--remove` deletes this Mac's runners (by their names, which start with its ID,
-`~/.build-mojo/mac/mac-id`) and leaves the group, as other Macs' runners are in it: the
-organization's Settings > Actions > Runner groups deletes it once no Mac is left.
+keeps its repositories in step with the projects files each time it runs. `--remove` deletes this
+Mac's runners (by their names, which start with its ID, `~/.build-mojo/mac/mac-id`) and leaves the
+group, as other Macs' runners are in it: the organization's Settings > Actions > Runner groups
+deletes it once no Mac is left.
+
+**On GitHub's Free plan** (MojoKata's, today), an organization has no runner group but its Default
+one, and GitHub refuses `build-mojo`. Setting it up tries `build-mojo` first each time, and only
+when GitHub says the organization is on the Free plan (its plan, where the token sees it), or refuses
+the group with a 403 or 422 that names the plan, does it use the **Default group** instead: found by
+GitHub's `default: true` (not by its name), made to allow public repositories (HudKata's jobs need
+it). If GitHub refuses that too, setting it up stops and says what to do: in the organization's
+Settings > Actions > Runner groups > Default, check *Allow public repositories*, then run it again.
+Any other failure to make the group (the token's permission, anything else) stops it, and doesn't
+fall back. Setting it up, `--status` and `--probe` say which group the runners are in
+(`~/.build-mojo/mac/group`), and `--remove` leaves the Default group, the organization's own.
+
+**What the Default group means:** every repository in the organization, not only the projects',
+can target the runners' labels, so **the guard in the VM is the only barrier**. A job from a
+repository that isn't a project's, or from an untrusted login, is refused by the runner's
+job-started hook before any of its steps run: it costs that job's clone, and nothing more (no secret
+is on the Mac or in the clone, and the clone is deleted after it). `--probe` checks, in a clone,
+that the guard refuses a job of a repository that isn't a project's. On the Team plan, the runners
+move to `build-mojo`, for the projects' repositories alone, the next time it's set up.
 
 **The token.** Each Mac signs in with a fine-grained personal access token for the organization
 whose only permission is the organization's *Self-hosted runners: Read and write*, which registers
@@ -454,15 +474,17 @@ fail, and `curl -fsS https://api.github.com/zen` works.
 
 1. The Mac: its chip, macOS, the login session, and Fusion's version and `vmrun`. The pf anchor's
    LaunchDaemon is installed first, if it isn't (sudo asks for your password).
-2. `gh`: it lists the organization's runner groups, by its own login, and the projects that list
-   this Mac. A FAIL here doesn't stop the probe, which changes nothing on GitHub.
+2. `gh`: it lists the organization's runner groups, by its own login, the projects that list
+   this Mac, and, while its runners are in the organization's Default group, what that means. A FAIL
+   here doesn't stop the probe, which changes nothing on GitHub.
 3. The golden VM: ready from before, or set up as above.
 4. A clone of it, linked to the snapshot: cloned, started headless (`vmrun start ... nogui`), its
    IP (from VMware Tools, else Fusion's DHCP lease) and its SSH, each within 5 minutes, by the
    script's key and the golden VM's host key.
 5. In the clone: macOS 26 on `x86_64`, SIP off, admin logged in by itself, SSH by key alone, the
-   tools the jobs use, GitHub's runner with none registered, the guard, and the runner's
-   LaunchAgent in admin's GUI session.
+   tools the jobs use, GitHub's runner with none registered, the guard with the routing rule and the
+   projects files, that the guard refuses a job of a repository that isn't a project's (the only
+   barrier, with the Default group), and the runner's LaunchAgent in admin's GUI session.
 6. The 30 grants in each of TCC's two databases, and the grants as macOS applies them. A one-shot
    LaunchAgent in admin's GUI session runs `/bin/bash`, as the runner's does, and asks for
    Accessibility, Screen Recording and Apple Events to System Events.
