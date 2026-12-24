@@ -1,0 +1,51 @@
+# mac-gh-builder's CI, on every pull request and push to main (and by hand). `check`: mac-runner.sh's
+# syntax (sh -n) and lints (shellcheck, as POSIX sh, the image's own, else Ubuntu's), and its tests
+# against stand-ins for the Mac's commands (python3 -m unittest, the standard library only: nothing
+# to install). `ci` is the one check the branch requires, and passes only when every job before it
+# did. Each action is GitHub's own and pinned by its commit SHA, as MojoKata/HudKata's are.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Syntax
+        run: sh -n mac-runner.sh
+      - name: shellcheck
+        run: |
+          command -v shellcheck >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q shellcheck; }
+          shellcheck --version
+          shellcheck -s sh mac-runner.sh
+      - name: Tests
+        run: python3 -m unittest discover -s tests -v
+
+  ci:
+    if: always()
+    needs: [check]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every job passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          [ -n "$RESULTS" ] || exit 1
+          for r in $RESULTS; do [ "$r" = success ] || exit 1; done
