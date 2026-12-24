@@ -219,6 +219,14 @@ CPUS=${BUILD_MOJO_VM_CPUS:-4}
 MEMORY=${BUILD_MOJO_VM_MEMORY:-$MEMORY_MB}
 DISK=${BUILD_MOJO_VM_DISK:-100}
 DISPLAY_SIZE=${BUILD_MOJO_VM_DISPLAY:-1920x1080}
+case $DISPLAY_SIZE in
+    [1-9]*x[1-9]*) case ${DISPLAY_SIZE%x*}${DISPLAY_SIZE#*x} in *[!0-9]*) DISPLAY_SIZE=bad ;; esac ;;
+    *) DISPLAY_SIZE=bad ;;
+esac
+[ "$DISPLAY_SIZE" != bad ] || { echo "mac/runner.sh: BUILD_MOJO_VM_DISPLAY: WIDTHxHEIGHT, as 1920x1080" >&2; exit 2; }
+# Fusion's display memory for it: 4 bytes a pixel, rounded up to MB, twice over. Without svga.autodetect
+# Fusion gives 4 MB, room for no more than 1024 x 768 at 32 bits, all a macOS guest then offers (Dec 24)
+VRAM=$(( ( (${DISPLAY_SIZE%x*} * ${DISPLAY_SIZE#*x} * 4 + 1048575) / 1048576 ) * 2 * 1048576 ))
 # 1 (the default): keep the Mac from sleeping when idle while the loop runs (caffeinate -i), as a
 # sleeping Mac takes no job; its display still sleeps, and a closed laptop lid still sleeps the Mac.
 # 0: let it sleep
@@ -418,7 +426,7 @@ vmx_size() {
     vmx_set "$1" numvcpus "$CPUS" && vmx_set "$1" cpuid.coresPerSocket "$CPUS" &&
         vmx_set "$1" memsize "$MEMORY" && vmx_set "$1" svga.autodetect FALSE &&
         vmx_set "$1" svga.maxWidth "${DISPLAY_SIZE%x*}" && vmx_set "$1" svga.maxHeight "${DISPLAY_SIZE#*x}" &&
-        vmx_set "$1" mainMem.useNamedFile FALSE
+        vmx_set "$1" svga.vramSize "$VRAM" && vmx_set "$1" mainMem.useNamedFile FALSE
 }
 
 vm_exists() {
