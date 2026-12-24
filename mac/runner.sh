@@ -1225,13 +1225,29 @@ put "$HOME/Library/LaunchAgents/com.mojokata.build-mojo.vm.runner.plist" "$TMP/r
 # vmware-resolutionSet asks the VM's display for the size itself (Dec 24). Tart sets it from outside.
 set_res="/Library/Application Support/VMware Tools/vmware-resolutionSet"
 if [ -x "$set_res" ]; then
+    # At login, Tools' own services may not be up yet, and the screen may come up at what macOS kept
+    # (1680 x 1050 on the owner's clone, Dec 24): asked again until the screen is at it, for 2 minutes
+    cat > "$TMP/display" <<EOF
+#!/bin/sh
+# Written by mac/runner.sh (github.com/MojoKata/build-mojo): the screen at $DISPLAY_SIZE, at login
+i=0
+while [ "\$i" -lt 60 ]; do
+    "$set_res" ${DISPLAY_SIZE%x*} ${DISPLAY_SIZE#*x} >/dev/null 2>&1
+    sleep 2
+    system_profiler SPDisplaysDataType 2>/dev/null | grep -q "Resolution: ${DISPLAY_SIZE%x*} x ${DISPLAY_SIZE#*x}" && exit 0
+    i=\$((i + 1))
+done
+exit 1
+EOF
+    put build-mojo-display.sh "$TMP/display"
+    chmod 755 build-mojo-display.sh
     cat > "$TMP/display.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
     <key>Label</key><string>com.mojokata.build-mojo.vm.display</string>
-    <key>ProgramArguments</key><array><string>$set_res</string><string>${DISPLAY_SIZE%x*}</string><string>${DISPLAY_SIZE#*x}</string></array>
+    <key>ProgramArguments</key><array><string>/bin/sh</string><string>$ROOT/build-mojo-display.sh</string></array>
     <key>RunAtLoad</key><true/>
     <key>LimitLoadToSessionType</key><string>Aqua</string>
 </dict>
@@ -1638,7 +1654,20 @@ check "SIP off" "SIP is on, so the grants can't be written: $again (it says how)
 # made by hand), reported, not judged
 if diskutil info / 2>/dev/null | grep -qi 'case-sensitive'; then ok "the disk: APFS, case-sensitive"; else ok "the disk: APFS, case-insensitive"; fi
 ok "the time zone: $(sudo -n systemsetup -gettimezone 2>/dev/null | sed 's/^Time Zone: //')"
-ok "the screen: $(system_profiler SPDisplaysDataType 2>/dev/null | sed -n 's/^ *Resolution: *//p' | head -n 1)"
+# The screen at DISPLAY_SIZE, as the tests measure windows against it: given 2 minutes after login
+# (on Fusion, its LaunchAgent sets it once Tools is up; Tart's is set from outside)
+screen=''
+i=0
+while [ "$i" -lt 60 ]; do
+    screen=$(system_profiler SPDisplaysDataType 2>/dev/null | sed -n 's/^ *Resolution: *//p' | head -n 1)
+    case $screen in "${DISPLAY_SIZE%x*} x ${DISPLAY_SIZE#*x}"*) break ;; esac
+    sleep 2
+    i=$((i + 1))
+done
+case $screen in
+    "${DISPLAY_SIZE%x*} x ${DISPLAY_SIZE#*x}"*) ok "the screen: $screen" ;;
+    *) no "the screen: ${screen:-none}, not $DISPLAY_SIZE (on Fusion, VMware Tools in the golden VM sets it: is it installed?): $again" ;;
+esac
 # shellcheck disable=SC2016 # expanded by the check
 check "admin logged in by itself (auto-login): the GUI session the runner runs in" \
     "no one is logged in at its screen (FileVault on, or admin's password not admin?): $again" \
