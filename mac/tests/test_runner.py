@@ -688,7 +688,8 @@ class MacRunner(unittest.TestCase):
                       "host-only network vmnet1, 172.16.41.0/24, its NAT on en0", self.network())
         original = read(self.pf_status)
         for key, value, why in (
-            ("time", str(int(time.time()) - 200), "status is 200 seconds old, not under 180"),
+            # (" seconds old" with any age at 200 or more: a slow runner adds a second or two)
+            ("time", str(int(time.time()) - 200), " seconds old, not under 180"),
             ("error", "pfctl failed", f"{PF_LABEL} says: pfctl failed"),
             ("pf", None, "doesn't say pf is enabled"),
             ("forwarding", None, "doesn't say IP forwarding is on"),
