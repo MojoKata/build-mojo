@@ -1,5 +1,5 @@
 #!/bin/sh
-# mac-runner.sh [--status | --stop | --remove [--force] | --probe]: a repository's Apple silicon Mac
+# mac/runner.sh [--status | --stop | --remove [--force] | --probe]: a repository's Apple silicon Mac
 # CI jobs (MojoKata/HudKata's `unit` and `macos` on macos-26) on a Mac of your own, each in a fresh
 # macOS 26 virtual machine made for it and deleted after it, when GitHub's own Apple silicon runners
 # are short (README.md). Run it in Terminal on an Apple silicon Mac on macOS 26, logged in (Tart
@@ -8,18 +8,18 @@
 # your password for sudo once (step 2). On an Intel Mac it runs the VMs with VMware Fusion instead,
 # but no job yet (Intel, below).
 #
-#     mac-runner.sh            set it up, or again after a change: each step below checks first
-#     mac-runner.sh --status   the golden VM, the loop, its clone and runner, and the switch
-#     mac-runner.sh --stop     the switch off (the jobs back on GitHub's Macs), then the loop stopped
+#     mac/runner.sh            set it up, or again after a change: each step below checks first
+#     mac/runner.sh --status   the golden VM, the loop, its clone and runner, and the switch
+#     mac/runner.sh --stop     the switch off (the jobs back on GitHub's Macs), then the loop stopped
 #                              and its clone deleted
-#     mac-runner.sh --remove   the same, then the golden VM and the image (if the script made the one
+#     mac/runner.sh --remove   the same, then the golden VM and the image (if the script made the one
 #                              and pulled the other), Softnet, its key and the script's Tart deleted
-#     mac-runner.sh --probe    the golden VM set up (steps 3 to 6), or the one there if it's ready,
+#     mac/runner.sh --probe    the golden VM set up (steps 3 to 6), or the one there if it's ready,
 #                              then a clone of it started headless and checked, each step ok or FAIL
 #                              with what to do, and deleted: its IP, its SSH, what step 5 put in it,
 #                              the grants as the jobs' shell sees them, and the network
-#     mac-runner.sh --loop     the loop (step 7: its LaunchAgent runs it)
-#     mac-runner.sh --watchdog the watchdog's check, once (step 8: its LaunchAgent runs it)
+#     mac/runner.sh --loop     the loop (step 7: its LaunchAgent runs it)
+#     mac/runner.sh --watchdog the watchdog's check, once (step 8: its LaunchAgent runs it)
 #
 # Setting it up, --stop and --remove each turn the switch (step 8) off first, so no job lands while
 # they work, then refuse while a clone's runner is running a job, unless --force, leaving it as it was.
@@ -28,28 +28,28 @@
 # nothing a job does reaches a later one, as the guard (below), the grants and all the rest come
 # from the golden VM each time, and no job runs in that.
 #
-# The repository: MAC_RUNNER_REPO, as OWNER/NAME (MojoKata/HudKata by default), is the one the
+# The repository: BUILD_MOJO_REPO, as OWNER/NAME (MojoKata/HudKata by default), is the one the
 # clones' runners register with and gh must be an admin of, whose variables the script sets (the
 # switch, HUDKATA_MAC_RUNNER or HUDKATA_MAC_RUNNER_INTEL, and HUDKATA_MAC_TRUSTED, by those names
 # whatever the repository) and whose jobs alone the guard lets run; its ci.yml reads them as
 # MojoKata/HudKata's does. A Mac serves one repository at a time: setting it up and --probe record it
-# (~/.hudkata-mac-runner/repo; a Mac set up before the record served MojoKata/HudKata), and the loop
+# (~/.build-mojo/mac/repo; a Mac set up before the record served MojoKata/HudKata), and the loop
 # and the watchdog get it from their LaunchAgents. A run naming another stops, saying which it
 # serves, so its switch, runners and guard aren't left behind: --remove first, then the other.
 #
 # Setting it up:
 #   1. Tart (Cirrus Labs, now OpenAI; Apple's Virtualization framework), the version below: the one
-#      on PATH if it is that version, else its release, checked by its SHA-256, in ~/.hudkata-mac-runner.
+#      on PATH if it is that version, else its release, checked by its SHA-256, in ~/.build-mojo/mac.
 #   2. Softnet (github.com/openai/softnet), Tart's network isolation (the network, below), the version
-#      below, its release checked by its SHA-256, into /usr/local/libexec/hudkata-softnet-<version>:
+#      below, its release checked by its SHA-256, into /usr/local/libexec/build-mojo-softnet-<version>:
 #      root's and set-user-ID root, as Tart itself sets it, since it makes the VM's network as root
 #      before it drops to you. sudo asks for your password for that, once. The loop checks it (its
 #      owner, mode and SHA-256) before each clone.
-#   3. The golden VM, $HUDKATA_VM, cloned from Cirrus Labs' macOS 26 (Tahoe) base image, pinned by its
+#   3. The golden VM, $BUILD_MOJO_VM, cloned from Cirrus Labs' macOS 26 (Tahoe) base image, pinned by its
 #      digest (about 27 GB to download, once): auto-login as admin, passwordless sudo, Homebrew and its
 #      tools, and SIP off, as their image templates make it (github.com/cirruslabs/macos-image-templates).
 #      Its size is set from the variables below; its disk only ever grows. The script records the VM
-#      it clones (~/.hudkata-mac-runner/vm) and configures, resizes, stops or deletes no other: a VM
+#      it clones (~/.build-mojo/mac/vm) and configures, resizes, stops or deletes no other: a VM
 #      of that name it didn't make stops it. A VM it made before per-job clones, which ran every job in
 #      turn, is deleted and cloned again from the image, as those jobs could have left anything in it.
 #      --remove deletes the image from Tart's cache only if the script's clone pulled it.
@@ -73,9 +73,9 @@
 #   6. The golden VM shut down from inside (so what step 5 wrote is on its disk) and recorded as
 #      ready, which the loop waits for: it runs only while this sets it up, so it and a clone never
 #      run at once (macOS lets a Mac run two macOS VMs at a time, and Tart counts only running ones).
-#   7. The loop, a LaunchAgent of yours, com.mojokata.hudkata.mac-runner, a copy of this script in
-#      ~/.hudkata-mac-runner run from your login on and again whenever it stops, over and over:
-#      a. `tart clone` of the golden VM to a throwaway name, $HUDKATA_VM-job-<time>;
+#   7. The loop, a LaunchAgent of yours, com.mojokata.build-mojo.mac.runner, a copy of this script in
+#      ~/.build-mojo/mac run from your login on and again whenever it stops, over and over:
+#      a. `tart clone` of the golden VM to a throwaway name, $BUILD_MOJO_VM-job-<time>;
 #      b. the clone started headless, on Softnet (the network, below);
 #      c. its IP and its SSH (by the golden VM's host key), each within 5 minutes, else it didn't boot;
 #      d. a just-in-time runner for one job from GitHub (REST, "Create configuration for a just-in-time
@@ -83,20 +83,20 @@
 #         hudkata-mac, in the default group), its configuration put in the clone over SSH, where the
 #         LaunchAgent of step 5 starts the runner with it in admin's GUI session;
 #      e. waiting for that runner's one job, which GitHub deregisters it after; it ends too when the
-#         runner is online with no job for $HUDKATA_JIT_IDLE minutes (60: a fresh clone then), its
-#         job passes $HUDKATA_JOB_LIMIT minutes (60), it never comes online within 10 minutes, or it
+#         runner is online with no job for $BUILD_MOJO_JIT_IDLE minutes (60: a fresh clone then), its
+#         job passes $BUILD_MOJO_JOB_LIMIT minutes (60), it never comes online within 10 minutes, or it
 #         goes offline for 5 (the Mac slept, say, and GitHub gave up on the job);
 #      f. the runner deleted on GitHub if it's still there, so no job lands on it, then the clone
 #         stopped and deleted, and again from a. A failure waits a minute more each time, up to 10.
-#      The Mac is kept from sleeping when idle while the loop runs (caffeinate -i; HUDKATA_VM_AWAKE=0
-#      not; a closed laptop lid still sleeps it). Its log is ~/.hudkata-mac-runner/loop.log, and the
+#      The Mac is kept from sleeping when idle while the loop runs (caffeinate -i; BUILD_MOJO_VM_AWAKE=0
+#      not; a closed laptop lid still sleeps it). Its log is ~/.build-mojo/mac/loop.log, and the
 #      clones' Tart's clone.log.
-#   8. The watchdog, a LaunchAgent of yours, com.mojokata.hudkata.mac-runner.watchdog: every minute
+#   8. The watchdog, a LaunchAgent of yours, com.mojokata.build-mojo.mac.watchdog: every minute
 #      (and on waking), the copy of this script deletes the repository's variable HUDKATA_MAC_RUNNER
 #      while the loop isn't running or hasn't seen its runner online on GitHub in 10 minutes, so the
 #      jobs go to GitHub's Macs rather than wait a day for it, and sets it to `self-hosted` again once
 #      both are, which sends the Apple silicon Mac jobs to the clones (the repository's
-#      .github/workflows/ci.yml); its log is ~/.hudkata-mac-runner/watchdog.log. --stop and --remove
+#      .github/workflows/ci.yml); its log is ~/.build-mojo/mac/watchdog.log. --stop and --remove
 #      stop it first; it can't run while the Mac sleeps, so a job started then waits for the Mac to
 #      wake.
 #
@@ -122,26 +122,26 @@
 # Intel: the script picks the tool by the Mac's chip (sysctl hw.optional.arm64, which Rosetta
 # doesn't hide): Tart on Apple silicon, as above, and VMware Fusion on an Intel Mac, as Apple's
 # Virtualization framework runs macOS guests only on Apple silicon, and Fusion only on Intel. Fusion
-# is free (Broadcom's; its vmrun, in $HUDKATA_FUSION_APP, /Applications/VMware Fusion.app), and
+# is free (Broadcom's; its vmrun, in $BUILD_MOJO_FUSION_APP, /Applications/VMware Fusion.app), and
 # yours to install: the script stops without it, saying where it's from. All but the tool is the
 # same, from step 4 on: the runner, the guard, the grants, the loop and the watchdog, for the Intel
 # Mac's jobs (macos-26-intel), its runners labelled X64 and hudkata-mac-intel and its switch
 # HUDKATA_MAC_RUNNER_INTEL, which ci.yml doesn't read yet. Its steps differ in these:
 #   1, 2. VMware Fusion, opened once (it asks for your password for its helpers); no Softnet.
 #   3. The golden VM, made from Apple's installer, /Applications/Install macOS Tahoe.app (or
-#      $HUDKATA_MACOS_INSTALLER; softwareupdate --fetch-full-installer --full-installer-version 26.x
+#      $BUILD_MOJO_MACOS_INSTALLER; softwareupdate --fetch-full-installer --full-installer-version 26.x
 #      downloads it), as there's no pinned Intel image like Cirrus Labs': an install image from it
-#      (createinstallmedia, which sudo asks your password for), a disk of $HUDKATA_VM_DISK GB (set as
+#      (createinstallmedia, which sudo asks your password for), a disk of $BUILD_MOJO_VM_DISK GB (set as
 #      it's made: the disk of a VM with clones linked to it can't grow) and a .vmx of the VM's size,
-#      in ~/.hudkata-mac-runner/fusion. It starts in a window of Fusion's, where you do once by hand
+#      in ~/.build-mojo/mac/fusion. It starts in a window of Fusion's, where you do once by hand
 #      what Cirrus Labs' image templates did for Tart, which the script prints (and README.md says):
 #      SIP off at the installer (csrutil disable), macOS installed, the account admin with the
 #      password admin, Remote Login on and VMware Tools; it waits up to 3 hours for the VM's SSH.
 #   4. The VM's IP from VMware Tools in it (`vmrun getGuestIPAddress`), and the golden VM started
 #      headless (`vmrun start ... nogui`) once it's been set up.
 #   6. Once it's shut down, the install image detached and deleted, and a snapshot of it taken,
-#      hudkata-ready, which each clone is linked to: a clone takes only what its job writes.
-#   7. a. `vmrun clone ... linked -snapshot=hudkata-ready`; b. `vmrun start ... nogui`; f. `vmrun stop
+#      build-mojo-ready, which each clone is linked to: a clone takes only what its job writes.
+#   7. a. `vmrun clone ... linked -snapshot=build-mojo-ready`; b. `vmrun start ... nogui`; f. `vmrun stop
 #      ... hard`, then `vmrun deleteVM`. But the loop runs no job on Fusion yet (the network, below).
 # Fusion has no Softnet: its clones are on Fusion's NAT, NOT isolated from the Mac's local network or
 # its own services. Until a packet filter stands in for Softnet, setting it up stops once the golden
@@ -153,7 +153,7 @@ set -eu
 
 # --- what it pins and makes ---------------------------------------------------------------------
 # The repository it serves (the repository, above), and the one a Mac set up before the record served
-REPO=${MAC_RUNNER_REPO:-MojoKata/HudKata}
+REPO=${BUILD_MOJO_REPO:-MojoKata/HudKata}
 REPO_BEFORE=MojoKata/HudKata
 TART_VERSION=2.43.0
 TART_URL=https://github.com/openai/tart/releases/download/$TART_VERSION/tart.tar.gz
@@ -163,7 +163,7 @@ SOFTNET_VERSION=0.26.0
 SOFTNET_URL=https://github.com/openai/softnet/releases/download/$SOFTNET_VERSION/softnet.tar.gz
 SOFTNET_SHA256=8469759f9cdfaaba52a150b629877985129308461702bc074c3ad7727837db82
 SOFTNET_BIN_SHA256=2ea5572268f814317bc3944d1352032f1f4dafe00bfe453eefc64e9dc32627a3
-SOFTNET_DIR=/usr/local/libexec/hudkata-softnet-$SOFTNET_VERSION
+SOFTNET_DIR=/usr/local/libexec/build-mojo-softnet-$SOFTNET_VERSION
 SOFTNET=$SOFTNET_DIR/softnet
 # ghcr.io/cirruslabs/macos-tahoe-base:latest as it was on Dec 22, 2026 (built Dec 5)
 IMAGE=ghcr.io/cirruslabs/macos-tahoe-base@sha256:f747a1980f560701c3f91ea5559371df4d12d2ff78a4b0bf34ba2d48135bb51a
@@ -180,12 +180,12 @@ PYTHON_VERSION=3.14.11
 PYTHON_SHA256=ce89b7aaf6567e80fb08ff2e99626c5779ebf40cba81bcae477060a4b7eefbf9
 # VMware Fusion (Intel, above): where it's installed, the macOS installer its golden VM is made
 # from, the guest type its .vmx names (Fusion's for macOS 26), and the snapshot the clones link to
-FUSION_APP=${HUDKATA_FUSION_APP:-/Applications/VMware Fusion.app}
+FUSION_APP=${BUILD_MOJO_FUSION_APP:-/Applications/VMware Fusion.app}
 VMRUN=$FUSION_APP/Contents/Library/vmrun
 VDISK=$FUSION_APP/Contents/Library/vmware-vdiskmanager
-INSTALLER=${HUDKATA_MACOS_INSTALLER:-/Applications/Install macOS Tahoe.app}
-GUEST_OS=${HUDKATA_FUSION_GUEST_OS:-darwin25-64}
-SNAPSHOT=hudkata-ready
+INSTALLER=${BUILD_MOJO_MACOS_INSTALLER:-/Applications/Install macOS Tahoe.app}
+GUEST_OS=${BUILD_MOJO_FUSION_GUEST_OS:-darwin25-64}
+SNAPSHOT=build-mojo-ready
 
 # The tool, by the Mac's chip: Tart on Apple silicon (sysctl says so under Rosetta too, where uname
 # -m says x86_64), VMware Fusion on Intel
@@ -214,22 +214,22 @@ else
     RUSTUP_TRIPLE=aarch64-apple-darwin RUSTUP_SHA256=$RUSTUP_SHA256_arm64
 fi
 # The VM's size: CPUs, memory in MB, disk in GB, display in points
-CPUS=${HUDKATA_VM_CPUS:-4}
-MEMORY=${HUDKATA_VM_MEMORY:-$MEMORY_MB}
-DISK=${HUDKATA_VM_DISK:-100}
-DISPLAY_SIZE=${HUDKATA_VM_DISPLAY:-1920x1080}
+CPUS=${BUILD_MOJO_VM_CPUS:-4}
+MEMORY=${BUILD_MOJO_VM_MEMORY:-$MEMORY_MB}
+DISK=${BUILD_MOJO_VM_DISK:-100}
+DISPLAY_SIZE=${BUILD_MOJO_VM_DISPLAY:-1920x1080}
 # 1 (the default): keep the Mac from sleeping when idle while the loop runs (caffeinate -i), as a
 # sleeping Mac takes no job; its display still sleeps, and a closed laptop lid still sleeps the Mac.
 # 0: let it sleep
-AWAKE=${HUDKATA_VM_AWAKE:-1}
-VM=${HUDKATA_VM:-hudkata-mac}
+AWAKE=${BUILD_MOJO_VM_AWAKE:-1}
+VM=${BUILD_MOJO_VM:-build-mojo-mac}
 # The loop's limits, in minutes: a clone's runner online with no job, and its job
-IDLE=${HUDKATA_JIT_IDLE:-60}
-JOB_LIMIT=${HUDKATA_JOB_LIMIT:-60}
+IDLE=${BUILD_MOJO_JIT_IDLE:-60}
+JOB_LIMIT=${BUILD_MOJO_JOB_LIMIT:-60}
 # The logins trusted with the runner (the guard, above): the owner and his agent's account, which
 # owns the fork his pull requests come from. The one list, for the VM's guard and for ci.yml (the
-# repository's variable of the same name)
-TRUSTED=$(printf '%s' "${HUDKATA_MAC_TRUSTED:-dongryphon donclaudio777}" | tr '[:upper:]' '[:lower:]')
+# repository's variable HUDKATA_MAC_TRUSTED, by the name ci.yml reads)
+TRUSTED=$(printf '%s' "${BUILD_MOJO_MAC_TRUSTED:-dongryphon donclaudio777}" | tr '[:upper:]' '[:lower:]')
 TRUSTED_VAR=HUDKATA_MAC_TRUSTED
 # The one runner the script registered before per-job clones, on Apple silicon: setup and --remove
 # deregister it
@@ -237,20 +237,21 @@ OLD_RUNNER=hudkata-mac
 # Each clone's runner's labels: the ones config.sh gives a Mac's runner, and ci.yml's
 LABELS="self-hosted macOS $ARCH_LABEL $LABEL"
 RUNNER_GROUP=1 # the repository's Default group
-STATE=$HOME/.hudkata-mac-runner
+STATE=$HOME/.build-mojo/mac
 # Fusion's VMs, each in its own folder: the golden VM, its clones and the install image
 FUSION_VMS=$STATE/fusion
 ISO=$FUSION_VMS/install-macos.iso
-AGENT=com.mojokata.hudkata.mac-runner
+# The loop's LaunchAgent and the watchdog's, by their labels
+AGENT=com.mojokata.build-mojo.mac.runner
 AGENT_PLIST=$HOME/Library/LaunchAgents/$AGENT.plist
-WATCHDOG=$AGENT.watchdog
+WATCHDOG=com.mojokata.build-mojo.mac.watchdog
 WATCHDOG_PLIST=$HOME/Library/LaunchAgents/$WATCHDOG.plist
 # The network (above), as Softnet's rules (its `softnet --help`): what the VM may and may not reach
 NET_ALLOW='in proto tcp @host port 22,out proto udp @host port 53,out proto tcp @host port 53'
 NET_BLOCK='out @host,out 10.0.0.0/8,out 172.16.0.0/12,out 192.168.0.0/16,out 169.254.0.0/16,out 100.64.0.0/10,out 224.0.0.0/4'
 # ------------------------------------------------------------------------------------------------
 
-say() { echo "mac-runner.sh: $*" >&2; }
+say() { echo "mac/runner.sh: $*" >&2; }
 # --probe's report: a step ok, failed (with what to do), or a note
 PROBING=
 report() { printf '%-5s %s\n' "$1" "$2"; }
@@ -260,15 +261,15 @@ now() { date +%s; }
 log() { say "$(date '+%F %T'): $*"; }
 
 case $TRUSTED in
-    *[!a-z0-9\ -]* | '' | ' ') die "HUDKATA_MAC_TRUSTED: GitHub logins, space separated, not '$TRUSTED'" ;;
+    *[!a-z0-9\ -]* | '' | ' ') die "BUILD_MOJO_MAC_TRUSTED: GitHub logins, space separated, not '$TRUSTED'" ;;
 esac
 case $REPO in
-    */*/* | *[!A-Za-z0-9._/-]*) die "MAC_RUNNER_REPO: a repository as OWNER/NAME, not '$REPO'" ;;
+    */*/* | *[!A-Za-z0-9._/-]*) die "BUILD_MOJO_REPO: a repository as OWNER/NAME, not '$REPO'" ;;
     ?*/?*) ;;
-    *) die "MAC_RUNNER_REPO: a repository as OWNER/NAME, not '$REPO'" ;;
+    *) die "BUILD_MOJO_REPO: a repository as OWNER/NAME, not '$REPO'" ;;
 esac
 case $IDLE$JOB_LIMIT in
-    *[!0-9]*) die "HUDKATA_JIT_IDLE, HUDKATA_JOB_LIMIT: minutes, not '$IDLE' and '$JOB_LIMIT'" ;;
+    *[!0-9]*) die "BUILD_MOJO_JIT_IDLE, BUILD_MOJO_JOB_LIMIT: minutes, not '$IDLE' and '$JOB_LIMIT'" ;;
 esac
 
 ACTION=setup FORCE=
@@ -330,7 +331,7 @@ gh_ok() {
 # VMware Fusion (Intel, above), installed by you: the script doesn't install it
 fusion_ok() {
     { [ -x "$VMRUN" ] && [ -x "$VDISK" ]; } ||
-        die "VMware Fusion isn't at $FUSION_APP (no $VMRUN): it's free from Broadcom (https://www.vmware.com/products/desktop-hypervisor/workstation-and-fusion, a Broadcom account's downloads); install it, open it once, then again (HUDKATA_FUSION_APP names another place)"
+        die "VMware Fusion isn't at $FUSION_APP (no $VMRUN): it's free from Broadcom (https://www.vmware.com/products/desktop-hypervisor/workstation-and-fusion, a Broadcom account's downloads); install it, open it once, then again (BUILD_MOJO_FUSION_APP names another place)"
 }
 fusion_version() { defaults read "$FUSION_APP/Contents/Info" CFBundleShortVersionString 2>/dev/null || echo "version unknown"; }
 
@@ -399,7 +400,7 @@ not_isolated() {
     if [ "$BACKEND" = fusion ]; then
         echo "Fusion's clones are NOT isolated from the Mac's local network yet (Fusion has no Softnet; a packet filter is to stand in for it), so the loop runs no job on Fusion"
     else
-        echo "$SOFTNET isn't the pinned Softnet, root's and set-user-ID: mac-runner.sh installs it"
+        echo "$SOFTNET isn't the pinned Softnet, root's and set-user-ID: mac/runner.sh installs it"
     fi
 }
 
@@ -528,7 +529,7 @@ golden_stop() {
 }
 same_vm() {
     if [ -f "$OWNED" ] && ! ours; then
-        die "this script's VM is $(cat "$OWNED"), not $VM: run it with HUDKATA_VM=$(cat "$OWNED")"
+        die "this script's VM is $(cat "$OWNED"), not $VM: run it with BUILD_MOJO_VM=$(cat "$OWNED")"
     fi
 }
 # The repository this Mac's runner serves: the record, else (set up before it) REPO_BEFORE, else none
@@ -538,7 +539,7 @@ served() {
 same_repo() {
     s=$(served)
     if [ -n "$s" ] && [ "$s" != "$REPO" ]; then
-        die "this Mac's runner serves $s, not $REPO: run it with MAC_RUNNER_REPO=$s (its --remove first, to serve $REPO)"
+        die "this Mac's runner serves $s, not $REPO: run it with BUILD_MOJO_REPO=$s (its --remove first, to serve $REPO)"
     fi
 }
 claim() {
@@ -550,7 +551,7 @@ claim() {
             grep -qF "<string>$VM</string>" "$AGENT_PLIST"; then
             echo "$VM" > "$OWNED"
         else
-            die "a VM $VM is there that this script didn't make, which it won't configure: set HUDKATA_VM to another name"
+            die "a VM $VM is there that this script didn't make, which it won't configure: set BUILD_MOJO_VM to another name"
         fi
     fi
     mkdir -p "$STATE"
@@ -719,8 +720,8 @@ one_job() {
     echo "$id" >> "$RUNNERS"
     # its configuration, the runner's credentials for this one job, to admin alone
     # shellcheck disable=SC2016 # expanded in the VM
-    printf '%s' "${jit#* }" | vm_ssh 'umask 077; cat > "$HOME/.hudkata-jitconfig.new" &&
-            mv "$HOME/.hudkata-jitconfig.new" "$HOME/.hudkata-jitconfig"' ||
+    printf '%s' "${jit#* }" | vm_ssh 'umask 077; cat > "$HOME/.build-mojo-jitconfig.new" &&
+            mv "$HOME/.build-mojo-jitconfig.new" "$HOME/.build-mojo-jitconfig"' ||
         { jit=; log "$name: its runner's configuration didn't reach it"; return 1; }
     jit=
     phase "$name: runner $id, waiting for a job"
@@ -745,13 +746,13 @@ one_job() {
             esac
         fi
         # shellcheck disable=SC2016 # expanded in the VM
-        if vm_ssh 'test -f "$HOME/.hudkata-jit-done"' < /dev/null 2>/dev/null; then
+        if vm_ssh 'test -f "$HOME/.build-mojo-jit-done"' < /dev/null 2>/dev/null; then
             log "$name: its runner exited"
             return 0
         fi
         t=$(now)
         if [ -z "$seen" ] && [ $((t - start)) -ge 600 ]; then
-            log "$name: its runner didn't come online within 10 minutes (in it: ~/hudkata-runner/_diag)"
+            log "$name: its runner didn't come online within 10 minutes (in it: ~/build-mojo-runner/_diag)"
             return 1
         elif [ -n "$off" ] && [ $((t - off)) -ge 300 ]; then
             log "$name: its runner has been offline for 5 minutes (the Mac slept?)"
@@ -782,10 +783,10 @@ loop() {
         if ! clone_down; then
             fails=$((fails + 1))
         elif ! vm_exists "$VM" || ! golden_ok; then
-            log "no golden VM $VM of this script's, set up: mac-runner.sh sets it up"
+            log "no golden VM $VM of this script's, set up: mac/runner.sh sets it up"
             nap 300; continue
         elif vm_running "$VM"; then
-            log "the golden VM is running (mac-runner.sh setting it up?): no clone beside it"
+            log "the golden VM is running (mac/runner.sh setting it up?): no clone beside it"
             nap 30; continue
         elif ! isolated; then
             log "$(not_isolated)"
@@ -810,7 +811,7 @@ loop() {
 # moves or changes branch; they read gh's stored login (on_this_mac checks it)
 script_copy() {
     mkdir -p "$STATE"
-    cp "$0" "$STATE/mac-runner.sh.new" && mv "$STATE/mac-runner.sh.new" "$STATE/mac-runner.sh"
+    cp "$0" "$STATE/runner.sh.new" && mv "$STATE/runner.sh.new" "$STATE/runner.sh"
 }
 xml() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
 # A LaunchAgent's plist: LABEL, ACTION and what follows ProgramArguments
@@ -822,16 +823,16 @@ agent_plist() {
 <dict>
     <key>Label</key><string>$1</string>
     <key>ProgramArguments</key>
-    <array><string>/bin/sh</string><string>$STATE/mac-runner.sh</string><string>$2</string></array>
+    <array><string>/bin/sh</string><string>$STATE/runner.sh</string><string>$2</string></array>
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key><string>$(xml "$PATH")</string>
-        <key>MAC_RUNNER_REPO</key><string>$REPO</string>
-        <key>HUDKATA_VM</key><string>$VM</string>
-        <key>HUDKATA_MAC_TRUSTED</key><string>$TRUSTED</string>
-        <key>HUDKATA_VM_AWAKE</key><string>$(xml "$AWAKE")</string>
-        <key>HUDKATA_JIT_IDLE</key><string>$IDLE</string>
-        <key>HUDKATA_JOB_LIMIT</key><string>$JOB_LIMIT</string>
+        <key>BUILD_MOJO_REPO</key><string>$REPO</string>
+        <key>BUILD_MOJO_VM</key><string>$VM</string>
+        <key>BUILD_MOJO_MAC_TRUSTED</key><string>$TRUSTED</string>
+        <key>BUILD_MOJO_VM_AWAKE</key><string>$(xml "$AWAKE")</string>
+        <key>BUILD_MOJO_JIT_IDLE</key><string>$IDLE</string>
+        <key>BUILD_MOJO_JOB_LIMIT</key><string>$JOB_LIMIT</string>
         <key>GH_CONFIG_DIR</key><string>$(xml "${GH_CONFIG_DIR:-}")</string>
     </dict>
 $3
@@ -920,7 +921,7 @@ vm_ssh() {
 # SSH as admin: the script's own key, put in once with the image's password, which the VM's sshd
 # then refuses (the provisioning, below)
 vm_reach() {
-    [ -f "$KEY" ] || ssh-keygen -q -t ed25519 -N '' -C "mac-runner.sh" -f "$KEY"
+    [ -f "$KEY" ] || ssh-keygen -q -t ed25519 -N '' -C "build-mojo mac/runner.sh" -f "$KEY"
     deadline=$(($(now) + 300))
     until nc -z -G 5 "$IP" 22 2>/dev/null; do
         [ "$(now)" -lt "$deadline" ] || die "no SSH at admin@$IP after 5 minutes"
@@ -946,9 +947,9 @@ vm_reach() {
     printf '%s\n' 'f=/etc/sudoers.d/admin-nopasswd' \
         'mkdir -p /etc/sudoers.d && echo "admin ALL=(ALL) NOPASSWD: ALL" > "$f.new" && chmod 440 "$f.new" &&' \
         '    visudo -c -q -f "$f.new" && mv "$f.new" "$f"' |
-        vm_ssh 'umask 077; cat > "$HOME/.hudkata-sudo.sh"' || die "admin@$IP: the sudo setting didn't reach it"
+        vm_ssh 'umask 077; cat > "$HOME/.build-mojo-sudo.sh"' || die "admin@$IP: the sudo setting didn't reach it"
     # shellcheck disable=SC2016 # expanded in the VM
-    printf 'admin\n' | vm_ssh 'sudo -S -p "" sh "$HOME/.hudkata-sudo.sh"; rc=$?; rm -f "$HOME/.hudkata-sudo.sh"; exit $rc' ||
+    printf 'admin\n' | vm_ssh 'sudo -S -p "" sh "$HOME/.build-mojo-sudo.sh"; rc=$?; rm -f "$HOME/.build-mojo-sudo.sh"; exit $rc' ||
         die "admin's sudo in the VM didn't take the password admin, or visudo refused (above)"
     vm_ssh 'sudo -n true' < /dev/null || die "admin's sudo in the VM still asks for a password"
 }
@@ -959,7 +960,7 @@ guest_script() {
     cat <<'GUEST_EOF'
 set -eu
 rm -f "$0"
-say() { echo "mac-runner.sh, in the VM: $*" >&2; }
+say() { echo "mac/runner.sh, in the VM: $*" >&2; }
 die() { say "$*"; exit 1; }
 fetch() {
     if ! got=$(curl -fsSL --retry 3 --connect-timeout 20 -w '%{url_effective}' -o "$2" "$1"); then
@@ -996,8 +997,8 @@ fi
 # login, which would take the image's documented admin/admin from anyone who reaches the VM. sshd
 # takes the first value it reads of each, and this file comes before macOS's own in
 # sshd_config.d; it starts per connection, so the next one reads it.
-conf=/etc/ssh/sshd_config.d/000-hudkata.conf
-printf '%s\n' "# Written by mac-runner.sh (github.com/MojoKata/mac-gh-builder): SSH by key alone" \
+conf=/etc/ssh/sshd_config.d/000-build-mojo.conf
+printf '%s\n' "# Written by mac/runner.sh (github.com/MojoKata/build-mojo): SSH by key alone" \
     'PasswordAuthentication no' 'KbdInteractiveAuthentication no' > "$TMP/sshd.conf"
 if ! sudo cmp -s "$TMP/sshd.conf" "$conf"; then
     sudo install -m 644 -o root -g wheel "$TMP/sshd.conf" "$conf"
@@ -1071,7 +1072,7 @@ if ! command -v rustup >/dev/null; then
 fi
 
 # GitHub's runner, with no runner registered: each clone gets its own, for one job
-ROOT=$HOME/hudkata-runner
+ROOT=$HOME/build-mojo-runner
 if [ ! -x "$ROOT/config.sh" ]; then
     fetch "https://github.com/actions/runner/releases/download/v$RUNNER_VERSION/actions-runner-osx-$RUNNER_ARCH-$RUNNER_VERSION.tar.gz" \
         "$TMP/runner.tar.gz" "$RUNNER_SHA256"
@@ -1080,21 +1081,21 @@ if [ ! -x "$ROOT/config.sh" ]; then
     changed runner
 fi
 cd "$ROOT"
-rm -rf .runner .credentials .credentials_rsaparams _work _diag "$HOME/.hudkata-jitconfig" \
-    "$HOME/.hudkata-jitconfig.new" "$HOME/.hudkata-jit-done"
+rm -rf .runner .credentials .credentials_rsaparams _work _diag "$HOME/.build-mojo-jitconfig" \
+    "$HOME/.build-mojo-jitconfig.new" "$HOME/.build-mojo-jit-done"
 echo "$PATH" > "$TMP/path"
 put .path "$TMP/path"
 
 # The guard: the job-started hook (docs.github.com, "Running scripts before or after a job")
 sed -e "s|@REPO@|$REPO|g" -e "s|@TRUSTED@|$TRUSTED|g" > "$TMP/guard" <<'HOOK_EOF'
 #!/bin/sh
-# Written by mac-runner.sh (github.com/MojoKata/mac-gh-builder): this runner runs only ci.yml's unit
+# Written by mac/runner.sh (github.com/MojoKata/build-mojo): this runner runs only ci.yml's unit
 # and macos jobs of @REPO@, on a push to master, a run by hand by a trusted login, or a pull request
 # by the repository's owner or by a trusted login from a trusted login's repository. A nonzero exit
 # fails the job before it starts.
 set -eu
 TRUSTED="@TRUSTED@"
-no() { echo "hudkata-guard: $*: this runner takes only @REPO@'s ci.yml unit and macos jobs, from its owner ($TRUSTED)" >&2; exit 1; }
+no() { echo "build-mojo-guard: $*: this runner takes only @REPO@'s ci.yml unit and macos jobs, from its owner ($TRUSTED)" >&2; exit 1; }
 trusted() {
     l=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
     for t in $TRUSTED; do [ "$t" = "$l" ] && return 0; done
@@ -1115,11 +1116,11 @@ case ${GITHUB_EVENT_NAME:-} in
     *) no "event ${GITHUB_EVENT_NAME:-?}" ;;
 esac
 HOOK_EOF
-put hudkata-guard.sh "$TMP/guard"
-chmod 755 hudkata-guard.sh
+put build-mojo-guard.sh "$TMP/guard"
+chmod 755 build-mojo-guard.sh
 touch .env
 grep -v '^ACTIONS_RUNNER_HOOK_JOB_STARTED=' .env > "$TMP/env" || true
-echo "ACTIONS_RUNNER_HOOK_JOB_STARTED=$ROOT/hudkata-guard.sh" >> "$TMP/env"
+echo "ACTIONS_RUNNER_HOOK_JOB_STARTED=$ROOT/build-mojo-guard.sh" >> "$TMP/env"
 put .env "$TMP/env"
 
 # In a clone, the runner for one job: at admin's login, a LaunchAgent in that GUI session (the
@@ -1129,37 +1130,37 @@ put .env "$TMP/env"
 # waits for nothing, as the host puts none there.
 cat > "$TMP/jit" <<'JIT_EOF'
 #!/bin/bash
-# Written by mac-runner.sh (github.com/MojoKata/mac-gh-builder): the runner for one job, by the
-# just-in-time configuration the host puts in ~/.hudkata-jitconfig; ~/.hudkata-jit-done once it has
+# Written by mac/runner.sh (github.com/MojoKata/build-mojo): the runner for one job, by the
+# just-in-time configuration the host puts in ~/.build-mojo-jitconfig; ~/.build-mojo-jit-done once it has
 # exited
 cd "$(dirname "$0")" || exit 1
-f=$HOME/.hudkata-jitconfig
+f=$HOME/.build-mojo-jitconfig
 until [ -s "$f" ]; do sleep 2; done
 jit=$(cat "$f")
 rm -f "$f"
 ./run.sh --jitconfig "$jit"
-echo "$?" > "$HOME/.hudkata-jit-done"
+echo "$?" > "$HOME/.build-mojo-jit-done"
 JIT_EOF
-put hudkata-jit.sh "$TMP/jit"
-chmod 755 hudkata-jit.sh
-mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs/hudkata-runner"
+put build-mojo-jit.sh "$TMP/jit"
+chmod 755 build-mojo-jit.sh
+mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs/build-mojo-runner"
 cat > "$TMP/runner.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>Label</key><string>com.mojokata.hudkata.runner</string>
-    <key>ProgramArguments</key><array><string>/bin/bash</string><string>$ROOT/hudkata-jit.sh</string></array>
+    <key>Label</key><string>com.mojokata.build-mojo.vm.runner</string>
+    <key>ProgramArguments</key><array><string>/bin/bash</string><string>$ROOT/build-mojo-jit.sh</string></array>
     <key>WorkingDirectory</key><string>$ROOT</string>
     <key>RunAtLoad</key><true/>
     <key>LimitLoadToSessionType</key><string>Aqua</string>
     <key>ProcessType</key><string>Interactive</string>
-    <key>StandardOutPath</key><string>$HOME/Library/Logs/hudkata-runner/stdout.log</string>
-    <key>StandardErrorPath</key><string>$HOME/Library/Logs/hudkata-runner/stderr.log</string>
+    <key>StandardOutPath</key><string>$HOME/Library/Logs/build-mojo-runner/stdout.log</string>
+    <key>StandardErrorPath</key><string>$HOME/Library/Logs/build-mojo-runner/stderr.log</string>
 </dict>
 </plist>
 EOF
-put "$HOME/Library/LaunchAgents/com.mojokata.hudkata.runner.plist" "$TMP/runner.plist"
+put "$HOME/Library/LaunchAgents/com.mojokata.build-mojo.vm.runner.plist" "$TMP/runner.plist"
 
 # The grants, as Cirrus Labs' update-tcc-database.sh and GitHub's configure-tccdb-macos.sh write
 # theirs: to the shell the jobs run (and the LaunchAgent's program), the runner's programs and
@@ -1214,9 +1215,9 @@ guest_run() {
         printf "RUSTUP_VERSION='%s' RUSTUP_TRIPLE='%s' RUSTUP_SHA256='%s'\n" "$RUSTUP_VERSION" "$RUSTUP_TRIPLE" "$RUSTUP_SHA256"
         printf "PYTHON_VERSION='%s' PYTHON_SHA256='%s'\n" "$PYTHON_VERSION" "$PYTHON_SHA256"
         cat
-        echo '# hudkata-provision: the end'
-    } | vm_ssh 'umask 077; f=$HOME/.hudkata-provision.sh; trap "rm -f $f" EXIT; trap "rm -f $f; exit 129" HUP INT TERM PIPE
-            cat > "$f" && tail -n 1 "$f" | grep -qx "# hudkata-provision: the end" && sh "$f" < /dev/null; rc=$?
+        echo '# build-mojo-provision: the end'
+    } | vm_ssh 'umask 077; f=$HOME/.build-mojo-provision.sh; trap "rm -f $f" EXIT; trap "rm -f $f; exit 129" HUP INT TERM PIPE
+            cat > "$f" && tail -n 1 "$f" | grep -qx "# build-mojo-provision: the end" && sh "$f" < /dev/null; rc=$?
             rm -f "$f"; exit $rc' || rc=$?
     return "$rc"
 }
@@ -1228,17 +1229,17 @@ provision() {
         0) ;;
         3) if [ "$BACKEND" = fusion ]; then
                 cat >&2 <<EOF
-mac-runner.sh: SIP is on in the golden VM, so the grants can't be written: its csrutil disable, at
-  the installer (step 3, by hand), didn't take. Start again: mac-runner.sh --remove, then
-  mac-runner.sh --probe, and at the installer's first screen: Utilities > Terminal, csrutil disable.
+mac/runner.sh: SIP is on in the golden VM, so the grants can't be written: its csrutil disable, at
+  the installer (step 3, by hand), didn't take. Start again: mac/runner.sh --remove, then
+  mac/runner.sh --probe, and at the installer's first screen: Utilities > Terminal, csrutil disable.
 EOF
             else
                 cat >&2 <<EOF
-mac-runner.sh: SIP is on in the golden VM, so the grants can't be written. Turn it off once, by hand,
+mac/runner.sh: SIP is on in the golden VM, so the grants can't be written. Turn it off once, by hand,
   once this has shut the VM down:
     $TART run --recovery $VM
   In its window: Options, Continue; Utilities > Terminal; type   csrutil disable   then y, and the
-  password admin; then   halt. Then run mac-runner.sh again.
+  password admin; then   halt. Then run mac/runner.sh again.
 EOF
             fi
             exit 1 ;;
@@ -1287,13 +1288,13 @@ fusion_iso() {
     [ -f "$ISO" ] && return
     media=$INSTALLER/Contents/Resources/createinstallmedia
     [ -x "$media" ] ||
-        die "no macOS installer at $INSTALLER: in Terminal,   softwareupdate --list-full-installers   lists Apple's, and   softwareupdate --fetch-full-installer --full-installer-version 26.x   (the newest 26 it lists) puts Install macOS Tahoe.app in /Applications (HUDKATA_MACOS_INSTALLER names another)"
+        die "no macOS installer at $INSTALLER: in Terminal,   softwareupdate --list-full-installers   lists Apple's, and   softwareupdate --fetch-full-installer --full-installer-version 26.x   (the newest 26 it lists) puts Install macOS Tahoe.app in /Applications (BUILD_MOJO_MACOS_INSTALLER names another)"
     mb=$(($(du -sk "$INSTALLER" | cut -f1) / 1024 + 2048))
     say "the install image, from $INSTALLER: about $((mb / 1024)) GB, deleted once the golden VM is ready (createinstallmedia: sudo asks for your password)"
     x=$FUSION_VMS/iso.x
     rm -rf "${x:?}"
     mkdir -p "$x/mnt"
-    hdiutil create -quiet -size "${mb}m" -fs HFS+J -volname hudkata-install -type SPARSE -layout SPUD \
+    hdiutil create -quiet -size "${mb}m" -fs HFS+J -volname build-mojo-install -type SPARSE -layout SPUD \
         -o "$x/install" || die "hdiutil create failed (above)"
     disk=$(hdiutil attach "$x/install.sparseimage" -nobrowse -noverify -mountpoint "$x/mnt" | awk 'NR == 1 { print $1 }')
     [ -n "$disk" ] || die "hdiutil attach failed (above)"
@@ -1387,10 +1388,10 @@ golden_make_fusion() {
 by_hand() {
     if ! vm_running "$VM"; then
         fusion start "$(vmx "$VM")" gui >> "$STATE/vm.log" 2>&1 ||
-            die "vmrun start failed ($STATE/vm.log; if Fusion doesn't know the guest type $GUEST_OS, HUDKATA_FUSION_GUEST_OS=darwin24-64)"
+            die "vmrun start failed ($STATE/vm.log; if Fusion doesn't know the guest type $GUEST_OS, BUILD_MOJO_FUSION_GUEST_OS=darwin24-64)"
     fi
     cat >&2 <<EOF
-mac-runner.sh: the golden VM $VM is in a window of VMware Fusion's. In it, once, by hand:
+mac/runner.sh: the golden VM $VM is in a window of VMware Fusion's. In it, once, by hand:
   1. At the installer's first screen: Utilities > Terminal, and type   csrutil disable   (SIP off,
      for the grants); quit Terminal. Then Disk Utility: erase the VMware disk as APFS, named
      Macintosh HD, and quit it; then Install macOS Tahoe, onto that disk.
@@ -1492,7 +1493,7 @@ setup() {
     loop_off
     old_runner_off
     golden_build
-    isolated || die "the golden VM is ready, but the loop isn't started: $(not_isolated). mac-runner.sh --probe checks a clone of it meanwhile"
+    isolated || die "the golden VM is ready, but the loop isn't started: $(not_isolated). mac/runner.sh --probe checks a clone of it meanwhile"
     rm -f "$HEALTHY"
     loop_on
     say "the loop clones it for a job: waiting for that clone's runner to come online"
@@ -1522,8 +1523,8 @@ ok() { printf '%-5s %s\n' ok "in the clone: $*"; }
 no() { printf '%-5s %s\n' FAIL "in the clone: $*"; fails=$((fails + 1)); }
 # check WHAT FIX COMMAND: ok WHAT when the shell COMMAND passes, else FAIL with what to do
 check() { if sh -c "$3" >/dev/null 2>&1; then ok "$1"; else no "$1: $2"; fi; }
-again="mac-runner.sh sets the golden VM up again"
-R=$HOME/hudkata-runner
+again="mac/runner.sh sets the golden VM up again"
+R=$HOME/build-mojo-runner
 
 v=$(sw_vers -productVersion) a=$(uname -m)
 if [ "${v%%.*}" = 26 ] && [ "$a" = "$ARCH" ]; then ok "macOS $v, $a"; else no "macOS $v, $a: not macOS 26 on $ARCH"; fi
@@ -1539,9 +1540,9 @@ check "rustup, git, jq, the command line tools, a Python of 3.11 or later" "$aga
         python3 -c "import sys, venv; sys.exit(sys.version_info < (3, 11))"'
 check "GitHub's runner, with none registered" "$again" "[ -x '$R/config.sh' ] && [ ! -e '$R/.runner' ]"
 check "the guard, the runner's job-started hook" "$again" \
-    "[ -x '$R/hudkata-guard.sh' ] && grep -qx 'ACTIONS_RUNNER_HOOK_JOB_STARTED=$R/hudkata-guard.sh' '$R/.env'"
+    "[ -x '$R/build-mojo-guard.sh' ] && grep -qx 'ACTIONS_RUNNER_HOOK_JOB_STARTED=$R/build-mojo-guard.sh' '$R/.env'"
 check "the runner's LaunchAgent, in admin's GUI session, waiting for its just-in-time configuration" \
-    "$again" "launchctl print gui/$(id -u)/com.mojokata.hudkata.runner"
+    "$again" "launchctl print gui/$(id -u)/com.mojokata.build-mojo.vm.runner"
 
 # The grants in TCC's databases: each service, by path, for each client step 5 names
 node=$R/externals/$(sed -n 's/^nodever="\(.*\)"/\1/p' "$R/bin/runsvc.sh" 2>/dev/null)/bin/node
@@ -1556,7 +1557,7 @@ done
 
 # The grants as macOS applies them, to /bin/bash started by launchd in admin's GUI session (as the
 # runner is) and what it runs: Accessibility, Screen Recording, Apple Events to System Events
-p=$HOME/.hudkata-probe
+p=$HOME/.build-mojo-probe
 rm -rf "$p"
 mkdir -p "$p"
 cat > "$p/check.sh" <<'PROBE_EOF'
@@ -1573,7 +1574,7 @@ cat > "$p/probe.plist" <<PLIST_EOF
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>Label</key><string>com.mojokata.hudkata.probe</string>
+    <key>Label</key><string>com.mojokata.build-mojo.vm.probe</string>
     <key>ProgramArguments</key><array><string>/bin/bash</string><string>$p/check.sh</string></array>
     <key>RunAtLoad</key><true/>
 </dict>
@@ -1584,8 +1585,8 @@ launchctl bootstrap "gui/$(id -u)" "$p/probe.plist" 2>/dev/null ||
     sudo -n launchctl bootstrap "gui/$(id -u)" "$p/probe.plist" 2>/dev/null
 i=0
 while [ ! -f "$p/done" ] && [ "$i" -lt 30 ]; do sleep 2; i=$((i + 1)); done
-launchctl bootout "gui/$(id -u)/com.mojokata.hudkata.probe" 2>/dev/null ||
-    sudo -n launchctl bootout "gui/$(id -u)/com.mojokata.hudkata.probe" 2>/dev/null
+launchctl bootout "gui/$(id -u)/com.mojokata.build-mojo.vm.probe" 2>/dev/null ||
+    sudo -n launchctl bootout "gui/$(id -u)/com.mojokata.build-mojo.vm.probe" 2>/dev/null
 got() { sed -n "s/^$1 //p" "$p/out" 2>/dev/null; }
 if [ ! -f "$p/done" ]; then
     no "the grants as macOS applies them: its LaunchAgent didn't finish within a minute (a prompt waiting at its screen?): $again"
@@ -1619,19 +1620,19 @@ probe() {
     report ok "the Mac: $CHIP, macOS $(sw_vers -productVersion), logged in; its VMs by $tool"
     if gh_ok; then report ok "gh: an admin of $REPO, by its own login"; else report FAIL "$GH_PROBLEM"; fails=$((fails + 1)); fi
     if [ "$BACKEND" = tart ]; then
-        loop_loaded && die "the loop runs, and its clone with it: mac-runner.sh --stop first (macOS runs two macOS VMs at a time)"
+        loop_loaded && die "the loop runs, and its clone with it: mac/runner.sh --stop first (macOS runs two macOS VMs at a time)"
         install_tart
         install_softnet
     fi
     claim
     if golden_ok; then
-        report ok "the golden VM $VM: ready, from before (mac-runner.sh sets it up again)"
+        report ok "the golden VM $VM: ready, from before (mac/runner.sh sets it up again)"
     else
         golden_build
         trap - EXIT INT TERM HUP
         report ok "the golden VM $VM: set up (steps 3 to 6), shut down, ready"
     fi
-    vm_running "$VM" && die "the golden VM is running (mac-runner.sh setting it up?): no clone beside it"
+    vm_running "$VM" && die "the golden VM is running (mac/runner.sh setting it up?): no clone beside it"
     name=$VM-job-$(date +%Y%m%d-%H%M%S)
     echo "$name" > "$CLONE"
     trap 'clone_down || true' EXIT
@@ -1645,7 +1646,7 @@ probe() {
     report ok "its IP: $IP"
     SSH_STRICT=yes # a clone has the golden VM's host key
     ssh_up "$name" 300 ||
-        die "no SSH at $IP within 5 minutes, by the script's key and the golden VM's host key: mac-runner.sh sets the golden VM up again"
+        die "no SSH at $IP within 5 minutes, by the script's key and the golden VM's host key: mac/runner.sh sets the golden VM up again"
     report ok "SSH as admin, by the script's key and the golden VM's host key"
     guest_checks | guest_run || fails=$((fails + 1))
     if isolated; then
@@ -1677,8 +1678,8 @@ status() {
         echo "VM $VM: not this script's, which leaves it alone"
     else
         if golden_ok; then g=ready
-        elif [ "$BACKEND" = fusion ] && ! by_hand_done; then g="waiting for what you do in its window (mac-runner.sh says what)"
-        elif golden_made; then g="not set up (mac-runner.sh)"
+        elif [ "$BACKEND" = fusion ] && ! by_hand_done; then g="waiting for what you do in its window (mac/runner.sh says what)"
+        elif golden_made; then g="not set up (mac/runner.sh)"
         else g="from before per-job clones (setup makes it again)"; fi
         echo "golden VM $VM: $g, $(vm_running "$VM" && echo running || echo "shut down")"
     fi
@@ -1708,7 +1709,7 @@ stop() {
     same_repo
     hold
     loop_off
-    say "the loop is stopped and its clone deleted; mac-runner.sh starts it again"
+    say "the loop is stopped and its clone deleted; mac/runner.sh starts it again"
 }
 
 remove() {
@@ -1739,8 +1740,10 @@ remove() {
         say "Softnet, from $SOFTNET_DIR: sudo asks for your password"
         sudo rm -rf "$SOFTNET_DIR"
     fi
-    # Fusion's install image, the golden VM's folder and the clones', all the script's (in $STATE)
+    # Fusion's install image, the golden VM's folder and the clones', all the script's (in $STATE),
+    # then ~/.build-mojo if nothing else is in it
     rm -rf "$STATE"
+    rmdir "$(dirname "$STATE")" 2>/dev/null || true
     if [ "$BACKEND" = fusion ]; then
         say "removed; VMware Fusion and the macOS installer stay"
     else

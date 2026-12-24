@@ -1,6 +1,6 @@
-"""mac-runner.sh's choice of tool by the Mac's chip (Tart on Apple silicon, VMware Fusion on Intel),
+"""mac/runner.sh's choice of tool by the Mac's chip (Tart on Apple silicon, VMware Fusion on Intel),
 --probe's calls to Fusion's vmrun on an Intel Mac, the loop's refusal there while Fusion's clones
-aren't isolated, and the repository it serves (MAC_RUNNER_REPO), one per Mac, against stand-ins
+aren't isolated, and the repository it serves (BUILD_MOJO_REPO), one per Mac, against stand-ins
 for macOS's, gh's, ssh's and Fusion's commands that log how they're called. What the commands do
 on a Mac is for the owner's Mac to show (`--probe`)."""
 
@@ -11,8 +11,8 @@ import tempfile
 import time
 import unittest
 
-SCRIPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "mac-runner.sh")
-VM = "hudkata-mac"
+SCRIPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "runner.sh")
+VM = "build-mojo-mac"
 
 # Each stand-in logs its name and arguments to $STUB_LOG, then does as below. $STUB_ARCH is the
 # Mac's chip as uname -m says it, $STUB_ARM64 sysctl's hw.optional.arm64 (empty: Intel's none).
@@ -31,7 +31,7 @@ STUBS = {
     "ssh": (
         'n=$(ls "$STUB_DIR" | grep -c "^ssh-stdin" || true)\n'
         'if [ ! -t 0 ]; then cat > "$STUB_DIR/ssh-stdin-$n"; fi\n'
-        'if grep -q "hudkata-provision: the end" "$STUB_DIR/ssh-stdin-$n" 2>/dev/null; then\n'
+        'if grep -q "build-mojo-provision: the end" "$STUB_DIR/ssh-stdin-$n" 2>/dev/null; then\n'
         '    echo "ok    in the clone: (stand-in) every check"\n'
         "fi"
     ),
@@ -42,7 +42,7 @@ STUBS = {
         'touch "$run"\n'
         "case $1 in\n"
         '    list) echo "Total running VMs: $(wc -l < "$run")"; cat "$run" ;;\n'
-        '    listSnapshots) echo "Total snapshots: 1"; echo hudkata-ready ;;\n'
+        '    listSnapshots) echo "Total snapshots: 1"; echo build-mojo-ready ;;\n'
         '    clone) mkdir -p "$(dirname "$3")"; echo \'displayName = "clone"\' > "$3" ;;\n'
         '    start) cp "$2" "$STUB_DIR/started.vmx"; echo "$2" >> "$run" ;;\n'
         '    getGuestIPAddress) grep -qxF "$2" "$run" && echo 192.168.86.20 ||'
@@ -78,7 +78,7 @@ class MacRunner(unittest.TestCase):
             with open(path, "w") as f:
                 f.write(f'#!/bin/sh\necho "{name} $*" >> "$STUB_LOG"\n{body}\n')
             os.chmod(path, 0o755)
-        self.state = os.path.join(self.home, ".hudkata-mac-runner")
+        self.state = os.path.join(self.home, ".build-mojo", "mac")
         self.golden = os.path.join(self.state, "fusion", f"{VM}.vmwarevm", f"{VM}.vmx")
 
     def tearDown(self):
@@ -93,14 +93,14 @@ class MacRunner(unittest.TestCase):
             "STUB_DIR": self.stub_dir,
             "STUB_ARCH": arch,
             "STUB_ARM64": arm64,
-            "HUDKATA_FUSION_APP": self.fusion_app,
-            "HUDKATA_VM_AWAKE": "0",
+            "BUILD_MOJO_FUSION_APP": self.fusion_app,
+            "BUILD_MOJO_VM_AWAKE": "0",
         }
 
     def run_script(self, chip, *args, repo=None):
         env = self.env(chip)
         if repo is not None:
-            env["MAC_RUNNER_REPO"] = repo
+            env["BUILD_MOJO_REPO"] = repo
         return subprocess.run(["sh", SCRIPT, *args], env=env, capture_output=True, text=True,
                               timeout=60)
 
@@ -112,7 +112,7 @@ class MacRunner(unittest.TestCase):
         """Fusion's golden VM as setting it up leaves it: made, set up, shut down, its snapshot taken."""
         os.makedirs(os.path.dirname(self.golden))
         with open(self.golden, "w") as f:
-            f.write('displayName = "hudkata-mac"\n')
+            f.write('displayName = "build-mojo-mac"\n')
         for record in ("vm", "golden", "ready", "by-hand"):
             with open(os.path.join(self.state, record), "w") as f:
                 f.write(VM + "\n")
@@ -149,7 +149,7 @@ class MacRunner(unittest.TestCase):
         self.golden_ready()
         probe = self.run_script("intel", "--probe")
         self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
-        self.assertIn("ok    the golden VM hudkata-mac: ready, from before", probe.stdout)
+        self.assertIn("ok    the golden VM build-mojo-mac: ready, from before", probe.stdout)
         self.assertIn("ok    its IP: 192.168.86.20", probe.stdout)
         self.assertIn("ok    in the clone: (stand-in) every check", probe.stdout)
         self.assertIn("WARN  the network: NOT isolated", probe.stdout)
@@ -160,7 +160,7 @@ class MacRunner(unittest.TestCase):
         self.assertTrue(name.startswith(f"{VM}-job-"), name)
         self.assertEqual(clone, os.path.join(self.state, "fusion", f"{name}.vmwarevm", f"{name}.vmx"))
         self.assertEqual(vmrun, [
-            f"-T fusion clone {self.golden} {clone} linked -snapshot=hudkata-ready -cloneName={name}",
+            f"-T fusion clone {self.golden} {clone} linked -snapshot=build-mojo-ready -cloneName={name}",
             f"-T fusion start {clone} nogui",
             f"-T fusion getGuestIPAddress {clone}",
             f"-T fusion stop {clone} hard",
@@ -195,6 +195,21 @@ class MacRunner(unittest.TestCase):
         self.assertIn("the loop runs no job on Fusion", said)
         self.assertFalse(any(c.split()[2] == "clone" for c in self.calls("vmrun")), self.calls("vmrun"))
 
+    def test_remove_takes_its_state_folder_and_an_empty_build_mojo(self):
+        top = os.path.dirname(self.state)
+        self.golden_ready()
+        out = self.run_script("intel", "--remove")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(f"-T fusion deleteVM {self.golden}", self.calls("vmrun"))
+        self.assertFalse(os.path.exists(top))
+        # ~/.build-mojo stays while something else is in it
+        self.golden_ready()
+        os.makedirs(os.path.join(top, "other"))
+        out = self.run_script("intel", "--remove")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertFalse(os.path.exists(self.state))
+        self.assertEqual(os.listdir(top), ["other"])
+
     def test_the_repository_is_a_setting(self):
         default = self.run_script("arm", "--status")
         self.assertEqual(default.returncode, 0, default.stderr)
@@ -224,7 +239,7 @@ class MacRunner(unittest.TestCase):
                     "a/b&c"):
             out = self.run_script("arm", "--status", repo=bad)
             self.assertEqual(out.returncode, 1, bad)
-            self.assertIn(f"MAC_RUNNER_REPO: a repository as OWNER/NAME, not '{bad}'", out.stderr)
+            self.assertIn(f"BUILD_MOJO_REPO: a repository as OWNER/NAME, not '{bad}'", out.stderr)
         self.assertEqual(self.calls("gh"), [])
 
     def test_a_mac_serves_one_repository_until_removed(self):
@@ -234,7 +249,7 @@ class MacRunner(unittest.TestCase):
             out = self.run_script("intel", action, repo="Example/other")
             self.assertEqual(out.returncode, 1, action)
             self.assertIn("this Mac's runner serves MojoKata/HudKata, not Example/other: run it with "
-                          "MAC_RUNNER_REPO=MojoKata/HudKata", out.stdout + out.stderr)
+                          "BUILD_MOJO_REPO=MojoKata/HudKata", out.stdout + out.stderr)
         self.assertFalse(any(" -X " in c or c.startswith("variable ") for c in self.calls("gh")),
                          self.calls("gh"))
         self.assertTrue(os.path.exists(self.golden))
