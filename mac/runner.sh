@@ -10,7 +10,9 @@
 #
 #     mac/runner.sh            set it up, or again after a change (the projects files' too): each
 #                              step below checks first
-#     mac/runner.sh --status   the golden VM, its projects, the loop, its clones and runners
+#     mac/runner.sh --status   the golden VM, its projects, the loop, its clones and runners, and
+#                              each runner's health: its slot's process running, and its runner
+#                              online on GitHub in the last 10 minutes
 #     mac/runner.sh --stop     the loop stopped, its clones and their runners deleted (the jobs that
 #                              the routing sends to this Mac wait for it meanwhile)
 #     mac/runner.sh --remove   the same, then this Mac's runners in the organization, the golden VM
@@ -1614,7 +1616,8 @@ hold() {
 # then has the same; slot 2's end in -2. The clone it made, by name, until it's deleted ($CLONE);
 # its runners ($RUNNERS, above); what it's doing, for --status ($PHASE); touched whenever it sees
 # its runner online on GitHub ($HEALTHY); its log, and its clones' Tart's or vmrun's ($LOOP_LOG,
-# $CLONE_LOG); and its clones' names, $BUILD_MOJO_VM-job-<time>, -2 after them in slot 2's.
+# $CLONE_LOG); and its clones' names, $BUILD_MOJO_VM-job-<time>, -2 after them in slot 2's. The
+# loop's process for slot K, while it runs, records its PID ($SLOT_PIDF, slot-K.pid), for --status.
 slot_suffix() { if [ "$1" = 1 ]; then echo ''; else echo "-$1"; fi; }
 slot_files() {
     SLOT=$1
@@ -1625,6 +1628,7 @@ slot_files() {
     HEALTHY=$STATE/healthy$SLOT_SUFFIX
     LOOP_LOG=$STATE/loop$SLOT_SUFFIX.log
     CLONE_LOG=$STATE/clone$SLOT_SUFFIX.log
+    SLOT_PIDF=$STATE/slot-$1.pid
 }
 slot_files 1
 clone_name() { echo "$VM-job-$(date +%Y%m%d-%H%M%S)$SLOT_SUFFIX"; }
@@ -1920,9 +1924,12 @@ slots_stop() {
 # clone, so --probe may take it, and not taken again while one waits for it
 slot_loop() {
     slot_files "$SLOT_ARG"
+    mkdir -p "$STATE"
+    echo $$ > "$SLOT_PIDF"
     # (no second signal ends it while it deletes its clone)
     trap 'trap "" TERM INT HUP; if [ -n "$NAP" ]; then kill "$NAP" 2>/dev/null || true; fi
-        log "stopping"; if slot_mine "$SLOT" && clone_down; then slot_release "$SLOT"; fi; exit 0' TERM INT HUP
+        log "stopping"; if slot_mine "$SLOT" && clone_down; then slot_release "$SLOT"; fi
+        rm -f "$SLOT_PIDF"; exit 0' TERM INT HUP
     SSH_STRICT=yes # a clone has the golden VM's host key
     fails=0 why=
     while :; do
@@ -2047,6 +2054,7 @@ loop_off() {
     rm -f "$LOOP_PID"
     free=1 k=1
     while [ "$k" -le "$SLOTS" ]; do
+        rm -f "$STATE/slot-$k.pid"
         if slot_take "$k"; then
             slot_files "$k"
             clone_down || die "the loop's clone $(cat "$CLONE" 2>/dev/null), slot $k's, couldn't be deleted (above)"
@@ -2071,6 +2079,32 @@ slots_healthy() {
         fresh "$STATE/healthy$(slot_suffix "$k")" 600 && return 0
         k=$((k + 1))
     done
+    return 1
+}
+
+# Whether the loop's process for slot K runs (its PID, as it recorded it)
+slot_runs() {
+    sr_p=$(cat "$STATE/slot-$1.pid" 2>/dev/null) || return 1
+    case $sr_p in '' | *[!0-9]*) return 1 ;; esac
+    kill -0 "$sr_p" 2>/dev/null
+}
+# slot_health K, for --status: slot K of the loop's healthy now, its process running and its runner
+# online on GitHub in the last 10 minutes (as slots_healthy sees it), or NOT, and why
+slot_health() {
+    sh_s=$(slot_suffix "$1")
+    if slot_runs "$1" && fresh "$STATE/healthy$sh_s" 600; then
+        echo "healthy: its process runs, and its runner was online in the last 10 minutes"
+        return 0
+    fi
+    if ! slot_runs "$1" && ! loop_running; then
+        echo "NOT healthy: the loop isn't running (launchctl print gui/$(id -u)/$AGENT)"
+    elif ! slot_runs "$1"; then
+        echo "NOT healthy: its process isn't running, though the loop is, which starts it again ($STATE/loop.log)"
+    elif [ ! -f "$STATE/clone$sh_s" ]; then
+        echo "NOT healthy: it has no clone ($STATE/loop$sh_s.log)"
+    else
+        echo "NOT healthy: its runner wasn't online in the last 10 minutes ($STATE/loop$sh_s.log)"
+    fi
     return 1
 }
 
@@ -3112,6 +3146,12 @@ status() {
         *) from="BUILD_MOJO_RUNNER_COUNT, as the loop's LaunchAgent has it" ;;
     esac
     echo "clones at once: $RUNNER_COUNT ($from; 1 or 2)"
+    n=0 k=1
+    while [ "$k" -le "$RUNNER_COUNT" ]; do
+        if slot_health "$k" > /dev/null; then n=$((n + 1)); fi
+        k=$((k + 1))
+    done
+    echo "runners: $n of $RUNNER_COUNT healthy now"
     # each slot of the loop's, and one a --probe has; slot 1 as it was before there were slots
     k=1
     while [ "$k" -le "$SLOTS" ]; do
@@ -3119,6 +3159,7 @@ status() {
         h=$(slot_holder "$k")
         if [ "$k" -le "$RUNNER_COUNT" ] || [ -f "$CLONE" ] || [ -n "$h" ]; then
             if [ "$RUNNER_COUNT" = 1 ] && [ "$k" = 1 ]; then pre=; else pre="slot $k: "; fi
+            if [ "$k" -le "$RUNNER_COUNT" ]; then echo "${pre}$(slot_health "$k")"; fi
             if [ -n "$h" ] && { [ -n "$pre" ] || ! loop_running; }; then echo "${pre}held by PID $h"; fi
             if [ -f "$PHASE" ]; then echo "  ${pre}last: $(cat "$PHASE")"; fi
             if [ -f "$CLONE" ]; then

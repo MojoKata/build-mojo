@@ -1370,9 +1370,10 @@ class MacRunner(unittest.TestCase):
         self.assertEqual(self.record("runners"), "101")
         self.assertIn(f"{clone}: runner 101, waiting for a job", self.record("phase"))
         # no second slot, and the slot held by the loop's one slot process, not the loop itself
-        for f in ("clone-2", "runners-2", "phase-2", "healthy-2", "loop-2.log", "slot-2.lock"):
+        for f in ("clone-2", "runners-2", "phase-2", "healthy-2", "loop-2.log", "slot-2.lock", "slot-2.pid"):
             self.assertFalse(os.path.lexists(os.path.join(self.state, f)), f)
         self.assertNotIn(self.holder(1), (None, str(loop.pid)))
+        self.assertEqual(self.record("slot-1.pid"), self.holder(1))
         jit = [c for c in self.calls("gh") if "generate-jitconfig" in c and "token-check" not in c]
         self.assertEqual(jit[0].count(f"name={self.mac_id()}-{clone} "), 1)
         # at the organization, in its group, labelled as config.sh labels a Mac's runner and as the
@@ -1385,11 +1386,13 @@ class MacRunner(unittest.TestCase):
         self.assertIn("clones at once: 1 (the default; 1 or 2)", status.stdout)
         self.assertIn(f"\nclone {clone}: running at 172.16.41.128\n", status.stdout)
         self.assertIn("\nrunner 101 on GitHub: online false\n", status.stdout)
+        self.assertIn("\nrunners: 1 of 1 healthy now\n", status.stdout)
+        self.assertIn("\nhealthy: its process runs, and its runner was online in the last 10 minutes\n", status.stdout)
         self.assertNotIn("slot ", status.stdout)
         self.stop_loop(loop)
         self.assertIn(f"-T fusion deleteVM {self.state_vmx(clone)}", self.calls("vmrun"))
         self.assertIn("api -X DELETE orgs/MojoKata/actions/runners/101", self.calls("gh"))
-        for f in ("clone", "runners", "slot-1.lock"):
+        for f in ("clone", "runners", "slot-1.lock", "slot-1.pid"):
             self.assertFalse(os.path.lexists(os.path.join(self.state, f)), f)
 
     def state_vmx(self, name):
@@ -1425,6 +1428,9 @@ class MacRunner(unittest.TestCase):
         self.assertIn(f"slot 1: clone {one}: running", status.stdout)
         self.assertIn(f"slot 2: clone {two}: running", status.stdout)
         self.assertIn("slot 2: runner 102 on GitHub: online false", status.stdout)
+        self.assertIn("\nrunners: 2 of 2 healthy now\n", status.stdout)
+        for k in (1, 2):
+            self.assertIn(f"\nslot {k}: healthy: its process runs", status.stdout)
         # both taken down: each clone deleted, each runner deleted on GitHub, each slot free
         self.stop_loop(loop)
         vmrun = self.calls("vmrun")
@@ -1432,7 +1438,7 @@ class MacRunner(unittest.TestCase):
             self.assertIn(f"-T fusion deleteVM {self.state_vmx(name)}", vmrun)
         for rid in ("101", "102"):
             self.assertIn(f"api -X DELETE orgs/MojoKata/actions/runners/{rid}", self.calls("gh"))
-        for f in ("clone", "clone-2", "runners", "runners-2", "slot-1.lock", "slot-2.lock"):
+        for f in ("clone", "clone-2", "runners", "runners-2", "slot-1.lock", "slot-2.lock", "slot-1.pid", "slot-2.pid"):
             self.assertFalse(os.path.lexists(os.path.join(self.state, f)), f)
 
     def test_other_counts_are_refused(self):
@@ -1508,6 +1514,72 @@ class MacRunner(unittest.TestCase):
         # given back once it's ready
         self.assertIsNone(self.holder(1))
         self.assertIsNone(self.holder(2))
+
+    def health(self, **more):
+        """--status's lines of runners' health: its summary, then a line for each slot's."""
+        out = self.run_script("intel", "--status", **more)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return [l for l in out.stdout.splitlines()
+                if re.match(r"^(runners: |(slot \d: )?(NOT )?healthy: )", l)]
+
+    def slot_state(self, slot, pid=None, online_ago=None, clone=False):
+        """Slot SLOT of the loop's as --status reads it: its process's PID, its runner last seen
+        online ONLINE_AGO seconds ago, and a clone."""
+        suffix = "" if slot == 1 else f"-{slot}"
+        if pid is not None:
+            self.write(os.path.join(self.state, f"slot-{slot}.pid"), f"{pid}\n")
+        if online_ago is not None:
+            path = os.path.join(self.state, f"healthy{suffix}")
+            open(path, "w").close()
+            t = time.time() - online_ago
+            os.utime(path, (t, t))
+        if clone:
+            self.write(os.path.join(self.state, f"clone{suffix}"), f"{VM}-job-20261224-010101{suffix}\n")
+
+    def test_status_says_each_runners_health(self):
+        self.golden_ready()
+        loop_log = os.path.join(self.state, "loop.log")
+        not_running = f"the loop isn't running (launchctl print gui/{os.getuid()}/com.mojokata.build-mojo.mac.runner)"
+        # one runner: the loop not running
+        self.assertEqual(self.health(), ["runners: 0 of 1 healthy now", f"NOT healthy: {not_running}"])
+        # the loop running, but not its slot's process (gone)
+        open(os.path.join(self.stub_dir, "loop-on"), "w").close()
+        gone = subprocess.Popen(["true"])
+        gone.wait()
+        self.slot_state(1, pid=gone.pid, online_ago=0)
+        self.assertEqual(self.health(), [
+            "runners: 0 of 1 healthy now",
+            f"NOT healthy: its process isn't running, though the loop is, which starts it again ({loop_log})"])
+        # its process running, no clone, its runner last online 11 minutes ago
+        slot1 = self.live_pid()
+        self.slot_state(1, pid=slot1.pid, online_ago=660)
+        self.assertEqual(self.health()[1], f"NOT healthy: it has no clone ({loop_log})")
+        # with a clone, its runner still not online in the last 10 minutes
+        self.slot_state(1, clone=True)
+        self.assertEqual(self.health()[1], f"NOT healthy: its runner wasn't online in the last 10 minutes ({loop_log})")
+        # online 9 minutes ago: healthy
+        self.slot_state(1, online_ago=540)
+        self.assertEqual(self.health(), [
+            "runners: 1 of 1 healthy now",
+            "healthy: its process runs, and its runner was online in the last 10 minutes"])
+        # two runners: slot 2's process running, its runner never online, no clone
+        slot2 = self.live_pid()
+        self.slot_state(2, pid=slot2.pid)
+        self.assertEqual(self.health(BUILD_MOJO_RUNNER_COUNT="2"), [
+            "runners: 1 of 2 healthy now",
+            "slot 1: healthy: its process runs, and its runner was online in the last 10 minutes",
+            f"slot 2: NOT healthy: it has no clone ({os.path.join(self.state, 'loop-2.log')})"])
+        self.slot_state(2, online_ago=0, clone=True)
+        self.assertEqual(self.health(BUILD_MOJO_RUNNER_COUNT="2")[0], "runners: 2 of 2 healthy now")
+        # the loop stopped, each slot's process with it
+        os.remove(os.path.join(self.stub_dir, "loop-on"))
+        for p in (slot1, slot2):
+            p.kill()
+            p.wait()
+        self.assertEqual(self.health(BUILD_MOJO_RUNNER_COUNT="2"),
+                         ["runners: 0 of 2 healthy now"] + [f"slot {k}: NOT healthy: {not_running}" for k in (1, 2)])
+        # it asks GitHub nothing for it, and changes nothing there
+        self.assertFalse(any(" -X " in c for c in self.calls("gh")), self.calls("gh"))
 
     def test_stop_takes_down_every_slot(self):
         self.golden_ready()

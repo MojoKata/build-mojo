@@ -35,7 +35,7 @@ with `gh` logged in by the organization's token (below, "The token"):
 
 ```sh
 mac/runner.sh            # set it up, or again after a change (its header says each step)
-mac/runner.sh --status   # the golden VM, its projects, the loop, its clones and runners
+mac/runner.sh --status   # the golden VM, its projects, the loop, its clones and runners, each one's health
 mac/runner.sh --stop     # the loop and its clones gone (the jobs routed here wait for it)
 mac/runner.sh --remove   # the same, then the golden VM, Softnet (Intel: the pf anchor) and the script's Tart gone
 mac/runner.sh --probe    # the golden VM set up (or the one there), then a clone checked
@@ -88,7 +88,10 @@ laptop asleep, the loop stopped, `--stop`) they wait for it, and GitHub fails th
 Nothing on the Mac changes that: to send a project's jobs to GitHub's runners instead, take the Mac
 out of the project's `macs` by a commit to build-mojo (its README, "The projects"), which the next
 run reads. launchd starts the loop again whenever it stops (its LaunchAgent's `KeepAlive`), and
-nothing else does.
+nothing else does. `--status` says how many of the loop's runners are healthy now (`runners: 1 of 1
+healthy now`), and for each, healthy (its slot's process running, and its runner online on GitHub in
+the last 10 minutes, more than a clone's start takes) or not, and why: the loop or its slot not
+running, no clone, or its runner not online in that time.
 
 **What it costs the Mac:** each job's cold start, a minute or two before its first step: the clone
 (seconds, as APFS copies on write), macOS booting and logging in, the runner registering, and the
@@ -484,7 +487,7 @@ fail, and `curl -fsS https://api.github.com/zen` works.
 
 It ends with `ok the probe: every step ok`, or a `FAIL` and exit status 1. `--status` shows the
 golden VM (and whether it's waiting for you in its window), its projects, the LaunchDaemon, the network (isolated,
-on which interface and subnet, its NAT's interface, or not and why), and the loop. `--remove` deletes
+on which interface and subnet, its NAT's interface, or not and why), and the loop and each runner's health. `--remove` deletes
 the golden VM, its clones and the install image; unloads the LaunchDaemon, turns IP forwarding off
 if it turned it on, empties the anchor and its NAT (`pfctl -a com.apple/build-mojo -F all`), gives
 back its hold on pf, takes its block out of Fusion's `dhcpd.conf` (restarting Fusion's networking),
