@@ -7,10 +7,11 @@ GPL, version 3 ([`LICENSE`](LICENSE)).
 
 - [`mac/`](mac/README.md): a Mac's runner, `mac/runner.sh`, for an Apple silicon Mac (by
   [Tart](https://tart.run)) or an Intel Mac (by VMware Fusion), registered with the organization,
-  in its runner group `build-mojo` for the projects' repositories, or, on GitHub's Free plan (which
-  allows no other), in its Default group, where every repository in the organization can target the
-  runners' labels and the guard in each VM is the only barrier ([`mac/README.md`](mac/README.md),
-  "On GitHub's Free plan").
+  in its runner group `build-mojo` for the projects' repositories alone (made on MojoKata's Free
+  plan too), or, only if GitHub refuses a group of its own (a plan or policy that doesn't allow
+  one), in its Default group, where every repository in the organization can target the runners'
+  labels and the guard in each VM is the only barrier ([`mac/README.md`](mac/README.md), "When
+  GitHub refuses the group").
 - [`projects/`](projects): who may use the Macs, a file for each project (below, "The projects").
 - [`.github/actions/mac-runner`](.github/actions/mac-runner/action.yml): the routing action a
   project's workflow uses to send its Mac jobs to the Macs or to GitHub's (below, "The routing

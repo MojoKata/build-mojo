@@ -147,9 +147,9 @@ golden VM, which no job can change and which fails any job that isn't of a proje
 Mac, from its repository and its workflow file, one of its `jobs`, and on a push to its branch, a
 run by hand by trusted logins, or a pull request by a trusted login whose head is the project's
 repository or a trusted login's, its run's actor and triggering actor trusted too (who pushed to it,
-and who re-ran it). While the runners are in the organization's Default group
-(GitHub's Free plan, below), any repository there can ask for their labels, and the guard is the
-only barrier. An organization's member or a collaborator is not enough. An
+and who re-ran it). Were the runners in the organization's Default group
+(below, "When GitHub refuses the group"), any repository there could ask for their labels, and the
+guard would be the only barrier. An organization's member or a collaborator is not enough. An
 admin's approval before a fork's pull request runs is no barrier to count on: GitHub's default asks
 it only of a first-time contributor, and HudKata's setting
 ([`scripts/repo-admin.sh`](https://github.com/MojoKata/HudKata/blob/master/scripts/repo-admin.sh)) of anyone outside the organization. As a pull request runs its own copy of
@@ -175,15 +175,17 @@ one that was there already.
 **The runner group.** Setting it up makes the organization's runner group `build-mojo`, or finds
 it: for selected repositories (every projects file's, whichever Macs it lists, as each Mac's runners
 take only the jobs for their labels and its guard only its projects'), public ones allowed, and
-keeps its repositories in step with the projects files each time it runs. `--remove` deletes this
+keeps its repositories in step with the projects files each time it runs. It does so on GitHub's
+Free plan too: MojoKata's `build-mojo` group was made there. `--remove` deletes this
 Mac's runners (by their names, which start with its ID, `~/.build-mojo/mac/mac-id`) and leaves the
 group, as other Macs' runners are in it: the organization's Settings > Actions > Runner groups
 deletes it once no Mac is left.
 
-**On GitHub's Free plan** (MojoKata's, today), an organization has no runner group but its Default
-one, and GitHub refuses `build-mojo`. Setting it up tries `build-mojo` first each time, and only
-when GitHub says the organization is on the Free plan (its plan, where the token sees it), or refuses
-the group with a 403 or 422 that names the plan, does it use the **Default group** instead: found by
+**When GitHub refuses the group** (a plan or policy that allows an organization no runner group but
+its Default one), the runners fall back to that group. Setting it up tries `build-mojo` first each
+time, and only when GitHub says the organization is on the Free plan (its plan, where the token sees
+it: the script then doesn't try its own), or refuses the group with a 403 or 422 that names the
+plan, does it use the **Default group** instead: found by
 GitHub's `default: true` (not by its name), made to allow public repositories (HudKata's jobs need
 it). If GitHub refuses that too, setting it up stops and says what to do: in the organization's
 Settings > Actions > Runner groups > Default, check *Allow public repositories*, then run it again.
@@ -196,8 +198,8 @@ can target the runners' labels, so **the guard in the VM is the only barrier**. 
 repository that isn't a project's, or from an untrusted login, is refused by the runner's
 job-started hook before any of its steps run: it costs that job's clone, and nothing more (no secret
 is on the Mac or in the clone, and the clone is deleted after it). `--probe` checks, in a clone,
-that the guard refuses a job of a repository that isn't a project's. On the Team plan, the runners
-move to `build-mojo`, for the projects' repositories alone, the next time it's set up.
+that the guard refuses a job of a repository that isn't a project's. Once GitHub allows the group,
+the runners move to `build-mojo`, for the projects' repositories alone, the next time it's set up.
 
 **The token.** Each Mac signs in with a fine-grained personal access token for the organization
 whose only permission is the organization's *Self-hosted runners: Read and write*, which registers

@@ -43,10 +43,12 @@
 # are registered there, in its runner group build-mojo, which setting it up makes (or finds) for
 # selected repositories alone, every projects file's (whichever Macs it lists), public ones allowed
 # (HudKata is public: safe here, as the routing and the guard admit no job but a trusted login's),
-# and keeps in step with the projects files. GitHub's Free plan allows no group but the organization's
-# Default one: when GitHub says the organization is on it (its plan, where the token sees it), or
-# refuses the group with a 403 or 422 naming the plan (that alone, not any other failure, which
-# stops it), the runners go in the Default group instead (found by GitHub's default: true), made to
+# and keeps in step with the projects files (on GitHub's Free plan too: MojoKata's group was made
+# there). Only when GitHub won't have a group of the script's own (a plan or policy that doesn't
+# allow one) do the runners go in the organization's Default group instead: when GitHub says the
+# organization is on its Free plan (its plan, where the token sees it; the script then doesn't try
+# its own), or refuses the group with a 403 or 422 naming the plan (that alone, not any other
+# failure, which stops it). The Default group is found by GitHub's default: true, and made to
 # allow public repositories (when GitHub refuses that too, it stops, saying what to check in the
 # organization's Settings > Actions > Runner groups > Default). With the Default group, every
 # repository in the organization can target the runners' labels, so the guard in the VM is the only
@@ -54,7 +56,7 @@
 # its job-started hook before any of its steps run, which costs that job's clone and nothing more
 # (--probe checks, in a clone, that it refuses a repository that isn't a project's). Setting it up,
 # --status and --probe say which group it is (~/.build-mojo/mac/group), and it tries its own group
-# first each time, so a plan that allows it moves the runners there. gh signs in with a fine-grained token for the
+# first each time, so once GitHub allows it the runners move there. gh signs in with a fine-grained token for the
 # organization whose only permission is the organization's "Self-hosted runners: Read and write"
 # (mac/README.md, "The token"), in a gh config folder of build-mojo's own, ~/.build-mojo/gh, which
 # every gh call of the script's uses, whatever GH_CONFIG_DIR says, and the loop too: the token in its
@@ -1754,15 +1756,15 @@ needs_record() {
 RUNNERS_AT=orgs/$ORG/actions
 # The group the runners are in, as setting it up last found it (GROUP_RECORD): build-mojo, the
 # script's own for the projects' repositories alone, or default, the organization's Default group,
-# where GitHub's Free plan, which allows no other, leaves them; build-mojo before it's set up
+# where they go only when GitHub won't have the script's own; build-mojo before it's set up
 GROUP_RECORD=$STATE/group
 group_kind() { if [ "$(cat "$GROUP_RECORD" 2>/dev/null)" = default ]; then echo default; else echo build-mojo; fi; }
 # What the Default group means, said by setting it up, --status, the header and mac/README.md
-DEFAULT_ONLY="with the Default group, every repository in $ORG can target the runners' labels, so the guard in the VM is the only barrier: a job from a repository that isn't a project's, or from an untrusted login, is refused by its job-started hook before any of its steps run, which costs that job's clone and nothing more (on GitHub's Team plan, setting it up makes the group $GROUP_NAME, for the projects' repositories alone, in its place)"
+DEFAULT_ONLY="with the Default group, every repository in $ORG can target the runners' labels, so the guard in the VM is the only barrier: a job from a repository that isn't a project's, or from an untrusted login, is refused by its job-started hook before any of its steps run, which costs that job's clone and nothing more (once GitHub allows a group of the script's own, setting it up makes $GROUP_NAME, for the projects' repositories alone, in its place)"
 # The group, for what the script says: "its runner group build-mojo", or the Default one's
 group_said() {
     if [ "$(group_kind)" = default ]; then
-        echo "its Default runner group (GitHub's Free plan: every repository in $ORG can target the runners' labels, and the guard in the VM is the only barrier)"
+        echo "its Default runner group (GitHub allowed no group of the script's own: every repository in $ORG can target the runners' labels, and the guard in the VM is the only barrier)"
     else
         echo "its runner group $GROUP_NAME"
     fi
@@ -1814,8 +1816,9 @@ group_repos() {
 # repositories alone, every projects file's (whichever Macs it lists: each Mac's runners take only
 # the jobs for its labels, and its guard only its projects'), public ones allowed, as a public
 # project's are (HudKata's), which is safe here as no job but a trusted login's gets past the routing
-# and the guard. When GitHub refuses that group for the organization's plan (its Free plan allows
-# only the Default group), and only then, the Default group in its place (default_group). GROUP_ID,
+# and the guard. When GitHub refuses that group for the organization's plan (a plan or policy that
+# allows no group but the Default one), and only then, the Default group in its place
+# (default_group). GROUP_ID,
 # its ID; GROUP_RECORD, which.
 group_sync() {
     projects_repo_ids
@@ -1823,7 +1826,7 @@ group_sync() {
     if [ -z "$g" ]; then
         free=
         if [ "$(gh api "orgs/$ORG" --jq '.plan.name // ""' 2>/dev/null)" = free ]; then
-            free="GitHub says $ORG is on its Free plan, which allows no runner group but the Default one"
+            free="GitHub says $ORG is on its Free plan, so the script doesn't try a runner group of its own"
         else
             set --
             for id in $WANT; do set -- "$@" -F "selected_repository_ids[]=$id"; done

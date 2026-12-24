@@ -1226,8 +1226,8 @@ class MacRunner(unittest.TestCase):
         self.assertNotIn(f"bootout gui/{os.getuid()}/com.mojokata.build-mojo.mac.runner", self.calls("launchctl"))
 
     def free_plan(self, **github):
-        """Setting it up on an organization on GitHub's Free plan, its Default group alone: the
-        result, and what it said."""
+        """Setting it up on an organization whose plan allows no runner group but its Default one:
+        the result, and what it said."""
         self.pf_installed()
         self.set_github(dict(dict(GITHUB, groups=[dict(DEFAULT)], no_groups=True), **github))
         return self.run_script("intel")
@@ -1251,9 +1251,10 @@ class MacRunner(unittest.TestCase):
                 "login, is refused by its job-started hook before any of its steps run, which costs that job's clone "
                 "and nothing more")
         self.assertEqual(out.stderr.count(said), 2, out.stderr)
-        self.assertIn("in MojoKata, its Default runner group (GitHub's Free plan: every repository in MojoKata can "
-                      "target the runners' labels, and the guard in the VM is the only barrier), labelled", out.stderr)
-        self.assertIn("the organization: MojoKata, its Default runner group (GitHub's Free plan",
+        self.assertIn("in MojoKata, its Default runner group (GitHub allowed no group of the script's own: every "
+                      "repository in MojoKata can target the runners' labels, and the guard in the VM is the only "
+                      "barrier), labelled", out.stderr)
+        self.assertIn("the organization: MojoKata, its Default runner group (GitHub allowed no group of the script's own",
                       self.run_script("intel", "--status").stdout)
         # the token's check and the loop's runners there
         check = next(c for c in self.calls("gh") if "token-check" in c and "generate-jitconfig" in c)
@@ -1278,8 +1279,8 @@ class MacRunner(unittest.TestCase):
     def test_a_plan_github_shows_is_taken_at_its_word(self):
         out = self.free_plan(plan="free", no_groups=False)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertIn("GitHub says MojoKata is on its Free plan, which allows no runner group but the Default one: the "
-                      "runners go in MojoKata's Default runner group", out.stderr)
+        self.assertIn("GitHub says MojoKata is on its Free plan, so the script doesn't try a runner group of its own: "
+                      "the runners go in MojoKata's Default runner group", out.stderr)
         self.assertFalse(any(c.startswith("api -X POST orgs/MojoKata/actions/runner-groups ") for c in self.calls("gh")))
         # a plan that allows groups: the group made, as on the Team plan
         shutil.rmtree(self.state)
