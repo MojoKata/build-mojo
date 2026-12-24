@@ -24,6 +24,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 TESTS = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(os.path.dirname(TESTS), "runner.sh")
@@ -1654,6 +1655,7 @@ class MacRunner(unittest.TestCase):
         self.assertNotEqual(read(os.path.join(self.state, "needs")), before)
 
     def test_status_and_probe_say_when_the_golden_vm_has_other_needs(self):
+        decoys = self.decoys()
         self.pf_installed()
         # set up before the script read them: no record
         status = self.run_script("intel", "--status")
@@ -1692,8 +1694,9 @@ class MacRunner(unittest.TestCase):
         prefix = checks[:checks.index("\nset -u\nrm -f \"$0\"")]
 
         def needs_checks(**env):
-            script = prefix + "\nset -u\nfails=0\n" + helpers + f"jp='{jobs}:/usr/bin:/bin'\n" + part + 'echo "fails $fails"\n'
-            return subprocess.run(["sh", "-c", script], env=dict({"PATH": os.environ["PATH"]}, **env),
+            tools = self.vm_tools()
+            script = prefix + "\nset -u\nfails=0\n" + helpers + f"jp='{jobs}:{tools}'\n" + part + 'echo "fails $fails"\n'
+            return subprocess.run([os.path.join(tools, "sh"), "-c", script], env=dict({"PATH": tools}, **env),
                                   capture_output=True, text=True, timeout=30).stdout
         self.assertEqual(needs_checks(), "ok    in the clone: hudkata's toolchain, as its rust-toolchain.toml names it\n"
                                          "ok    in the clone: hudkata's cargo-llvm-cov 0.9.4, installed by cargo\nfails 0\n")
@@ -1717,6 +1720,43 @@ class MacRunner(unittest.TestCase):
         # nothing was changed by either
         self.assertNotIn("0.9.5", read(os.path.join(self.state, "needs")))
         self.assertFalse(os.path.exists(os.path.join(self.state, "needs.x")))
+        self.assertFalse(os.path.exists(decoys), read(decoys) if os.path.exists(decoys) else "")
+
+    # What the VM's own scripts, run here, may find on PATH beyond their stand-ins: never a real
+    # rustup, cargo, rustc, curl or gh (GitHub's ubuntu image has rustup's in ~/.cargo/bin)
+    VM_TOOLS = ("sh", "mktemp", "rm", "cat", "cp", "mkdir", "chmod", "sed", "cut", "grep", "tr", "head",
+                "tail", "ls", "cmp", "python3")
+    NEVER = ("rustup", "cargo", "rustc", "curl", "gh")
+
+    def vm_tools(self):
+        """A folder of links to the system's tools the VM's scripts use here, and to no other: the
+        shell $TEST_SH names as sh, and shasum, its stand-in."""
+        d = os.path.join(self.tmp.name, "vm-tools")
+        if not os.path.isdir(d):
+            os.makedirs(d)
+            for name in self.VM_TOOLS:
+                found = shutil.which(os.environ.get("TEST_SH") or "sh") if name == "sh" else shutil.which(name)
+                self.assertIsNotNone(found, name)
+                os.symlink(found, os.path.join(d, name))
+            os.symlink(os.path.join(self.bin, "shasum"), os.path.join(d, "shasum"))
+        for name in self.NEVER:
+            self.assertFalse(os.path.exists(os.path.join(d, name)), name)
+        return d
+
+    def decoys(self):
+        """A real rustup's, cargo's, rustc's, curl's and gh's stand-ins that fail loudly, put first
+        on this test's own PATH, as GitHub's runner has a real rustup there: what runs them shows
+        in their log."""
+        d = os.path.join(self.tmp.name, "decoys")
+        os.makedirs(d)
+        log = os.path.join(self.tmp.name, "decoys.log")
+        for name in self.NEVER:
+            self.write(os.path.join(d, name), f'#!/bin/sh\necho "{name} $*" >> "{log}"\nexit 1\n')
+            os.chmod(os.path.join(d, name), 0o755)
+        patch = mock.patch.dict(os.environ, {"PATH": f"{d}:{os.environ['PATH']}"})
+        patch.start()
+        self.addCleanup(patch.stop)
+        return log
 
     def guest_part(self, sent, start, end):
         """The part of the provisioning SENT from the line START to the line END, not including it."""
@@ -1724,6 +1764,7 @@ class MacRunner(unittest.TestCase):
         return sent[i:sent.index("\n" + end, i) + 1]
 
     def test_the_golden_vm_gets_rustup_by_its_pin_then_each_toolchain_and_crate(self):
+        decoys = self.decoys()
         self.pf_installed()
         self.set_needs(NEEDS, TOOLCHAIN)
         self.assertEqual(self.run_script("intel").returncode, 0)
@@ -1757,9 +1798,11 @@ class MacRunner(unittest.TestCase):
             pin = f"RUSTUP_SHA256='{sha or hashlib.sha256(init.encode()).hexdigest()}'\n"
             script = ((prefix if needs else prefix.replace("\nNEEDS='1'\n", "\nNEEDS=''\n")) + "\n" + pin + "set -eu\n" + helpers + 'TMP=$(mktemp -d)\nCHANGED=\n'
                       'changed() { CHANGED="$CHANGED $*"; }\n' + rust + 'echo "changed:$CHANGED"\n')
-            env = {"PATH": f"{vm}/.cargo/bin:{stubs}/bin:{self.bin}:{os.environ['PATH']}", "HOME": vm,
+            tools = self.vm_tools()
+            env = {"PATH": f"{vm}/.cargo/bin:{stubs}/bin:{tools}", "HOME": vm,
                    "VM_LOG": log, "VM_STUBS": stubs, "STUB_LOG": self.log, "STUB_DIR": self.stub_dir}
-            return subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True, timeout=30)
+            return subprocess.run([os.path.join(tools, "sh"), "-c", script], env=env, capture_output=True, text=True,
+                                  timeout=30)
         os.makedirs(vm)
         # a rustup-init whose SHA-256 isn't the pin: stopped before it runs
         out = provision(sha="0" * 64)
@@ -1790,8 +1833,11 @@ class MacRunner(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertFalse(os.path.exists(log))
         self.assertIn("changed:\n", out.stdout)
+        # and nothing here ran a real rustup, cargo, rustc, curl or gh
+        self.assertFalse(os.path.exists(decoys), read(decoys) if os.path.exists(decoys) else "")
 
     def test_the_jobs_path_has_cargos_bin_from_the_runners_env(self):
+        decoys = self.decoys()
         self.pf_installed()
         self.assertEqual(self.run_script("intel").returncode, 0)
         sent = self.guest_script(having="vmware-resolutionSet")
@@ -1807,7 +1853,8 @@ class MacRunner(unittest.TestCase):
                                                "ACTIONS_RUNNER_HOOK_JOB_STARTED=/old\n")
         script = (path_line + "\nexport PATH\nset -eu\nTMP=$(mktemp -d)\nCHANGED=\n"
                   'changed() { CHANGED="$CHANGED $*"; }\n' + put + f"\nROOT='{root}'\ncd \"$ROOT\"\n" + env_part)
-        out = subprocess.run(["sh", "-c", script], env={"HOME": vm, "PATH": os.environ["PATH"]},
+        tools = self.vm_tools()
+        out = subprocess.run([os.path.join(tools, "sh"), "-c", script], env={"HOME": vm, "PATH": tools},
                              capture_output=True, text=True, timeout=30)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(read(os.path.join(root, ".env")).splitlines(), [
@@ -1821,6 +1868,7 @@ class MacRunner(unittest.TestCase):
         checks = self.guest_script(having="the jobs' PATH, from the runner's .env")
         self.assertIn("jp=$(sed -n 's/^PATH=//p' \"$R/.env\"", checks)
         self.assertIn("\"PATH='$jp'; command -v rustup && command -v cargo && command -v git", checks)
+        self.assertFalse(os.path.exists(decoys), read(decoys) if os.path.exists(decoys) else "")
 
     # --- BUILD_MOJO_RUNNER_COUNT: the loop's slots ------------------------------------------------
 
