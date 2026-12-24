@@ -1,4 +1,4 @@
-# mac-gh-builder's CI, on every pull request and push to master (and by hand). `check`: mac-runner.sh's
+# build-mojo's CI, on every pull request and push to master (and by hand). `check`: mac/runner.sh's
 # syntax (sh -n) and lints (shellcheck, as POSIX sh, the image's own, else Ubuntu's), and its tests
 # against stand-ins for the Mac's commands (python3 -m unittest, the standard library only: nothing
 # to install). `ci` is the one check the branch requires, and passes only when every job before it
@@ -27,14 +27,14 @@ jobs:
         with:
           persist-credentials: false
       - name: Syntax
-        run: sh -n mac-runner.sh
+        run: sh -n mac/runner.sh
       - name: shellcheck
         run: |
           command -v shellcheck >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q shellcheck; }
           shellcheck --version
-          shellcheck -s sh mac-runner.sh
+          shellcheck -s sh mac/runner.sh
       - name: Tests
-        run: python3 -m unittest discover -s tests -v
+        run: python3 -m unittest discover -s mac/tests -v
 
   ci:
     if: always()
