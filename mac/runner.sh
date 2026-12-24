@@ -1,21 +1,24 @@
 #!/bin/sh
-# mac/runner.sh [--status | --stop | --remove [--force] | --probe]: a repository's Apple silicon Mac
-# CI jobs (MojoKata/HudKata's `unit` and `macos` on macos-26) on a Mac of your own, each in a fresh
-# macOS 26 virtual machine made for it and deleted after it, when GitHub's own Apple silicon runners
-# are short (README.md). Run it in Terminal on an Apple silicon Mac on macOS 26, logged in (Tart
-# needs the login session and its keychain), with gh logged in as an admin of the repository it
-# serves (the repository, below). It needs nothing else: macOS's own curl, shasum, ssh and jq, and
-# your password for sudo once (step 2). On an Intel Mac it runs the VMs with VMware Fusion instead
-# (Intel, below).
+# mac/runner.sh [--status | --stop | --remove [--force] | --probe]: the Mac CI jobs of the MojoKata
+# organization's projects (build-mojo's projects/*.json: MojoKata/HudKata's `unit` and `macos`) on a
+# Mac of your own, each in a fresh macOS 26 virtual machine made for it and deleted after it, when
+# GitHub's own Mac runners are short (README.md). Run it in Terminal, in a clone of build-mojo, on an
+# Apple silicon Mac on macOS 26, logged in (Tart needs the login session and its keychain), with gh
+# logged in by the organization's token (the organization, below). It needs nothing else: macOS's
+# own curl, shasum, ssh and jq, and your password for sudo once (step 2). On an Intel Mac it runs
+# the VMs with VMware Fusion instead (Intel, below).
 #
-#     mac/runner.sh            set it up, or again after a change: each step below checks first
-#     mac/runner.sh --status   the golden VM, the loop, its clones and runners, and the switch
-#     mac/runner.sh --stop     the switch off (the jobs back on GitHub's Macs), then the loop stopped
-#                              and its clones deleted
-#     mac/runner.sh --remove   the same, then the golden VM and the image (if the script made the one
-#                              and pulled the other), Softnet, its key and the script's Tart deleted
-#                              (on Intel, the pf anchor, its NAT and its LaunchDaemon in Softnet's
-#                              place, and the route and DNS in Fusion's DHCP)
+#     mac/runner.sh            set it up, or again after a change (the projects files' too): each
+#                              step below checks first
+#     mac/runner.sh --status   the golden VM, its projects, the loop, its clones and runners, and
+#                              the loop's health as the watchdog saw it
+#     mac/runner.sh --stop     the loop stopped, its clones and their runners deleted (the jobs that
+#                              the routing sends to this Mac wait for it meanwhile)
+#     mac/runner.sh --remove   the same, then this Mac's runners in the organization, the golden VM
+#                              and the image (if the script made the one and pulled the other),
+#                              Softnet, its key and the script's Tart deleted (on Intel, the pf
+#                              anchor, its NAT and its LaunchDaemon in Softnet's place, and the route
+#                              and DNS in Fusion's DHCP); the runner group stays, as others' use it
 #     mac/runner.sh --probe    the golden VM set up (steps 3 to 6), or the one there if it's ready,
 #                              then a clone of it started headless and checked, each step ok or FAIL
 #                              with what to do, and deleted: its IP, its SSH, what step 5 put in it,
@@ -24,26 +27,53 @@
 #     mac/runner.sh --slot=K   one of the loop's slots, 1 or 2 (two runners at once: the loop runs it)
 #     mac/runner.sh --watchdog the watchdog's check, once (step 8: its LaunchAgent runs it)
 #
-# Setting it up, --stop and --remove each turn the switch (step 8) off first, so no job lands while
-# they work, then refuse while a clone's runner is running a job, unless --force, leaving it as it was.
+# Setting it up, --stop and --remove each delete the loop's idle runners on GitHub first, so no job
+# lands on one while they work, then refuse while a clone's runner is running a job (GitHub won't
+# delete that one), unless --force, leaving the loop as it was.
 #
 # Each job runs in a clone of one prepared VM, the golden VM, made for that job and deleted after it:
 # nothing a job does reaches a later one, as the guard (below), the grants and all the rest come
 # from the golden VM each time, and no job runs in that.
 #
-# The repository: BUILD_MOJO_REPO, as OWNER/NAME (MojoKata/HudKata by default), is the one the
-# clones' runners register with and gh must be an admin of, whose variables the script sets (the
-# switch, HUDKATA_MAC_RUNNER or HUDKATA_MAC_RUNNER_INTEL, and HUDKATA_MAC_TRUSTED, by those names
-# whatever the repository) and whose jobs alone the guard lets run; its ci.yml reads them as
-# MojoKata/HudKata's does. A Mac serves one repository at a time: setting it up and --probe record it
-# (~/.build-mojo/mac/repo; a Mac set up before the record served MojoKata/HudKata), and the loop
-# and the watchdog get it from their LaunchAgents. A run naming another stops, saying which it
-# serves, so its switch, runners and guard aren't left behind: --remove first, then the other.
+# The organization: BUILD_MOJO_ORG (MojoKata by default), whose projects the Mac serves. Its runners
+# are registered there, in its runner group build-mojo, which setting it up makes (or finds) for
+# selected repositories alone, every projects file's (whichever Macs it lists), public ones allowed
+# (HudKata is public: safe here, as the routing and the guard admit no job but a trusted login's),
+# and keeps in step with the projects files. gh signs in with a fine-grained token for the
+# organization whose only permission is the organization's "Self-hosted runners: Read and write"
+# (mac/README.md, "The token"), kept in your login keychain (gh auth login --with-token), which the
+# loop and the watchdog read; setting it up checks it lists the runner groups and makes a
+# just-in-time runner (one for the check, deleted at once). The script writes nothing to GitHub but
+# its runners and that group, and no repository's variable. A Mac serves one organization: setting
+# it up and --probe record it (~/.build-mojo/mac/org), with this Mac's ID (~/.build-mojo/mac/mac-id:
+# its name, below, and a random part), which its runners' names start with, so no two Macs' clash
+# and --remove deletes its own alone; a run naming another organization stops. A Mac set up before
+# the organization step, its runners one repository's own (~/.build-mojo/mac/repo, or MojoKata/HudKata
+# before that record), is moved by setting it up, --stop or --remove: its loop stopped (as above),
+# its runners on the repository deleted while the token can (that needs the repository's
+# administration, which the organization's token hasn't: with it, whether one runs a job can't be
+# told, so this stops until --force, and the rest are named for the owner to delete, or for GitHub,
+# which deletes a just-in-time runner offline for a day), then the organization recorded. The
+# repository's variables (HUDKATA_MAC_RUNNER, HUDKATA_MAC_RUNNER_INTEL, HUDKATA_MAC_TRUSTED) are left
+# for the owner to delete.
+#
+# The projects: build-mojo's projects/*.json, each a project's repository, its trusted logins, the
+# Macs that take its jobs (`macs`: apple-silicon, intel; this Mac's name by its chip), each Mac's
+# labels, and what the guard admits (its workflow file, its jobs, its branch; README.md, "The
+# projects"). Setting it up checks them as build-mojo's CI does (the routing action's rule,
+# .github/actions/mac-runner/route.sh, check --strict), stops if none lists this Mac, and sets the
+# golden VM up with them (step 5, the guard) and records them as its (~/.build-mojo/mac/projects),
+# which the loop reads: a clone's runner's labels are the union of the labels for this Mac of every
+# project that lists it. So a project added or changed needs mac/runner.sh run again (it says so, as
+# do --status and --probe, when the files differ from the golden VM's). Who's routed to a Mac is the
+# routing action's: it reads master's files at each run, so a Mac is taken out of service at once by
+# a commit to build-mojo that takes it out of `macs`, and while a Mac is down (asleep, stopped) the
+# jobs routed to it wait (GitHub fails them after a day). There's no switch.
 #
 # Two runners at once: BUILD_MOJO_RUNNER_COUNT, 1 (the default) or 2, is how many clones the loop
 # keeps at once, each with its own just-in-time runner, so two jobs run at once (two runners online
-# with the same labels take two jobs; nothing in the repository changes). Setting it up writes it
-# into the loop's and the watchdog's LaunchAgents, as it does BUILD_MOJO_REPO, where it stays until
+# with the same labels take two jobs; nothing in a project changes). Setting it up writes it
+# into the loop's and the watchdog's LaunchAgents, as it does BUILD_MOJO_ORG, where it stays until
 # setting it up again names another (BUILD_MOJO_RUNNER_COUNT=1 mac/runner.sh goes back to one);
 # --status shows it. Any other count is refused: macOS's licence lets a Mac run two macOS VMs at
 # once, and the golden VM counts while it runs. So each VM the script runs holds one of two slots
@@ -103,9 +133,10 @@
 #      b. the clone started headless, on Softnet (the network, below);
 #      c. its IP and its SSH (by the golden VM's host key), each within 5 minutes, else it didn't boot;
 #      d. a just-in-time runner for one job from GitHub (REST, "Create configuration for a just-in-time
-#         runner for a repository": named as the clone, labelled self-hosted, macOS, ARM64 and
-#         hudkata-mac, in the default group), its configuration put in the clone over SSH, where the
-#         LaunchAgent of step 5 starts the runner with it in admin's GUI session;
+#         runner for an organization": named for this Mac's ID and the clone, labelled self-hosted,
+#         macOS and ARM64, and with the projects' labels for this Mac, in the runner group
+#         build-mojo), its configuration put in the clone over SSH, where the LaunchAgent of step 5
+#         starts the runner with it in admin's GUI session;
 #      e. waiting for that runner's one job, which GitHub deregisters it after; it ends too when the
 #         runner is online with no job for $BUILD_MOJO_JIT_IDLE minutes (60: a fresh clone then), its
 #         job passes $BUILD_MOJO_JOB_LIMIT minutes (60), it never comes online within 10 minutes, or it
@@ -116,14 +147,12 @@
 #      not; a closed laptop lid still sleeps it). Its log is ~/.build-mojo/mac/loop.log, and the
 #      clones' Tart's clone.log (slot 2's: loop-2.log and clone-2.log).
 #   8. The watchdog, a LaunchAgent of yours, com.mojokata.build-mojo.mac.watchdog: every minute
-#      (and on waking), the copy of this script deletes the repository's variable HUDKATA_MAC_RUNNER
-#      while the loop isn't running or no slot of its has seen its runner online on GitHub in 10
-#      minutes, so the jobs go to GitHub's Macs rather than wait a day for it, and sets it to
-#      `self-hosted` again once both are (one slot's runner is enough: it takes the jobs in turn),
-#      which sends the Apple silicon Mac jobs to the clones (the repository's
-#      .github/workflows/ci.yml); its log is ~/.build-mojo/mac/watchdog.log. --stop and --remove
-#      stop it first; it can't run while the Mac sleeps, so a job started then waits for the Mac to
-#      wake.
+#      (and on waking), the copy of this script sees whether the loop runs and a slot of its has
+#      seen its runner online on GitHub in the last 10 minutes (one slot's is enough: it takes the
+#      jobs in turn), keeps that for --status (~/.build-mojo/mac/health) and logs it when it changes
+#      (~/.build-mojo/mac/watchdog.log). It changes nothing on GitHub: the jobs routed to this Mac
+#      wait for it while the loop is down, and launchd starts the loop again whenever it stops.
+#      --stop and --remove stop it first.
 #
 # The network: each clone, and the golden VM while it's set up, runs on Softnet, a packet filter
 # between the VM and the Mac's network that, by default, lets the VM send only to globally routable
@@ -183,13 +212,14 @@
 # show the rules as pf has them, `sysctl net.inet.ip.forwarding` the forwarding, and --probe checks
 # them from a clone.
 #
-# The guard: the runner runs a job only from ci.yml's `unit` and `macos` jobs of the repository, on
-# a push to master, a run by hand by one of the trusted logins below, or a pull request by the
-# repository's owner (author association OWNER) or by a trusted login from a trusted login's
-# repository (the owner's pull requests to MojoKata/HudKata come from the fork donclaudio777/HudKata,
-# his agent's); any other fails at its start. It lives in the golden VM, so neither a pull request
-# nor a job can change it. The same list goes to the repository's variable HUDKATA_MAC_TRUSTED, by
-# which ci.yml chooses the runner.
+# The guard: the runner runs a job only of a project that lists this Mac, its repository the job's
+# (GITHUB_REPOSITORY), from the project's workflow file, its job one of the project's `jobs`, and on
+# a push to the project's branch, a run by hand by its trusted logins, or a pull request by a
+# trusted login whose head is in the project's repository or a trusted login's (the owner's pull
+# requests to MojoKata/HudKata come from the fork donclaudio777/HudKata, his agent's); any other
+# fails at its start. It's the routing action's own rule (route.sh guard), so the guard admits what
+# the routing sends, and lives in the golden VM with the projects files it was set up with, so
+# neither a pull request nor a job can change it.
 #
 # Intel: the script picks the tool by the Mac's chip (sysctl hw.optional.arm64, which Rosetta
 # doesn't hide): Tart on Apple silicon, as above, and VMware Fusion on an Intel Mac, as Apple's
@@ -197,8 +227,8 @@
 # is free (Broadcom's; its vmrun, in $BUILD_MOJO_FUSION_APP, /Applications/VMware Fusion.app), and
 # yours to install: the script stops without it, saying where it's from. All but the tool is the
 # same, from step 4 on: the runner, the guard, the grants, the loop and the watchdog, for the Intel
-# Mac's jobs (macos-26-intel), its runners labelled X64 and hudkata-mac-intel and its switch
-# HUDKATA_MAC_RUNNER_INTEL, which ci.yml doesn't read yet. Its steps differ in these:
+# Mac's jobs (macos-26-intel), its name in the projects files intel and its runners labelled X64
+# (and with the projects' labels for intel). Its steps differ in these:
 #   1, 2. VMware Fusion, opened once (it asks for your password for its helpers); in Softnet's place,
 #      the pf anchor's LaunchDaemon and the route and DNS in Fusion's DHCP (the network, above), sudo
 #      asking for your password once.
@@ -224,14 +254,17 @@
 # Fusion has no Softnet: its clones are on a host-only network, NATed by the Mac and kept off its
 # local network and its own services by the pf anchor (the network, above). While that can't be
 # shown, setting it up stops once the golden VM is ready, the loop runs no job, and --probe and
-# --status say why; the guard would still refuse any job not of the repository's trusted logins.
+# --status say why; the guard would still refuse any job not of the projects' trusted logins.
 #
 # A failed download stops it, naming the host that refused it.
 set -eu
 
 # --- what it pins and makes ---------------------------------------------------------------------
-# The repository it serves (the repository, above), and the one a Mac set up before the record served
-REPO=${BUILD_MOJO_REPO:-MojoKata/HudKata}
+# The organization whose projects it serves (the organization, above), the runner group its runners
+# are in there, and the repository a Mac set up before the organization step served when it has no
+# record of one
+ORG=${BUILD_MOJO_ORG:-MojoKata}
+GROUP_NAME=build-mojo
 REPO_BEFORE=MojoKata/HudKata
 TART_VERSION=2.43.0
 TART_URL=https://github.com/openai/tart/releases/download/$TART_VERSION/tart.tar.gz
@@ -277,17 +310,15 @@ backend() {
     fi
 }
 BACKEND=$(backend)
-# What differs by the chip: the Mac, GitHub's runner the jobs go to otherwise, the runner's and
-# rustup's releases, a clone's runner's labels, the switch, and the VM's memory by default (Fusion's
-# 16 GB: two fit in 64 GB)
+# What differs by the chip: the Mac, its name in the projects files (`macs`, `labels`), the runner's
+# and rustup's releases, a clone's runner's labels of its own, and the VM's memory by default
+# (Fusion's 16 GB: two fit in 64 GB)
 if [ "$BACKEND" = fusion ]; then
-    CHIP=Intel GITHUB_MAC=macos-26-intel ARCH=x86_64 ARCH_LABEL=X64 LABEL=hudkata-mac-intel
-    SWITCH=HUDKATA_MAC_RUNNER_INTEL MEMORY_MB=16384
+    CHIP=Intel MAC_NAME=intel ARCH=x86_64 ARCH_LABEL=X64 MEMORY_MB=16384
     RUNNER_ARCH=x64 RUNNER_SHA256=$RUNNER_SHA256_x64
     RUSTUP_TRIPLE=x86_64-apple-darwin RUSTUP_SHA256=$RUSTUP_SHA256_x64
 else
-    CHIP="Apple silicon" GITHUB_MAC=macos-26 ARCH=arm64 ARCH_LABEL=ARM64 LABEL=hudkata-mac
-    SWITCH=HUDKATA_MAC_RUNNER MEMORY_MB=8192
+    CHIP="Apple silicon" MAC_NAME=apple-silicon ARCH=arm64 ARCH_LABEL=ARM64 MEMORY_MB=8192
     RUNNER_ARCH=arm64 RUNNER_SHA256=$RUNNER_SHA256_arm64
     RUSTUP_TRIPLE=aarch64-apple-darwin RUSTUP_SHA256=$RUSTUP_SHA256_arm64
 fi
@@ -314,18 +345,25 @@ IDLE=${BUILD_MOJO_JIT_IDLE:-60}
 JOB_LIMIT=${BUILD_MOJO_JOB_LIMIT:-60}
 # The slots: the two macOS VMs macOS's licence lets a Mac run at once (two runners at once, above)
 SLOTS=2
-# The logins trusted with the runner (the guard, above): the owner and his agent's account, which
-# owns the fork his pull requests come from. The one list, for the VM's guard and for ci.yml (the
-# repository's variable HUDKATA_MAC_TRUSTED, by the name ci.yml reads)
-TRUSTED=$(printf '%s' "${BUILD_MOJO_MAC_TRUSTED:-dongryphon donclaudio777}" | tr '[:upper:]' '[:lower:]')
-TRUSTED_VAR=HUDKATA_MAC_TRUSTED
-# The one runner the script registered before per-job clones, on Apple silicon: setup and --remove
-# deregister it
+# The one runner the script registered before per-job clones, on Apple silicon, with the repository:
+# moving a Mac to the organization deregisters it
 OLD_RUNNER=hudkata-mac
-# Each clone's runner's labels: the ones config.sh gives a Mac's runner, and ci.yml's
-LABELS="self-hosted macOS $ARCH_LABEL $LABEL"
-RUNNER_GROUP=1 # the repository's Default group
+# Each clone's runner's labels: the ones config.sh gives a Mac's runner, then the projects' for this
+# Mac (the projects, above)
+BASE_LABELS="self-hosted macOS $ARCH_LABEL"
 STATE=$HOME/.build-mojo/mac
+# The projects (above): the checkout's projects files and the routing action's rule, route.sh, which
+# checks them and is the guard; or, in the script's copy the loop and the watchdog run, none (they
+# read what the golden VM was set up with, $SET_UP). BUILD_MOJO_PROJECTS is the tests' stand-in for
+# the checkout's projects/, and nothing else's.
+HERE=$(cd "$(dirname "$0")" && pwd)
+if [ -f "$HERE/../.github/actions/mac-runner/route.sh" ]; then
+    PROJECTS=${BUILD_MOJO_PROJECTS:-$(cd "$HERE/.." && pwd)/projects}
+    ROUTE=$(cd "$HERE/.." && pwd)/.github/actions/mac-runner/route.sh
+else
+    PROJECTS='' ROUTE=''
+fi
+SET_UP=$STATE/projects
 # Fusion's VMs, each in its own folder: the golden VM, its clones and the install image
 FUSION_VMS=$STATE/fusion
 ISO=$FUSION_VMS/install-macos.iso
@@ -379,13 +417,13 @@ usage() { sed -n '2,/^set -eu/p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'; exit 2;
 now() { date +%s; }
 log() { say "$(date '+%F %T'): $*"; }
 
-case $TRUSTED in
-    *[!a-z0-9\ -]* | '' | ' ') die "BUILD_MOJO_MAC_TRUSTED: GitHub logins, space separated, not '$TRUSTED'" ;;
-esac
-case $REPO in
-    */*/* | *[!A-Za-z0-9._/-]*) die "BUILD_MOJO_REPO: a repository as OWNER/NAME, not '$REPO'" ;;
-    ?*/?*) ;;
-    *) die "BUILD_MOJO_REPO: a repository as OWNER/NAME, not '$REPO'" ;;
+# (gone with the organization step: the projects files say whose jobs a Mac takes)
+for v in BUILD_MOJO_REPO BUILD_MOJO_MAC_TRUSTED; do
+    eval "set_v=\${$v+set}"
+    [ -z "$set_v" ] || die "$v is gone: the Macs serve the projects in build-mojo's projects/*.json, at the organization (BUILD_MOJO_ORG, $ORG by default), and those files say who's trusted; unset it"
+done
+case $ORG in
+    '' | -* | *[!A-Za-z0-9-]*) die "BUILD_MOJO_ORG: a GitHub organization's login, as MojoKata, not '$ORG'" ;;
 esac
 case $IDLE$JOB_LIMIT in
     *[!0-9]*) die "BUILD_MOJO_JIT_IDLE, BUILD_MOJO_JOB_LIMIT: minutes, not '$IDLE' and '$JOB_LIMIT'" ;;
@@ -455,17 +493,21 @@ on_this_mac() {
     [ "${1:-}" = no-gh ] || gh_ok || die "$GH_PROBLEM"
 }
 
-# gh, logged in as an admin of the repository by its own login, or GH_PROBLEM says what's wrong
+# How to make the token gh signs in with, for what says it's missing
+TOKEN_HOW="the token is a fine-grained one for $ORG with the organization permission Self-hosted runners: Read and write and nothing else, signed in with gh auth login --with-token (mac/README.md, \"The token\")"
+
+# gh, logged in by its own login with a token that reads the organization's runner groups, or
+# GH_PROBLEM says what's wrong (setting it up then checks it makes a just-in-time runner, jit_check)
 gh_ok() {
     GH_PROBLEM=
     if ! command -v gh >/dev/null; then
         GH_PROBLEM="gh isn't installed (https://cli.github.com)"
-    elif [ "$(gh api "repos/$REPO" --jq .permissions.admin 2>/dev/null)" != true ]; then
-        GH_PROBLEM="gh isn't logged in as an admin of $REPO (gh auth login)"
+    elif ! gh api "orgs/$ORG/actions/runner-groups" --jq .total_count >/dev/null 2>&1; then
+        GH_PROBLEM="gh can't list $ORG's runner groups: $TOKEN_HOW"
     # the loop and the watchdog read gh's stored login, not a GH_TOKEN of this shell's
-    elif [ "$(env -i HOME="$HOME" PATH="$PATH" GH_CONFIG_DIR="${GH_CONFIG_DIR:-}" \
-        gh api "repos/$REPO" --jq .permissions.admin 2>/dev/null)" != true ]; then
-        GH_PROBLEM="gh works here only by this shell's environment (GH_TOKEN?): the loop needs gh's own login (gh auth login)"
+    elif ! env -i HOME="$HOME" PATH="$PATH" GH_CONFIG_DIR="${GH_CONFIG_DIR:-}" \
+        gh api "orgs/$ORG/actions/runner-groups" --jq .total_count >/dev/null 2>&1; then
+        GH_PROBLEM="gh works here only by this shell's environment (GH_TOKEN?): the loop needs gh's own login, the token kept in your login keychain (gh auth login --with-token: mac/README.md, \"The token\")"
     fi
     [ -z "$GH_PROBLEM" ]
 }
@@ -1235,8 +1277,12 @@ READY=$STATE/ready
 # On Fusion, BY_HAND records that what you do once in the golden VM's window (step 3) is done, as
 # its SSH took the image's password.
 BY_HAND=$STATE/by-hand
-# The repository it serves (the repository, above), recorded as setup or --probe claims the VM
+# The organization it serves (the organization, above), recorded as setup or --probe claims the VM;
+# before the organization step, the one repository it served; and this Mac's ID, which its runners'
+# names start with, so no two Macs' clash in the organization and --remove deletes its own alone
+ORG_RECORD=$STATE/org
 SERVES=$STATE/repo
+MAC_ID_FILE=$STATE/mac-id
 ours() { [ -f "$OWNED" ] && [ "$(cat "$OWNED")" = "$VM" ]; }
 by_hand_done() { [ "$(cat "$BY_HAND" 2>/dev/null)" = "$VM" ]; }
 golden_made() { ours && [ "$(cat "$GOLDEN" 2>/dev/null)" = "$VM" ]; }
@@ -1256,19 +1302,28 @@ same_vm() {
         die "this script's VM is $(cat "$OWNED"), not $VM: run it with BUILD_MOJO_VM=$(cat "$OWNED")"
     fi
 }
-# The repository this Mac's runner serves: the record, else (set up before it) REPO_BEFORE, else none
-served() {
-    if [ -f "$SERVES" ]; then cat "$SERVES"; elif [ -f "$OWNED" ]; then echo "$REPO_BEFORE"; fi
+# The repository whose own runners this Mac's were, set up before the organization step: its record,
+# else, with a golden VM and no record of the organization, REPO_BEFORE (set up before the record);
+# none once it's moved (migrate, below)
+before_org() {
+    if [ -f "$SERVES" ]; then cat "$SERVES"; elif [ -f "$OWNED" ] && [ ! -f "$ORG_RECORD" ]; then echo "$REPO_BEFORE"; fi
 }
-same_repo() {
-    s=$(served)
-    if [ -n "$s" ] && [ "$s" != "$REPO" ]; then
-        die "this Mac's runner serves $s, not $REPO: run it with BUILD_MOJO_REPO=$s (its --remove first, to serve $REPO)"
+same_org() {
+    if [ -f "$ORG_RECORD" ] && [ "$(cat "$ORG_RECORD")" != "$ORG" ]; then
+        die "this Mac's runners serve the organization $(cat "$ORG_RECORD"), not $ORG: run it with BUILD_MOJO_ORG=$(cat "$ORG_RECORD") (its --remove first, to serve $ORG)"
     fi
+}
+# This Mac's ID: its name in the projects files and a random part, made once
+mac_id() {
+    if [ ! -s "$MAC_ID_FILE" ]; then
+        mkdir -p "$STATE"
+        echo "$MAC_NAME-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" > "$MAC_ID_FILE"
+    fi
+    cat "$MAC_ID_FILE"
 }
 claim() {
     same_vm
-    same_repo
+    same_org
     if vm_exists "$VM" && ! ours; then
         # made by this script before it kept the record: its LaunchAgent runs it, and its key reached it
         if [ -f "$KEY" ] && [ -f "$STATE/known_hosts" ] && [ -f "$AGENT_PLIST" ] &&
@@ -1279,42 +1334,135 @@ claim() {
         fi
     fi
     mkdir -p "$STATE"
-    echo "$REPO" > "$SERVES"
+    # (a Mac set up before the organization step keeps its record until it's moved: migrate)
+    if [ -z "$(before_org)" ]; then echo "$ORG" > "$ORG_RECORD"; fi
+    mac_id > /dev/null
 }
 
-# The switch's value, or nothing
-switch() { if v=$(gh api "repos/$REPO/actions/variables/$SWITCH" --jq .value 2>/dev/null); then echo "$v"; fi; }
-# The same, failing when GitHub doesn't answer
-switch_strict() {
-    if out=$(gh api "repos/$REPO/actions/variables/$SWITCH" --jq .value 2>&1); then
-        echo "$out"
-    else
-        case $out in *"HTTP 404"*) ;; *) return 1 ;; esac
+# --- the projects (above) ------------------------------------------------------------------------
+# The checkout's projects files, each as build-mojo's CI checks them (route.sh check --strict), and
+# at least one
+projects_ok() {
+    [ -n "$PROJECTS" ] || die "run it from a clone of build-mojo, whose projects/ and .github/actions/mac-runner/route.sh it reads, not from its copy in $STATE"
+    set -- "$PROJECTS"/*.json
+    [ -f "$1" ] || die "no projects file in $PROJECTS: each project the Macs serve has its own (README.md, \"The projects\")"
+    if ! out=$(sh "$ROUTE" check --strict "$@" 2>&1); then
+        die "the projects files aren't as build-mojo's CI checks them: $(printf '%s\n' "$out" | sed -n 's/^FAIL *//p' | tr '\n' ' ')"
     fi
 }
-
-switch_off() {
-    if [ -n "$(switch)" ]; then
-        gh api -X DELETE "repos/$REPO/actions/variables/$SWITCH"
-        say "$SWITCH deleted: the $CHIP Mac jobs run on GitHub's $GITHUB_MAC again"
-    fi
+# mac_labels DIR: the labels for this Mac of the projects in DIR that list it (`macs`), their union,
+# a line each; nothing when none lists it
+mac_labels() {
+    for f in "$1"/*.json; do
+        [ -f "$f" ] || continue
+        jq -r --arg m "$MAC_NAME" 'select(.macs | index($m)) | .labels[$m][]' "$f"
+    done | awk '!seen[tolower($0)]++'
 }
-
-# The trusted logins as ci.yml reads them, a JSON array
-trusted_json() {
+# mac_repos DIR: the repositories of the projects in DIR that list this Mac, space separated
+mac_repos() {
+    for f in "$1"/*.json; do
+        [ -f "$f" ] || continue
+        jq -r --arg m "$MAC_NAME" 'select(.macs | index($m)) | .repo' "$f"
+    done | tr '\n' ' ' | sed 's/ $//'
+}
+# A clone's runner's labels: config.sh's own for a Mac, then the projects' (from what the golden VM
+# was set up with), each once
+runner_labels() {
     # shellcheck disable=SC2086 # its words
-    printf '%s\n' $TRUSTED | jq -R . | jq -sc .
+    { printf '%s\n' $BASE_LABELS; mac_labels "$SET_UP"; } | awk '!seen[tolower($0)]++' | tr '\n' ' ' | sed 's/ $//'
+}
+# The projects files that differ between the checkout's and what the golden VM was set up with, by
+# name, space separated
+projects_changed() {
+    for f in "$PROJECTS"/*.json "$SET_UP"/*.json; do
+        [ -f "$f" ] || continue
+        n=${f##*/}
+        cmp -s "$PROJECTS/$n" "$SET_UP/$n" || echo "$n"
+    done | sort -u | tr '\n' ' ' | sed 's/ $//'
+}
+# The checkout's projects files recorded as the golden VM's, once it's set up with them
+projects_record() {
+    rm -rf "${SET_UP:?}.new"
+    mkdir -p "$SET_UP.new"
+    cp "$PROJECTS"/*.json "$SET_UP.new/"
+    rm -rf "${SET_UP:?}"
+    mv "$SET_UP.new" "$SET_UP"
 }
 
-# The switch on, and the trusted logins beside it
-switch_on() {
-    gh variable set "$TRUSTED_VAR" -R "$REPO" --body "$(trusted_json)"
-    gh variable set "$SWITCH" -R "$REPO" --body self-hosted
+# --- the organization's runner group and runners (the organization, above) ----------------------
+# Where the runners are, for GitHub's API: the organization's (a Mac set up before it: its
+# repository's, while it's moved, migrate)
+RUNNERS_AT=orgs/$ORG/actions
+# The runner group's "ID VISIBILITY ALLOWS-PUBLIC", or nothing when there's none; fails when GitHub
+# doesn't answer
+group_get() {
+    gh api --paginate "orgs/$ORG/actions/runner-groups" \
+        --jq ".runner_groups[] | select(.name == \"$GROUP_NAME\") | \"\\(.id) \\(.visibility) \\(.allows_public_repositories)\""
+}
+# The runner group's ID; fails when there's none or GitHub doesn't answer
+group_id() {
+    g=$(group_get) || return 1
+    [ -n "$g" ] || return 1
+    echo "${g%% *}"
+}
+
+# The runner group made, or found, and kept as the projects files say: for selected repositories
+# alone, every projects file's (whichever Macs it lists: each Mac's runners take only the jobs for
+# its labels, and its guard only its projects'), public ones allowed, as a public project's are
+# (HudKata's), which is safe here as no job but a trusted login's gets past the routing and the guard.
+# GROUP_ID, its ID.
+group_sync() {
+    want=
+    for repo in $(jq -r .repo "$PROJECTS"/*.json | sort -u); do
+        id=$(gh api "repos/$repo" --jq .id 2>/dev/null) ||
+            die "gh can't read the repository $repo (a projects file's repo): a private one needs the token's access to it (its Repository access, Metadata: read)"
+        want="$want $id"
+    done
+    # shellcheck disable=SC2086 # its words
+    want=$(printf '%s\n' $want | sort -n | tr '\n' ' ')
+    g=$(group_get) || die "gh can't list $ORG's runner groups (above): $TOKEN_HOW"
+    set --
+    for id in $want; do set -- "$@" -F "selected_repository_ids[]=$id"; done
+    if [ -z "$g" ]; then
+        g=$(gh api -X POST "orgs/$ORG/actions/runner-groups" -f name="$GROUP_NAME" -f visibility=selected \
+            -F allows_public_repositories=true "$@" \
+            --jq '"\(.id) \(.visibility) \(.allows_public_repositories)"') ||
+            die "GitHub didn't make the runner group $GROUP_NAME in $ORG (gh, above): an organization on GitHub's Free plan has only its Default group, and others need its Team plan; else $TOKEN_HOW"
+        say "the runner group $GROUP_NAME, made in $ORG, for the projects' repositories alone"
+    fi
+    GROUP_ID=${g%% *}
+    case $GROUP_ID in '' | *[!0-9]*) die "GitHub's runner group $GROUP_NAME in $ORG has no ID ('$g')" ;; esac
+    if [ "${g#* }" != "selected true" ]; then
+        gh api -X PATCH "orgs/$ORG/actions/runner-groups/$GROUP_ID" -f name="$GROUP_NAME" -f visibility=selected \
+            -F allows_public_repositories=true > /dev/null ||
+            die "GitHub didn't set the runner group $GROUP_NAME for selected repositories, public ones allowed (gh, above)"
+        say "the runner group $GROUP_NAME: for selected repositories, public ones allowed (it was: ${g#* })"
+    fi
+    have=$(gh api --paginate "orgs/$ORG/actions/runner-groups/$GROUP_ID/repositories" --jq '.repositories[].id') ||
+        die "gh can't list the runner group $GROUP_NAME's repositories (above)"
+    # shellcheck disable=SC2086 # its words
+    have=$(printf '%s\n' $have | sort -n | tr '\n' ' ')
+    if [ "$have" != "$want" ]; then
+        gh api -X PUT "orgs/$ORG/actions/runner-groups/$GROUP_ID/repositories" "$@" > /dev/null ||
+            die "GitHub didn't set the runner group $GROUP_NAME's repositories (gh, above)"
+        say "the runner group $GROUP_NAME's repositories, as the projects files have them: $(jq -r .repo "$PROJECTS"/*.json | sort -u | tr '\n' ' ' | sed 's/ $//')"
+    fi
+}
+
+# The token makes a just-in-time runner in the group, as the loop does for each clone: one named for
+# the check, with a label no job asks for, deleted at once; it never runs
+jit_check() {
+    n="$(mac_id)-token-check-$(date +%s)"
+    r=$(gh api -X POST "orgs/$ORG/actions/runners/generate-jitconfig" -f name="$n" -F runner_group_id="$GROUP_ID" \
+        -f work_folder=_work -f 'labels[]=build-mojo-token-check' --jq .runner.id) ||
+        die "gh can't make a just-in-time runner in $ORG's runner group $GROUP_NAME (above): $TOKEN_HOW"
+    gh api -X DELETE "orgs/$ORG/actions/runners/$r" > /dev/null 2>&1 ||
+        say "the token check's runner $n isn't deleted on GitHub: it never runs, and GitHub deletes it within a day"
 }
 
 # A runner by its ID as GitHub sees it, "STATUS BUSY", or "gone"; fails when GitHub doesn't answer
 runner_state() {
-    if out=$(gh api "repos/$REPO/actions/runners/$1" --jq '"\(.status) \(.busy)"' 2>&1); then
+    if out=$(gh api "$RUNNERS_AT/runners/$1" --jq '"\(.status) \(.busy)"' 2>&1); then
         echo "$out"
     else
         case $out in *"HTTP 404"*) echo gone ;; *) return 1 ;; esac
@@ -1328,7 +1476,7 @@ runners_forget() {
     left=
     ids=$(cat "$RUNNERS")
     for id in $ids; do
-        if ! out=$(gh api -X DELETE "repos/$REPO/actions/runners/$id" 2>&1); then
+        if ! out=$(gh api -X DELETE "$RUNNERS_AT/runners/$id" 2>&1); then
             case $out in
                 *"HTTP 404"*) ;;
                 *) left="$left $id"; say "the runner $id isn't deleted on GitHub, tried again later: $out" ;;
@@ -1339,49 +1487,102 @@ runners_forget() {
     if [ -n "$left" ]; then printf '%s\n' $left > "$RUNNERS"; else rm -f "$RUNNERS"; fi
 }
 
-# The runner the script registered before per-job clones, "ID BUSY", or nothing
-old_runner() {
-    gh api --paginate "repos/$REPO/actions/runners" \
-        --jq ".runners[] | select(.name == \"$OLD_RUNNER\") | \"\(.id) \(.busy)\""
-}
-old_runner_off() {
-    [ "$BACKEND" = tart ] || return 0
-    r=$(old_runner)
-    [ -n "$r" ] || return 0
-    gh api -X DELETE "repos/$REPO/actions/runners/${r%% *}"
-    say "the runner $OLD_RUNNER, from before per-job clones, is deregistered"
+# --remove's: every runner in the organization named for this Mac (its ID, then -), the loop's and
+# the token check's, deleted; the runner group stays, as other Macs' runners are in it
+org_runners_off() {
+    if [ -s "$MAC_ID_FILE" ]; then
+        p="$(cat "$MAC_ID_FILE")-"
+        if rs=$(gh api --paginate "orgs/$ORG/actions/runners" \
+            --jq ".runners[] | select(.name | startswith(\"$p\")) | .id" 2>&1); then
+            for id in $rs; do
+                gh api -X DELETE "orgs/$ORG/actions/runners/$id" > /dev/null 2>&1 ||
+                    say "the runner $id isn't deleted on GitHub: GitHub deletes a just-in-time runner offline for a day by itself"
+            done
+            say "this Mac's runners in $ORG ($p...) are deleted"
+        else
+            say "GitHub didn't list $ORG's runners ($rs): any of this Mac's left there ($p...) go by themselves, as GitHub deletes a just-in-time runner offline for a day"
+        fi
+    fi
+    say "the runner group $GROUP_NAME stays in $ORG, as other Macs' runners are in it: its Settings > Actions > Runner groups deletes it once no Mac is left"
 }
 
-# Whether a runner of the script's, any slot's, is running a job
+# Whether a runner of the script's, any slot's, is running a job. Each is deleted on GitHub first,
+# which GitHub refuses while it runs one, so no job lands on it while this stops the loop (no switch
+# keeps jobs away: they wait for a runner with their labels); one that isn't deleted for another
+# reason counts too, as whether it runs a job can't be told.
 busy() {
-    k=1
+    k=1 busy_ids=
     while [ "$k" -le "$SLOTS" ]; do
         ids=$(cat "$STATE/runners$(slot_suffix "$k")" 2>/dev/null || true)
         for id in $ids; do
-            case $(runner_state "$id" 2>/dev/null) in *" true") return 0 ;; esac
+            out=$(gh api -X DELETE "$RUNNERS_AT/runners/$id" 2>&1) && continue
+            case $out in *"HTTP 404"*) continue ;; esac
+            busy_ids="$busy_ids $id"
+            say "the runner $id isn't deleted on GitHub: $out"
         done
         k=$((k + 1))
     done
-    if [ "$BACKEND" = tart ]; then case $(old_runner) in *" true") return 0 ;; esac; fi
-    return 1
+    [ -n "$busy_ids" ]
 }
 
-# The jobs held off the runner while this changes it: the watchdog stopped and the switch off first,
-# so no job lands between the busy check and what stops the loop (which follows at once). If a
-# runner is running a job (and no --force), it's left as it was (the watchdog, or a switch set by
-# hand) and this stops; a setup that fails after it leaves the switch off, the jobs on GitHub's Macs.
+# The jobs held off the runner while this changes it: each idle runner deleted (busy, above). If a
+# runner is running a job, or can't be deleted (and no --force), this stops, leaving the loop as it
+# was.
 hold() {
-    if watchdog_loaded; then held=watchdog; else held=$(switch); fi
-    watchdog_off
-    switch_off
     if busy; then
         [ -n "$FORCE" ] && return
-        case $held in
-            watchdog) launchctl bootstrap "gui/$(id -u)" "$WATCHDOG_PLIST" ;;
-            self-hosted) switch_on ;;
-        esac
-        die "a runner of this script's is running a job (its run fails if it stops): again once it's done, or with --force"
+        die "a runner of this script's is running a job (its job fails if its clone stops), or GitHub didn't let it be deleted (above): again once it's done, or with --force"
     fi
+}
+
+# A Mac set up before the organization step, its runners registered with one repository: moved to
+# the organization. Its watchdog and loop stopped (as hold, if a runner of its runs a job: deleting
+# one at the repository needs the repository's administration, which the organization's token
+# hasn't, so with it, whether one runs can't be told and this stops, until --force), its runners on
+# the repository deleted where the token can, and the rest named for the owner to delete (or leave:
+# GitHub deletes a just-in-time runner offline for a day). The repository's variables stay as they
+# are, for the owner to delete once the repository routes by build-mojo's action; the organization
+# is recorded.
+migrate() {
+    old=$(before_org)
+    [ -n "$old" ] || return 0
+    say "this Mac's runners were $old's own, from before the organization step: it moves to $ORG's (its loop stopped, and its runners on $old deleted where the token can)"
+    RUNNERS_AT=repos/$old/actions
+    if busy && [ -z "$FORCE" ]; then
+        die "a runner of this script's on $old is running a job, or can't be told (the token may not administer $old, above): again once no job runs on this Mac, with --force"
+    fi
+    watchdog_off
+    loop_off
+    left=
+    k=1
+    while [ "$k" -le "$SLOTS" ]; do
+        left="$left $(cat "$STATE/runners$(slot_suffix "$k")" 2>/dev/null || true)"
+        rm -f "$STATE/runners$(slot_suffix "$k")"
+        k=$((k + 1))
+    done
+    if [ "$BACKEND" = tart ]; then
+        if r=$(gh api --paginate "repos/$old/actions/runners" \
+            --jq ".runners[] | select(.name == \"$OLD_RUNNER\") | .id" 2>/dev/null); then
+            for id in $r; do
+                if gh api -X DELETE "repos/$old/actions/runners/$id" > /dev/null 2>&1; then
+                    say "the runner $OLD_RUNNER, from before per-job clones, is deregistered"
+                else
+                    left="$left $id"
+                fi
+            done
+        else
+            left="$left $OLD_RUNNER"
+        fi
+    fi
+    RUNNERS_AT=orgs/$ORG/actions
+    rm -f "$SERVES"
+    echo "$ORG" > "$ORG_RECORD"
+    # shellcheck disable=SC2086 # its words, on one line
+    left=$(printf '%s ' $left | sed 's/ $//')
+    if [ -n "$left" ]; then
+        say "for the owner: the runners $left on $old, from before, aren't deleted (the token can't administer $old): its Settings > Actions > Runners deletes them, or GitHub does within a day of their going offline"
+    fi
+    say "$old's variables (HUDKATA_MAC_RUNNER, HUDKATA_MAC_RUNNER_INTEL, HUDKATA_MAC_TRUSTED) stay as they are: the script sets none any more; delete them once $old routes its Mac jobs by build-mojo's action"
 }
 
 # --- the slots (two runners at once, above) -----------------------------------------------------
@@ -1585,10 +1786,13 @@ one_job() {
             return 1
         fi
     fi
+    # at the organization, in its runner group, named for this Mac and the clone, with the labels of
+    # the projects that list this Mac (as the golden VM was set up with them)
+    gid=$(group_id) || { log "$name: no runner group $GROUP_NAME in $ORG, or GitHub didn't answer (mac/runner.sh makes it)"; return 1; }
     set --
-    for l in $LABELS; do set -- "$@" -f "labels[]=$l"; done
-    jit=$(gh api -X POST "repos/$REPO/actions/runners/generate-jitconfig" -f name="$name" \
-        -F runner_group_id="$RUNNER_GROUP" -f work_folder=_work "$@" \
+    for l in $(runner_labels); do set -- "$@" -f "labels[]=$l"; done
+    jit=$(gh api -X POST "orgs/$ORG/actions/runners/generate-jitconfig" -f name="$(mac_id)-$name" \
+        -F runner_group_id="$gid" -f work_folder=_work "$@" \
         --jq '"\(.runner.id) \(.encoded_jit_config)"') ||
         { log "$name: GitHub gave no just-in-time runner (gh, above)"; return 1; }
     id=${jit%% *}
@@ -1737,6 +1941,10 @@ slot_loop() {
             log "$(not_isolated)"
             slot_release "$SLOT"
             nap 300; continue
+        elif [ -z "$(mac_labels "$SET_UP")" ]; then
+            log "no project the golden VM was set up with lists this Mac, $MAC_NAME ($SET_UP): mac/runner.sh sets it up with the projects files"
+            slot_release "$SLOT"
+            nap 300; continue
         elif one_job; then
             fails=0
             clone_down || fails=1
@@ -1775,9 +1983,8 @@ agent_plist() {
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key><string>$(xml "$PATH")</string>
-        <key>BUILD_MOJO_REPO</key><string>$REPO</string>
+        <key>BUILD_MOJO_ORG</key><string>$ORG</string>
         <key>BUILD_MOJO_VM</key><string>$VM</string>
-        <key>BUILD_MOJO_MAC_TRUSTED</key><string>$TRUSTED</string>
         <key>BUILD_MOJO_VM_AWAKE</key><string>$(xml "$AWAKE")</string>
         <key>BUILD_MOJO_JIT_IDLE</key><string>$IDLE</string>
         <key>BUILD_MOJO_JOB_LIMIT</key><string>$JOB_LIMIT</string>
@@ -1863,20 +2070,24 @@ slots_healthy() {
     return 1
 }
 
-# The watchdog's check: the switch on while the loop runs and a slot of its has seen its runner
-# online in the last 10 minutes, else off; when GitHub doesn't answer, nothing changes
+# The watchdog's check: whether the loop runs and a slot of its has seen its runner online in the
+# last 10 minutes, kept in $HEALTH for --status, and logged when it changes. It changes nothing on
+# GitHub: a trusted run's Mac jobs go to the Macs its project lists whatever this says, and wait
+# while a Mac is down (launchd starts the loop again whenever it stops: its KeepAlive)
+HEALTH=$STATE/health
 watchdog() {
     wlog=$STATE/watchdog.log
     if [ -f "$wlog" ] && [ "$(wc -c < "$wlog")" -gt 1000000 ]; then : > "$wlog"; fi
-    v=$(switch_strict) || { log "GitHub didn't answer (gh)"; return 0; }
     if loop_running && slots_healthy; then
-        if [ "$v" != self-hosted ]; then
-            switch_on
-            log "the loop runs and its runner is online: $SWITCH is self-hosted"
-        fi
-    elif [ -n "$v" ]; then
-        log "the loop $(loop_running && echo "runs, no runner of its online in 10 minutes" || echo "isn't running")"
-        switch_off
+        h="healthy: it runs, and a runner of its was online in the last 10 minutes"
+    elif loop_running; then
+        h="NOT healthy: it runs, but no runner of its was online in the last 10 minutes ($STATE/loop.log)"
+    else
+        h="NOT healthy: it isn't running (launchctl print gui/$(id -u)/$AGENT)"
+    fi
+    if [ "$h" != "$(cat "$HEALTH" 2>/dev/null)" ]; then
+        log "the loop: $h"
+        echo "$h" > "$HEALTH"
     fi
 }
 
@@ -2089,36 +2300,29 @@ rm -rf .runner .credentials .credentials_rsaparams _work _diag "$HOME/.build-moj
 echo "$PATH" > "$TMP/path"
 put .path "$TMP/path"
 
-# The guard: the job-started hook (docs.github.com, "Running scripts before or after a job")
-sed -e "s|@REPO@|$REPO|g" -e "s|@TRUSTED@|$TRUSTED|g" > "$TMP/guard" <<'HOOK_EOF'
+# The guard: the job-started hook (docs.github.com, "Running scripts before or after a job"), the
+# routing action's rule (route.sh, as the host has it) for this Mac, with the projects files the host
+# has: a nonzero exit fails the job before it starts
+route_text > "$TMP/route"
+put build-mojo-route.sh "$TMP/route"
+mkdir "$TMP/projects"
+projects_text "$TMP/projects"
+if ! diff -r "$TMP/projects" build-mojo-projects >/dev/null 2>&1; then
+    rm -rf build-mojo-projects
+    cp -R "$TMP/projects" build-mojo-projects
+    changed projects
+fi
+cat > "$TMP/guard" <<EOF
 #!/bin/sh
-# Written by mac/runner.sh (github.com/MojoKata/build-mojo): this runner runs only ci.yml's unit
-# and macos jobs of @REPO@, on a push to master, a run by hand by a trusted login, or a pull request
-# by the repository's owner or by a trusted login from a trusted login's repository. A nonzero exit
-# fails the job before it starts.
-set -eu
-TRUSTED="@TRUSTED@"
-no() { echo "build-mojo-guard: $*: this runner takes only @REPO@'s ci.yml unit and macos jobs, from its owner ($TRUSTED)" >&2; exit 1; }
-trusted() {
-    l=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
-    for t in $TRUSTED; do [ "$t" = "$l" ] && return 0; done
-    return 1
-}
-[ "${GITHUB_REPOSITORY:-}" = "@REPO@" ] || no "repository ${GITHUB_REPOSITORY:-?}"
-case ${GITHUB_WORKFLOW_REF:-} in "@REPO@/.github/workflows/ci.yml@"*) ;; *) no "workflow ${GITHUB_WORKFLOW_REF:-?}" ;; esac
-case ${GITHUB_JOB:-} in unit | macos) ;; *) no "job ${GITHUB_JOB:-?}" ;; esac
-case ${GITHUB_EVENT_NAME:-} in
-    push) [ "${GITHUB_REF:-}" = refs/heads/master ] || no "a push to ${GITHUB_REF:-?}" ;;
-    workflow_dispatch) trusted "${GITHUB_TRIGGERING_ACTOR:-}" || no "a run by hand by ${GITHUB_TRIGGERING_ACTOR:-?}" ;;
-    pull_request)
-        who=$(jq -r '.pull_request.author_association // ""' "$GITHUB_EVENT_PATH")
-        user=$(jq -r '.pull_request.user.login // ""' "$GITHUB_EVENT_PATH")
-        from=$(jq -r '.pull_request.head.repo.owner.login // ""' "$GITHUB_EVENT_PATH")
-        [ "$who" = OWNER ] || { trusted "$user" && trusted "$from"; } ||
-            no "a pull request by ${user:-?} ($who) from ${from:-?}'s repository" ;;
-    *) no "event ${GITHUB_EVENT_NAME:-?}" ;;
-esac
-HOOK_EOF
+# Written by mac/runner.sh (github.com/MojoKata/build-mojo): this Mac's ($MAC_NAME) runner runs only
+# the jobs that build-mojo's routing rule (build-mojo-route.sh) admits for the projects files in
+# build-mojo-projects: a project's that lists this Mac, of its workflow and its jobs, by its trusted
+# logins. A nonzero exit fails the job before it starts.
+MAC_NAME='$MAC_NAME'
+PROJECTS='$ROOT/build-mojo-projects'
+export MAC_NAME PROJECTS
+exec /bin/sh '$ROOT/build-mojo-route.sh' guard
+EOF
 put build-mojo-guard.sh "$TMP/guard"
 chmod 755 build-mojo-guard.sh
 touch .env
@@ -2242,6 +2446,27 @@ if [ -n "$CHANGED" ]; then say "changed:$CHANGED"; else say "nothing changed"; f
 GUEST_EOF
 }
 
+# What the provisioning gets from the host before its script (guest_script): this Mac's name, the
+# routing action's rule (route_text) and the checkout's projects files (projects_text DIR writes
+# them in DIR), each as it is here, for the guard
+guest_payload() {
+    printf "MAC_NAME='%s'\n" "$MAC_NAME"
+    echo 'route_text() {'
+    echo "cat <<'BUILD_MOJO_ROUTE_EOF'"
+    cat "$ROUTE"
+    echo 'BUILD_MOJO_ROUTE_EOF'
+    echo '}'
+    echo 'projects_text() {'
+    echo ':'
+    for f in "$PROJECTS"/*.json; do
+        echo "cat > \"\$1/${f##*/}\" <<'BUILD_MOJO_PROJECT_EOF'"
+        cat "$f"
+        [ -z "$(tail -c 1 "$f")" ] || echo
+        echo 'BUILD_MOJO_PROJECT_EOF'
+    done
+    echo '}'
+}
+
 # guest_run: the script on stdin run in the VM as admin, after the values the host gives it; its
 # exit status. Run from a file, not from its stdin, which a command in it could read; whole (its last
 # line there), else not at all. The script deletes the file as it starts, and the shell around it on
@@ -2250,7 +2475,7 @@ guest_run() {
     rc=0
     # shellcheck disable=SC2016 # expanded in the VM
     {
-        printf "REPO='%s' TRUSTED='%s' ARCH='%s' DISPLAY_SIZE='%s' GW='%s'\n" "$REPO" "$TRUSTED" "$ARCH" "$DISPLAY_SIZE" "$GUEST_GW"
+        printf "ARCH='%s' DISPLAY_SIZE='%s' GW='%s'\n" "$ARCH" "$DISPLAY_SIZE" "$GUEST_GW"
         printf "RUNNER_VERSION='%s' RUNNER_ARCH='%s' RUNNER_SHA256='%s'\n" "$RUNNER_VERSION" "$RUNNER_ARCH" "$RUNNER_SHA256"
         printf "RUSTUP_VERSION='%s' RUSTUP_TRIPLE='%s' RUSTUP_SHA256='%s'\n" "$RUSTUP_VERSION" "$RUSTUP_TRIPLE" "$RUSTUP_SHA256"
         printf "PYTHON_VERSION='%s' PYTHON_SHA256='%s'\n" "$PYTHON_VERSION" "$PYTHON_SHA256"
@@ -2281,7 +2506,7 @@ provision() {
         dotted "$GUEST_GW" || die "Fusion's host-only network $VNET: $(pf_program | sh -s expect)"
     fi
     rc=0
-    guest_script | guest_run || rc=$?
+    { guest_payload; guest_script; } | guest_run || rc=$?
     case $rc in
         0) key_only || die "the golden VM's sshd still offers a password or keyboard-interactive login, with /etc/ssh/sshd_config.d/000-build-mojo.conf in place: does /etc/ssh/sshd_config Include sshd_config.d?"
             say "SSH takes the host's key alone" ;;
@@ -2556,6 +2781,7 @@ golden_build() {
         rm -f "$ISO"
     fi
     echo "$VM" > "$READY"
+    projects_record
     say "the golden VM is ready, and shut down"
 }
 
@@ -2581,8 +2807,16 @@ count_check() {
     esac
 }
 
+# The projects this Mac serves, from the checkout's: none stops it, as its runners would take nothing
+mac_served() {
+    [ -n "$(mac_labels "$PROJECTS")" ] ||
+        die "no projects file lists this Mac, $MAC_NAME (projects/*.json, their macs): there's nothing for it to serve; mac/runner.sh --stop, or --remove, takes it down"
+}
+
 setup() {
-    same_repo
+    same_org
+    projects_ok
+    mac_served
     on_this_mac
     count_check
     if [ "$BACKEND" = tart ]; then
@@ -2591,10 +2825,16 @@ setup() {
     else
         install_pf
     fi
-    claim # before the jobs are held: a VM not this script's leaves them as they are
+    claim # before the loop is stopped: a VM not this script's leaves it as it is
+    if [ -d "$SET_UP" ] && c=$(projects_changed) && [ -n "$c" ]; then
+        say "the projects files changed since the golden VM was set up ($c): it's set up again with them"
+    fi
+    migrate
+    # the token's checks, and the group as the projects say, before the loop stops
+    group_sync
+    jit_check
     hold
     loop_off
-    old_runner_off
     # the golden VM alone while it's set up: every slot, once a --probe's clone is gone
     slots_take all 3600 || die "a --probe still has a slot after an hour: $(slots_held)"
     golden_build
@@ -2611,16 +2851,15 @@ setup() {
     deadline=$(($(now) + 900))
     until loop_running && slots_healthy; do
         [ "$(now)" -lt "$deadline" ] ||
-            die "the loop's runner isn't online after 15 minutes ($STATE/loop.log; the switch stays off)"
+            die "the loop's runner isn't online after 15 minutes ($STATE/loop.log)"
         sleep 20
     done
-    switch_on
     watchdog_on
-    say "a clone's runner is online, and $SWITCH is self-hosted: $REPO's $CHIP Mac jobs run here, each in its own clone"
+    say "a clone's runner is online in $ORG's runner group $GROUP_NAME, labelled $(runner_labels): the $CHIP Mac jobs of $(mac_repos "$SET_UP") that the routing action sends to those labels run here, each in its own clone"
     if [ "$RUNNER_COUNT" -gt 1 ]; then
         say "$RUNNER_COUNT clones at once, each in its slot, with its own log (slot 2's: $STATE/loop-2.log); mac/runner.sh --status shows each"
     fi
-    say "the watchdog turns $SWITCH off whenever the loop isn't healthy, and on again ($STATE/watchdog.log)"
+    say "a project added or changed in projects/ needs mac/runner.sh run again, for the golden VM's guard and the runners' labels; while this Mac is down, its jobs wait for it (the watchdog's log: $STATE/watchdog.log)"
 }
 
 # What --probe checks in its clone, as admin: what step 5 put in it, and the grants as the jobs'
@@ -2669,8 +2908,11 @@ check "rustup, git, jq, the command line tools, a Python of 3.11 or later" "$aga
     'command -v rustup && command -v git && command -v jq && xcrun --find clang &&
         python3 -c "import sys, venv; sys.exit(sys.version_info < (3, 11))"'
 check "GitHub's runner, with none registered" "$again" "[ -x '$R/config.sh' ] && [ ! -e '$R/.runner' ]"
-check "the guard, the runner's job-started hook" "$again" \
-    "[ -x '$R/build-mojo-guard.sh' ] && grep -qx 'ACTIONS_RUNNER_HOOK_JOB_STARTED=$R/build-mojo-guard.sh' '$R/.env'"
+check "the guard, the runner's job-started hook, with the routing rule and the projects files" "$again" \
+    "[ -x '$R/build-mojo-guard.sh' ] && [ -f '$R/build-mojo-route.sh' ] && ls '$R'/build-mojo-projects/*.json &&
+        grep -qx 'ACTIONS_RUNNER_HOOK_JOB_STARTED=$R/build-mojo-guard.sh' '$R/.env'"
+check "the guard refuses a job of no project's" "$again" \
+    "! env GITHUB_REPOSITORY=nobody/nothing GITHUB_JOB=unit GITHUB_EVENT_NAME=push '$R/build-mojo-guard.sh'"
 check "the runner's LaunchAgent, in admin's GUI session, waiting for its just-in-time configuration" \
     "$again" "launchctl print gui/$(id -u)/com.mojokata.build-mojo.vm.runner"
 
@@ -2745,11 +2987,17 @@ CHECKS_EOF
 probe() {
     PROBING=1
     fails=0
-    same_repo
+    same_org
+    projects_ok
     on_this_mac no-gh
     if [ "$BACKEND" = fusion ]; then tool="VMware Fusion $(fusion_version), $VMRUN"; else tool="Tart $TART_VERSION"; fi
     report ok "the Mac: $CHIP, macOS $(sw_vers -productVersion), logged in; its VMs by $tool"
-    if gh_ok; then report ok "gh: an admin of $REPO, by its own login"; else report FAIL "$GH_PROBLEM"; fails=$((fails + 1)); fi
+    if gh_ok; then report ok "gh: lists $ORG's runner groups, by its own login"; else report FAIL "$GH_PROBLEM"; fails=$((fails + 1)); fi
+    if [ -n "$(mac_labels "$PROJECTS")" ]; then
+        report ok "the projects that list this Mac, $MAC_NAME: $(mac_repos "$PROJECTS")"
+    else
+        report WARN "no projects file lists this Mac, $MAC_NAME (projects/*.json, their macs): setting it up stops"
+    fi
     if [ "$BACKEND" = tart ]; then
         install_tart
         install_softnet
@@ -2764,6 +3012,8 @@ probe() {
     report ok "slot $SLOT, for its clone ($([ "$SLOT" -le "$RUNNER_COUNT" ] && echo "the loop's, which waits for it" || echo "one the loop doesn't use"); BUILD_MOJO_RUNNER_COUNT $RUNNER_COUNT)"
     if golden_ok; then
         report ok "the golden VM $VM: ready, from before (mac/runner.sh sets it up again)"
+        c=$(projects_changed)
+        if [ -n "$c" ]; then report WARN "the golden VM's projects files differ from projects/ ($c): its guard has the old ones until mac/runner.sh sets it up again"; fi
     else
         # alone while it's set up: every slot, then all but the one for the clone given back
         mine=$SLOT
@@ -2814,12 +3064,12 @@ probe() {
             report ok "the network: pf, the anchor $PF_ANCHOR on $PF_IF for Fusion's host-only network $VNET, $PF_NET, its NAT on $PF_EXT, kept by $PF_LABEL (the network, in the script's header; sudo pfctl -a $PF_ANCHOR -s rules, and -s nat, show it)"
             net_checks || fails=$((fails + 1))
         else
-            report WARN "the network: NOT isolated. $(not_isolated); the guard would still refuse any job not of $REPO's trusted logins"
+            report WARN "the network: NOT isolated. $(not_isolated); the guard would still refuse any job not of the projects' trusted logins"
         fi
     elif isolated; then
         report ok "the network: Softnet, as the loop runs its clones (the network, in the script's header)"
     else
-        report WARN "the network: NOT isolated. $(not_isolated); the guard would still refuse any job not of $REPO's trusted logins"
+        report WARN "the network: NOT isolated. $(not_isolated); the guard would still refuse any job not of the projects' trusted logins"
     fi
     clone_down || die "the clone $name couldn't be deleted (above)"
     trap - EXIT INT TERM HUP
@@ -2833,13 +3083,25 @@ probe() {
 }
 
 status() {
-    same_repo
+    same_org
     if [ "$BACKEND" = fusion ]; then
         if [ -x "$VMRUN" ]; then echo "the Mac: Intel; VMware Fusion $(fusion_version): $VMRUN"; else echo "the Mac: Intel; VMware Fusion: not at $FUSION_APP (it's yours to install)"; fi
     else
         echo "the Mac: $CHIP; Tart $TART_VERSION: $TART"
     fi
-    echo "the repository: $REPO"
+    echo "the organization: $ORG, its runner group $GROUP_NAME; this Mac: $MAC_NAME$([ ! -s "$MAC_ID_FILE" ] || echo ", its runners named $(cat "$MAC_ID_FILE")-<clone>")"
+    b=$(before_org)
+    if [ -n "$b" ]; then echo "set up before the organization step, its runners $b's own: mac/runner.sh moves it to $ORG's"; fi
+    if [ -d "$SET_UP" ]; then
+        r=$(mac_repos "$SET_UP")
+        echo "the projects the golden VM was set up with that list this Mac: ${r:-none}; its runners' labels: $(runner_labels)"
+    else
+        echo "the golden VM has no projects files yet (mac/runner.sh sets it up with them)"
+    fi
+    if [ -n "$PROJECTS" ]; then
+        c=$(projects_changed)
+        if [ -n "$c" ]; then echo "projects/ differs from what the golden VM has ($c): mac/runner.sh sets it up again with them"; fi
+    fi
     if ! vm_exists "$VM"; then
         echo "no golden VM $VM"
     elif ! ours; then
@@ -2893,13 +3155,14 @@ status() {
     done
     slot_files 1
     if watchdog_loaded; then echo "LaunchAgent $WATCHDOG: loaded"; else echo "LaunchAgent $WATCHDOG: not loaded"; fi
-    v=$(switch)
-    echo "$SWITCH: ${v:-not set} ($([ "$v" = self-hosted ] && echo "the clones" || echo "GitHub's $GITHUB_MAC")$([ "$BACKEND" = tart ] || echo "; ci.yml doesn't read it yet"))"
+    if [ -f "$HEALTH" ]; then echo "the loop, as the watchdog last saw it: $(cat "$HEALTH") (since $(stat -f '%Sm' -t '%F %T' "$HEALTH"))"; fi
 }
 
 stop() {
     same_vm
-    same_repo
+    same_org
+    migrate
+    watchdog_off
     hold
     loop_off
     slots_release
@@ -2908,16 +3171,14 @@ stop() {
 
 remove() {
     same_vm
-    same_repo
+    same_org
+    migrate
+    watchdog_off
     hold
-    # the trusted logins, which the Apple silicon Mac's set up writes, and its alone to delete
-    if [ "$BACKEND" = tart ] && gh api "repos/$REPO/actions/variables/$TRUSTED_VAR" >/dev/null 2>&1; then
-        gh api -X DELETE "repos/$REPO/actions/variables/$TRUSTED_VAR"
-    fi
     loop_off
     # nothing deleted from under a --probe's clone
     slots_take all 0 || die "a --probe has a slot ($(slots_held)): the loop is stopped; --remove again once it's done"
-    old_runner_off
+    org_runners_off
     rm -f "$AGENT_PLIST" "$WATCHDOG_PLIST"
     if vm_exists "$VM" && ours; then
         if [ "$BACKEND" = fusion ] && vm_running "$VM"; then vm_stop "$VM" || true; fi

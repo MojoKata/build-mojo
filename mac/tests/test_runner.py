@@ -2,20 +2,31 @@
 --probe's calls to Fusion's vmrun on an Intel Mac, Fusion's host-only network, pf anchor and its
 LaunchDaemon (its rules and NAT, IP forwarding, the route and DNS in Fusion's DHCP, its status, what
 makes the clones isolated, the golden VM moved off Fusion's NAT, and the loop's refusal while they
-aren't), the repository it serves (BUILD_MOJO_REPO), one per Mac, and the loop's slots
-(BUILD_MOJO_RUNNER_COUNT: one or two clones at once, each its own, and --probe's beside them),
-against stand-ins for macOS's, gh's, ssh's, pf's and Fusion's commands that log how they're called.
-What the commands do on a Mac is for the owner's Mac to show (`--probe`)."""
+aren't), the organization it serves (BUILD_MOJO_ORG: its runner group, kept to the projects files'
+repositories, just-in-time runners there with the labels of the projects that list the Mac, the
+guard and the projects files given to the golden VM, a Mac set up for one repository's runners
+moved, and no repository's variable written), and the loop's slots (BUILD_MOJO_RUNNER_COUNT: one or
+two clones at once, each its own, and --probe's beside them), against stand-ins for macOS's, gh's
+(fake_gh.py, GitHub's API as a state file), ssh's, pf's and Fusion's commands that log how they're
+called. $TEST_SH names the shell that `sh` is for the script (bash or dash; the system's sh when not
+set). What the commands do on a Mac is for the owner's Mac to show (`--probe`)."""
 
 import hashlib
+import json
 import os
+import re
+import shutil
 import signal
 import subprocess
 import tempfile
 import time
 import unittest
 
-SCRIPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "runner.sh")
+TESTS = os.path.dirname(os.path.abspath(__file__))
+SCRIPT = os.path.join(os.path.dirname(TESTS), "runner.sh")
+TOP = os.path.dirname(os.path.dirname(TESTS))
+ROUTE = os.path.join(TOP, ".github", "actions", "mac-runner", "route.sh")
+HUDKATA = os.path.join(TOP, "projects", "hudkata.json")
 VM = "build-mojo-mac"
 PF_LABEL = "com.mojokata.build-mojo.mac.pf"
 TOKEN = "18446744073709551615"
@@ -159,21 +170,6 @@ STUBS = {
         '        sh "$BUILD_MOJO_PF_ROOT/Library/Application Support/build-mojo/pf.sh" >> "$STUB_DIR/pf.log" 2>&1 || true ;;\n'
         "esac"
     ),
-    # an admin; a variable set; with $STUB_JIT, a just-in-time runner for a clone (101, or 102 for
-    # slot 2's), online with no job until it's deleted; else none, and nothing else there
-    "gh": (
-        'no() { echo "HTTP 404" >&2; exit 1; }\n'
-        "case $* in\n"
-        "    *permissions.admin*) echo true ;;\n"
-        '    "variable set "*) ;;\n'
-        '    *generate-jitconfig*) [ -n "${STUB_JIT:-}" ] || no\n'
-        '        case " $* " in *" name="*"-2 "*) id=102 ;; *) id=101 ;; esac\n'
-        '        echo "$id jitconfig-$id" ;;\n'
-        '    "api repos/"*/actions/runners/[0-9]*" --jq "*) [ -n "${STUB_JIT:-}" ] || no; echo "online false" ;;\n'
-        '    "api -X DELETE repos/"*/actions/runners/[0-9]*) [ -n "${STUB_JIT:-}" ] || no ;;\n'
-        "    *) no ;;\n"
-        "esac"
-    ),
     "defaults": "echo 25H2",
     "nc": "exit 0",
     "caffeinate": "exit 0",
@@ -293,6 +289,17 @@ def read(path):
         return f.read()
 
 
+# GitHub as the tests start it: MojoKata's runner group build-mojo, as setting it up leaves it, for
+# MojoKata/HudKata (ID 501), and no runner
+GITHUB = {
+    "groups": [{"id": 7, "name": "build-mojo", "visibility": "selected", "allows_public_repositories": True,
+                "repos": [501]}],
+    "repo_ids": {"MojoKata/HudKata": 501, "MojoKata/Other": 502},
+    "runners": {},
+    "deny": [],
+}
+
+
 class MacRunner(unittest.TestCase):
     def guest_script(self, marker="build-mojo-provision: the end", having=None):
         """What the probe sent the VM to run: the one ssh stdin that ends as the script does (and
@@ -321,6 +328,20 @@ class MacRunner(unittest.TestCase):
             with open(path, "w") as f:
                 f.write(f'#!/bin/sh\necho "{name} $*" >> "$STUB_LOG"\n{body}\n')
             os.chmod(path, 0o755)
+        # gh: GitHub's API as a state file (fake_gh.py), by absolute paths, as gh_ok runs it with no
+        # environment but HOME and PATH
+        self.github = os.path.join(self.stub_dir, "github.json")
+        self.set_github(GITHUB)
+        with open(os.path.join(self.bin, "gh"), "w") as f:
+            f.write(f'#!/bin/sh\necho "gh $*" >> "{self.log}"\n'
+                    f'exec python3 "{os.path.join(TESTS, "fake_gh.py")}" "{self.github}" "$@"\n')
+        os.chmod(os.path.join(self.bin, "gh"), 0o755)
+        if os.environ.get("TEST_SH"):
+            os.symlink(shutil.which(os.environ["TEST_SH"]), os.path.join(self.bin, "sh"))
+        # the projects files the script reads (BUILD_MOJO_PROJECTS), the checkout's to start with
+        self.projects = os.path.join(top, "projects")
+        os.makedirs(self.projects)
+        shutil.copy(HUDKATA, self.projects)
         self.state = os.path.join(self.home, ".build-mojo", "mac")
         self.golden = os.path.join(self.state, "fusion", f"{VM}.vmwarevm", f"{VM}.vmx")
         # the root folders the LaunchDaemon's files go in, the networking file, Fusion's DHCP for
@@ -346,6 +367,21 @@ class MacRunner(unittest.TestCase):
         with open(path, "w") as f:
             f.write(text)
 
+    def set_github(self, state):
+        self.write(self.github, json.dumps(state))
+
+    def get_github(self):
+        return json.loads(read(self.github))
+
+    def project(self, name, **change):
+        """A projects file in the script's projects/: HudKata's, changed by CHANGE."""
+        p = json.loads(read(HUDKATA))
+        p.update(change)
+        self.write(os.path.join(self.projects, f"{name}.json"), json.dumps(p, indent=2) + "\n")
+
+    def mac_id(self):
+        return read(os.path.join(self.state, "mac-id")).strip()
+
     def tearDown(self):
         self.tmp.cleanup()
 
@@ -362,12 +398,11 @@ class MacRunner(unittest.TestCase):
             "BUILD_MOJO_VM_AWAKE": "0",
             "BUILD_MOJO_PF_ROOT": self.root,
             "BUILD_MOJO_FUSION_NETWORKING": self.networking,
+            "BUILD_MOJO_PROJECTS": self.projects,
         }
 
-    def run_script(self, chip, *args, repo=None, **more):
+    def run_script(self, chip, *args, **more):
         env = self.env(chip)
-        if repo is not None:
-            env["BUILD_MOJO_REPO"] = repo
         env.update(more)
         return subprocess.run(["sh", SCRIPT, *args], env=env, capture_output=True, text=True,
                               stdin=subprocess.DEVNULL, timeout=60)
@@ -422,9 +457,10 @@ class MacRunner(unittest.TestCase):
         path = os.path.join(self.stub_dir, "forwarding")
         return read(path).strip() if os.path.exists(path) else "0"
 
-    def golden_ready(self, connection="hostonly"):
-        """Fusion's golden VM as setting it up leaves it: made, set up, shut down, its snapshot taken,
-        on the network CONNECTION."""
+    def golden_ready(self, connection="hostonly", org="MojoKata"):
+        """Fusion's golden VM as setting it up leaves it: made, set up with the projects files,
+        shut down, its snapshot taken, on the network CONNECTION, for the organization ORG (None: as
+        a Mac set up before the organization step, with no record of one)."""
         os.makedirs(os.path.dirname(self.golden))
         with open(self.golden, "w") as f:
             f.write(f'displayName = "build-mojo-mac"\nethernet0.connectionType = "{connection}"\n')
@@ -433,18 +469,22 @@ class MacRunner(unittest.TestCase):
                 f.write(VM + "\n")
         for f in ("id_ed25519", "id_ed25519.pub", "known_hosts"):
             open(os.path.join(self.state, f), "w").close()
+        if org is not None:
+            self.write(os.path.join(self.state, "org"), org + "\n")
+            self.write(os.path.join(self.state, "mac-id"), "intel-0a1b2c3d\n")
+        shutil.copytree(self.projects, os.path.join(self.state, "projects"))
 
     def test_apple_silicon_is_tarts_and_intel_fusions(self):
         arm = self.run_script("arm", "--status")
         self.assertEqual(arm.returncode, 0, arm.stderr)
         self.assertIn("the Mac: Apple silicon; Tart 2.43.0", arm.stdout)
-        self.assertIn("HUDKATA_MAC_RUNNER: not set (GitHub's macos-26)", arm.stdout)
+        self.assertIn("the organization: MojoKata, its runner group build-mojo; this Mac: apple-silicon\n", arm.stdout)
         self.assertEqual(self.calls("vmrun"), [])
         intel = self.run_script("intel", "--status")
         self.assertEqual(intel.returncode, 0, intel.stderr)
         self.assertIn("the Mac: Intel; VMware Fusion 25H2", intel.stdout)
         self.assertIn("the network: NOT isolated", intel.stdout)
-        self.assertIn("HUDKATA_MAC_RUNNER_INTEL: not set (GitHub's macos-26-intel", intel.stdout)
+        self.assertIn("this Mac: intel\n", intel.stdout)
 
     def test_rosetta_is_still_apple_silicon(self):
         status = self.run_script("rosetta", "--status")
@@ -887,56 +927,356 @@ class MacRunner(unittest.TestCase):
         self.assertFalse(os.path.exists(self.state))
         self.assertEqual(os.listdir(top), ["other"])
 
-    def test_the_repository_is_a_setting(self):
+    # --- the organization: its runner group, its runners, the projects files -------------------------
+
+    def no_writes_but_runners(self):
+        """Every call to gh: none to a repository's variables, and no write but to runner groups and
+        runners."""
+        for c in self.calls("gh"):
+            self.assertNotIn("variable", c)
+            if re.search(r" -X (POST|PUT|PATCH|DELETE) ", " " + c + " "):
+                self.assertRegex(c, r"/actions/(runner-groups|runners)(/|$| )", c)
+
+    def test_the_organization_is_a_setting(self):
         default = self.run_script("arm", "--status")
         self.assertEqual(default.returncode, 0, default.stderr)
-        self.assertIn("the repository: MojoKata/HudKata", default.stdout)
-        self.assertIn("api repos/MojoKata/HudKata/actions/variables/HUDKATA_MAC_RUNNER --jq .value",
-                      self.calls("gh"))
-        os.remove(self.log)
-        other = self.run_script("intel", "--status", repo="Example/other.repo")
+        self.assertIn("the organization: MojoKata, its runner group build-mojo", default.stdout)
+        other = self.run_script("intel", "--status", BUILD_MOJO_ORG="Example-Org")
         self.assertEqual(other.returncode, 0, other.stderr)
-        self.assertIn("the repository: Example/other.repo", other.stdout)
-        self.assertEqual(self.calls("gh"), [
-            "api repos/Example/other.repo/actions/variables/HUDKATA_MAC_RUNNER_INTEL --jq .value"])
-
-    def test_probe_gives_the_vm_and_the_record_the_repository(self):
-        self.golden_ready()
-        with open(os.path.join(self.state, "repo"), "w") as f:
-            f.write("Example/other\n")
-        probe = self.run_script("intel", "--probe", repo="Example/other")
-        self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
-        self.assertIn("ok    gh: an admin of Example/other", probe.stdout)
-        self.assertIn("api repos/Example/other --jq .permissions.admin", self.calls("gh"))
-        self.assertIn("REPO='Example/other'", self.guest_script())
-        self.assertEqual(read(os.path.join(self.state, "repo")), "Example/other\n")
-
-    def test_a_repository_not_owner_slash_name_is_refused(self):
-        for bad in ("HudKata", "a/b/c", "/HudKata", "MojoKata/", "Mojo Kata/HudKata", "a/b|c",
-                    "a/b&c"):
-            out = self.run_script("arm", "--status", repo=bad)
+        self.assertIn("the organization: Example-Org, its runner group build-mojo", other.stdout)
+        for bad in ("Mojo Kata", "-x", "a/b", "a;b"):
+            out = self.run_script("arm", "--status", BUILD_MOJO_ORG=bad)
             self.assertEqual(out.returncode, 1, bad)
-            self.assertIn(f"BUILD_MOJO_REPO: a repository as OWNER/NAME, not '{bad}'", out.stderr)
+            self.assertIn(f"BUILD_MOJO_ORG: a GitHub organization's login, as MojoKata, not '{bad}'", out.stderr)
+        # what a Mac set up for one repository read: gone, and refused rather than left unread
+        for gone in ("BUILD_MOJO_REPO", "BUILD_MOJO_MAC_TRUSTED"):
+            out = self.run_script("arm", "--status", **{gone: "MojoKata/HudKata"})
+            self.assertEqual(out.returncode, 1, gone)
+            self.assertIn(f"{gone} is gone: the Macs serve the projects in build-mojo's projects/*.json", out.stderr)
         self.assertEqual(self.calls("gh"), [])
 
-    def test_a_mac_serves_one_repository_until_removed(self):
-        # set up before the record: MojoKata/HudKata's
+    def test_a_mac_serves_one_organization_until_removed(self):
         self.golden_ready()
         for action in ("--status", "--stop", "--remove", "--probe"):
-            out = self.run_script("intel", action, repo="Example/other")
+            out = self.run_script("intel", action, BUILD_MOJO_ORG="Example")
             self.assertEqual(out.returncode, 1, action)
-            self.assertIn("this Mac's runner serves MojoKata/HudKata, not Example/other: run it with "
-                          "BUILD_MOJO_REPO=MojoKata/HudKata", out.stdout + out.stderr)
-        self.assertFalse(any(" -X " in c or c.startswith("variable ") for c in self.calls("gh")),
-                         self.calls("gh"))
+            self.assertIn("this Mac's runners serve the organization MojoKata, not Example: run it with "
+                          "BUILD_MOJO_ORG=MojoKata", out.stdout + out.stderr)
+        self.assertEqual(self.calls("gh"), [])
         self.assertTrue(os.path.exists(self.golden))
-        # recorded: that one's, and the default refused
-        with open(os.path.join(self.state, "repo"), "w") as f:
-            f.write("Example/other\n")
-        out = self.run_script("intel", "--status")
+
+    def test_setting_it_up_makes_the_group_and_checks_the_token(self):
+        self.pf_installed()
+        self.set_github(dict(GITHUB, groups=[]))
+        out = self.run_script("intel")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("the runner group build-mojo, made in MojoKata, for the projects' repositories alone", out.stderr)
+        gh = self.calls("gh")
+        self.assertIn("api -X POST orgs/MojoKata/actions/runner-groups -f name=build-mojo -f visibility=selected "
+                      "-F allows_public_repositories=true -F selected_repository_ids[]=501 "
+                      "--jq \"\\(.id) \\(.visibility) \\(.allows_public_repositories)\"", gh)
+        group = self.get_github()["groups"][0]
+        self.assertEqual((group["name"], group["visibility"], group["allows_public_repositories"], group["repos"]),
+                         ("build-mojo", "selected", True, [501]))
+        # the token made a just-in-time runner in it, which was deleted at once
+        check = [c for c in gh if "generate-jitconfig" in c]
+        self.assertEqual(len(check), 1, check)
+        self.assertRegex(check[0], r"^api -X POST orgs/MojoKata/actions/runners/generate-jitconfig "
+                                   rf"-f name={self.mac_id()}-token-check-\d+ -F runner_group_id=7 "
+                                   r"-f work_folder=_work -f labels\[\]=build-mojo-token-check ")
+        self.assertIn("api -X DELETE orgs/MojoKata/actions/runners/900", gh)
+        self.assertEqual(self.get_github()["runners"]["orgs/MojoKata"], {})
+        # nothing changed again when it's as the projects say
+        self.forget()
+        out = self.run_script("intel")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertFalse(any(c.startswith(("api -X POST orgs/MojoKata/actions/runner-groups", "api -X PUT",
+                                           "api -X PATCH")) for c in self.calls("gh")), self.calls("gh"))
+        self.assertIn(f"in MojoKata's runner group build-mojo, labelled self-hosted macOS X64 hudkata-mac-intel: the "
+                      "Intel Mac jobs of MojoKata/HudKata that the routing action sends to those labels run here",
+                      out.stderr)
+        self.no_writes_but_runners()
+
+    def test_the_groups_repositories_follow_the_projects_files(self):
+        self.pf_installed()
+        # another project's, which lists only the other Mac: its repository in the group too; and the
+        # group as someone left it, for every repository, no public one
+        self.project("other", repo="MojoKata/Other", macs=["apple-silicon"])
+        state = self.get_github()
+        state["groups"][0].update(visibility="all", allows_public_repositories=False)
+        self.set_github(state)
+        out = self.run_script("intel")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        gh = self.calls("gh")
+        self.assertIn("api -X PATCH orgs/MojoKata/actions/runner-groups/7 -f name=build-mojo -f visibility=selected "
+                      "-F allows_public_repositories=true", gh)
+        self.assertIn("api -X PUT orgs/MojoKata/actions/runner-groups/7/repositories "
+                      "-F selected_repository_ids[]=501 -F selected_repository_ids[]=502", gh)
+        group = self.get_github()["groups"][0]
+        self.assertEqual((group["visibility"], group["allows_public_repositories"], group["repos"]),
+                         ("selected", True, [501, 502]))
+        self.assertIn("the runner group build-mojo's repositories, as the projects files have them: MojoKata/HudKata "
+                      "MojoKata/Other\n", out.stderr)
+        # the project gone: its repository too
+        os.remove(os.path.join(self.projects, "other.json"))
+        self.forget()
+        self.assertEqual(self.run_script("intel").returncode, 0)
+        self.assertEqual(self.get_github()["groups"][0]["repos"], [501])
+        # a repository the token can't read stops it before the loop is touched
+        self.project("other", repo="MojoKata/Private")
+        self.forget()
+        out = self.run_script("intel")
         self.assertEqual(out.returncode, 1)
-        self.assertIn("serves Example/other, not MojoKata/HudKata", out.stderr)
-        self.assertEqual(self.run_script("intel", "--status", repo="Example/other").returncode, 0)
+        self.assertIn("gh can't read the repository MojoKata/Private", out.stderr)
+        self.assertNotIn(f"bootout gui/{os.getuid()}/com.mojokata.build-mojo.mac.runner", self.calls("launchctl"))
+
+    def test_a_free_plans_organization_stops_it(self):
+        self.pf_installed()
+        self.set_github(dict(GITHUB, groups=[], no_groups=True))
+        out = self.run_script("intel")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("GitHub didn't make the runner group build-mojo in MojoKata (gh, above): an organization on "
+                      "GitHub's Free plan has only its Default group", out.stderr)
+        # before the loop was stopped
+        self.assertFalse(any("bootout" in c for c in self.calls("launchctl")), self.calls("launchctl"))
+
+    def test_a_token_that_cant_stops_it(self):
+        self.pf_installed()
+        # it lists the groups but makes no runner
+        self.set_github(dict(GITHUB, deny=["orgs/MojoKata/actions/runners/generate-jitconfig"]))
+        out = self.run_script("intel")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("gh can't make a just-in-time runner in MojoKata's runner group build-mojo (above): the token "
+                      "is a fine-grained one for MojoKata with the organization permission Self-hosted runners: "
+                      "Read and write", out.stderr)
+        # nor lists them: setting it up stops, and --probe says so and goes on
+        self.set_github(dict(GITHUB, deny=["orgs/MojoKata/actions/runner-groups"]))
+        out = self.run_script("intel")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("gh can't list MojoKata's runner groups: the token is a fine-grained one", out.stdout + out.stderr)
+        probe = self.run_script("intel", "--probe")
+        self.assertEqual(probe.returncode, 1)
+        self.assertIn("FAIL  gh can't list MojoKata's runner groups", probe.stdout)
+        self.assertIn("ok    the clone stopped and deleted", probe.stdout)
+
+    def test_the_runner_takes_the_labels_of_every_project_that_lists_the_mac(self):
+        self.project("other", repo="MojoKata/Other",
+                     labels={"intel": ["self-hosted", "other-mac-intel", "HudKata-Mac-Intel"]})
+        self.project("third", repo="MojoKata/Third", macs=["apple-silicon"],
+                     labels={"apple-silicon": ["self-hosted", "third-mac"]})
+        self.pf_installed()
+        # the checkout's projects changed since: the loop goes by what the golden VM was set up with
+        os.remove(os.path.join(self.projects, "other.json"))
+        loop, err = self.start_loop(STUB_JIT="1")
+        self.until(lambda: "waiting for a job" in (self.record("phase") or ""), "slot 1's runner waiting")
+        self.stop_loop(loop)
+        jit = [c for c in self.calls("gh") if "generate-jitconfig" in c]
+        self.assertIn(" -f labels[]=self-hosted -f labels[]=macOS -f labels[]=X64 -f labels[]=hudkata-mac-intel "
+                      "-f labels[]=other-mac-intel ", jit[0] + " ")
+        self.assertNotIn("third-mac", jit[0])
+        status = self.run_script("intel", "--status")
+        self.assertIn("the projects the golden VM was set up with that list this Mac: MojoKata/HudKata MojoKata/Other; "
+                      "its runners' labels: self-hosted macOS X64 hudkata-mac-intel other-mac-intel", status.stdout)
+        self.assertIn("projects/ differs from what the golden VM has (other.json): mac/runner.sh sets it up again",
+                      status.stdout)
+
+    def test_no_project_for_this_mac(self):
+        self.project("hudkata", macs=[])
+        self.pf_installed()
+        out = self.run_script("intel")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("no projects file lists this Mac, intel (projects/*.json, their macs): there's nothing for it "
+                      "to serve; mac/runner.sh --stop, or --remove, takes it down", out.stderr)
+        self.assertFalse(any(" -X " in c for c in self.calls("gh")), self.calls("gh"))
+        said = self.loop_until("lists this Mac")
+        self.assertIn("no project the golden VM was set up with lists this Mac, intel", said)
+        self.assertFalse(any(c.split()[2] == "clone" for c in self.calls("vmrun")), self.calls("vmrun"))
+
+    def test_projects_files_ci_would_refuse_stop_it(self):
+        self.golden_ready()
+        self.project("hudkata", later="a field this script doesn't know")
+        for args in ((), ("--probe",)):
+            out = self.run_script("intel", *args)
+            self.assertEqual(out.returncode, 1, args)
+            self.assertIn("the projects files aren't as build-mojo's CI checks them: ", out.stdout + out.stderr)
+            self.assertIn("fields this script doesn't read: later", out.stdout + out.stderr)
+        self.assertEqual(self.calls("vmrun"), [])
+
+    def test_changed_projects_are_said_and_set_up_again(self):
+        self.pf_installed()
+        self.project("hudkata", trusted=["dongryphon"])
+        probe = self.run_script("intel", "--probe")
+        self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
+        self.assertIn("WARN  the golden VM's projects files differ from projects/ (hudkata.json): its guard has the "
+                      "old ones until mac/runner.sh sets it up again", probe.stdout)
+        out = self.run_script("intel")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("the projects files changed since the golden VM was set up (hudkata.json): it's set up again "
+                      "with them", out.stderr)
+        self.assertIn("a project added or changed in projects/ needs mac/runner.sh run again", out.stderr)
+        self.assertEqual(read(os.path.join(self.state, "projects", "hudkata.json")),
+                         read(os.path.join(self.projects, "hudkata.json")))
+        self.assertNotIn("projects/ differs", self.run_script("intel", "--status").stdout)
+
+    def test_the_golden_vm_gets_the_rule_and_the_projects_and_its_guard_uses_them(self):
+        self.project("other", repo="MojoKata/Other", macs=["apple-silicon"],
+                     labels={"apple-silicon": ["self-hosted", "other-mac"]})
+        # a golden VM that isn't ready (on Fusion's NAT): --probe sets it up
+        self.golden_ready(connection="nat")
+        probe = self.run_script("intel", "--probe")
+        self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
+        sent = self.guest_script(having="vmware-resolutionSet")
+        payload = sent[sent.index("MAC_NAME='intel'\n"):sent.index("\nset -eu\nrm -f \"$0\"")]
+        # the guard as the provisioning writes it, from what the host sent
+        vm = os.path.join(self.tmp.name, "vm")
+        os.makedirs(os.path.join(vm, "build-mojo-projects"))
+        made = subprocess.run(["sh", "-c", payload + '\nroute_text > "$1/build-mojo-route.sh"; '
+                               'projects_text "$1/build-mojo-projects"', "sh", vm], capture_output=True, text=True)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        self.assertEqual(read(os.path.join(vm, "build-mojo-route.sh")), read(ROUTE))
+        self.assertEqual(sorted(os.listdir(os.path.join(vm, "build-mojo-projects"))), ["hudkata.json", "other.json"])
+        for f in ("hudkata.json", "other.json"):
+            self.assertEqual(read(os.path.join(vm, "build-mojo-projects", f)), read(os.path.join(self.projects, f)))
+        self.assertIn("exec /bin/sh '$ROOT/build-mojo-route.sh' guard\n", sent)
+        self.assertIn("ACTIONS_RUNNER_HOOK_JOB_STARTED=$ROOT/build-mojo-guard.sh", sent)
+        # what the golden VM was set up with, recorded
+        self.assertEqual(sorted(os.listdir(os.path.join(self.state, "projects"))), ["hudkata.json", "other.json"])
+        # and the guard, run as the runner runs it at a job's start
+        event = os.path.join(self.tmp.name, "event.json")
+
+        def guard(event_name, job="unit", repo="MojoKata/HudKata", pr=None):
+            self.write(event, json.dumps({"pull_request": {"user": {"login": pr[0]}, "head": {
+                "repo": {"full_name": pr[1], "owner": {"login": pr[1].split("/")[0]}}}}} if pr else {}))
+            env = {"PATH": os.environ["PATH"] if not os.environ.get("TEST_SH") else f"{self.bin}:{os.environ['PATH']}",
+                   "MAC_NAME": "intel", "PROJECTS": os.path.join(vm, "build-mojo-projects"),
+                   "GITHUB_REPOSITORY": repo, "GITHUB_WORKFLOW_REF": f"{repo}/.github/workflows/ci.yml@refs/pull/9/merge",
+                   "GITHUB_EVENT_NAME": event_name, "GITHUB_REF": "refs/pull/9/merge", "GITHUB_JOB": job,
+                   "GITHUB_ACTOR": "x", "GITHUB_TRIGGERING_ACTOR": "x", "GITHUB_EVENT_PATH": event}
+            return subprocess.run(["sh", os.path.join(vm, "build-mojo-route.sh"), "guard"], env=env,
+                                  capture_output=True, text=True)
+        self.assertEqual(guard("pull_request", pr=("donclaudio777", "donclaudio777/HudKata")).returncode, 0)
+        for kw, why in (({"pr": ("stranger", "stranger/HudKata")}, "not a trusted login"),
+                        ({"pr": ("donclaudio777", "donclaudio777/HudKata"), "job": "linux"}, "the job linux"),
+                        # a project's that doesn't list this Mac
+                        ({"pr": ("donclaudio777", "donclaudio777/Other"), "repo": "MojoKata/Other"},
+                         "MojoKata/Other's project doesn't list this Mac"),
+                        ({"pr": ("donclaudio777", "x/y"), "repo": "MojoKata/Unknown"}, "is no project's")):
+            out = guard("pull_request", **kw)
+            self.assertEqual(out.returncode, 1, kw)
+            self.assertIn(why, out.stderr, kw)
+
+    def test_a_busy_runner_holds_it(self):
+        self.golden_ready()
+        state = self.get_github()
+        state["runners"] = {"orgs/MojoKata": {
+            "101": {"name": "intel-0a1b2c3d-build-mojo-mac-job-1", "status": "online", "busy": True},
+            "102": {"name": "intel-0a1b2c3d-build-mojo-mac-job-2-2", "status": "online", "busy": False}}}
+        self.set_github(state)
+        self.write(os.path.join(self.state, "runners"), "101\n")
+        self.write(os.path.join(self.state, "runners-2"), "102\n")
+        out = self.run_script("intel", "--stop")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("a runner of this script's is running a job (its job fails if its clone stops)", out.stderr)
+        self.assertIn('Runner \"intel-0a1b2c3d-build-mojo-mac-job-1\" is still running a job', out.stderr)
+        # the idle one deleted, so no job lands on it meanwhile; the loop left as it was
+        self.assertEqual(sorted(self.get_github()["runners"]["orgs/MojoKata"]), ["101"])
+        self.assertFalse(any("bootout gui/" in c and c.endswith(".runner") for c in self.calls("launchctl")))
+        out = self.run_script("intel", "--stop", "--force")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_remove_deletes_this_macs_runners_and_leaves_the_group(self):
+        self.golden_ready()
+        state = self.get_github()
+        state["runners"] = {"orgs/MojoKata": {
+            "101": {"name": "intel-0a1b2c3d-build-mojo-mac-job-20261224-010101", "status": "offline", "busy": False},
+            "903": {"name": "intel-0a1b2c3d-token-check-1798000000", "status": "offline", "busy": False},
+            "300": {"name": "apple-silicon-ffff0000-build-mojo-mac-job-20261224-010101", "status": "online",
+                    "busy": False}}}
+        self.set_github(state)
+        out = self.run_script("intel", "--remove")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(sorted(self.get_github()["runners"]["orgs/MojoKata"]), ["300"])
+        self.assertIn("this Mac's runners in MojoKata (intel-0a1b2c3d-...) are deleted", out.stderr)
+        self.assertIn("the runner group build-mojo stays in MojoKata, as other Macs' runners are in it", out.stderr)
+        self.assertEqual(len(self.get_github()["groups"]), 1)
+        self.no_writes_but_runners()
+        self.assertFalse(any("runner-groups" in c and " -X " in c for c in self.calls("gh")), self.calls("gh"))
+
+    def old_mac(self, recorded=True, deny=False):
+        """A Mac set up before the organization step: its golden VM, its loop's runner 101 with the
+        repository (recorded, or from before the record), and HudKata's variables there."""
+        self.golden_ready(org=None)
+        if recorded:
+            self.write(os.path.join(self.state, "repo"), "MojoKata/HudKata\n")
+        self.write(os.path.join(self.state, "runners"), "101\n")
+        state = self.get_github()
+        state["runners"] = {"repos/MojoKata/HudKata": {
+            "101": {"name": "build-mojo-mac-job-20261223-010101", "status": "online", "busy": False}}}
+        if deny:
+            state["deny"] = ["repos/MojoKata/HudKata/actions/runners"]
+        self.set_github(state)
+
+    def test_a_mac_set_up_for_one_repository_moves_to_the_organization(self):
+        for recorded in (True, False):
+            with self.subTest(recorded=recorded):
+                self.old_mac(recorded=recorded)
+                self.assertIn("set up before the organization step, its runners MojoKata/HudKata's own: mac/runner.sh "
+                              "moves it to MojoKata's", self.run_script("intel", "--status").stdout)
+                out = self.run_script("intel", "--stop")
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                self.assertIn("this Mac's runners were MojoKata/HudKata's own, from before the organization step: it "
+                              "moves to MojoKata's", out.stderr)
+                self.assertIn("api -X DELETE repos/MojoKata/HudKata/actions/runners/101", self.calls("gh"))
+                self.assertEqual(self.get_github()["runners"]["repos/MojoKata/HudKata"], {})
+                self.assertEqual(self.record("org"), "MojoKata")
+                self.assertIsNone(self.record("repo"))
+                self.assertIsNone(self.record("runners"))
+                self.assertNotIn("for the owner", out.stderr)
+                self.assertIn("MojoKata/HudKata's variables (HUDKATA_MAC_RUNNER, HUDKATA_MAC_RUNNER_INTEL, "
+                              "HUDKATA_MAC_TRUSTED) stay as they are", out.stderr)
+                self.no_writes_but_runners()
+                # moved: once
+                self.forget()
+                out = self.run_script("intel", "--stop")
+                self.assertNotIn("moves to", out.stderr)
+                shutil.rmtree(os.path.dirname(self.state))
+
+    def test_a_move_the_token_cant_finish_is_left_for_the_owner(self):
+        self.old_mac(deny=True)
+        # whether its runner runs a job can't be told: it stops, until --force
+        out = self.run_script("intel", "--stop")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("a runner of this script's on MojoKata/HudKata is running a job, or can't be told (the token may "
+                      "not administer MojoKata/HudKata, above): again once no job runs on this Mac, with --force", out.stderr)
+        self.assertEqual(self.record("repo"), "MojoKata/HudKata")
+        out = self.run_script("intel", "--stop", "--force")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("for the owner: the runners 101 on MojoKata/HudKata, from before, aren't deleted (the token can't "
+                      "administer MojoKata/HudKata): its Settings > Actions > Runners deletes them", out.stderr)
+        self.assertEqual(self.record("org"), "MojoKata")
+        self.assertIsNone(self.record("runners"))
+
+    def test_setting_it_up_moves_an_old_mac_then_serves_the_organization(self):
+        self.pf_installed()
+        os.remove(os.path.join(self.state, "org"))
+        self.write(os.path.join(self.state, "repo"), "MojoKata/HudKata\n")
+        out = self.run_script("intel")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("it moves to MojoKata's", out.stderr)
+        self.assertEqual(self.record("org"), "MojoKata")
+        plist = read(os.path.join(self.home, "Library", "LaunchAgents", "com.mojokata.build-mojo.mac.runner.plist"))
+        self.assertIn("<key>BUILD_MOJO_ORG</key><string>MojoKata</string>", plist)
+        self.assertNotIn("BUILD_MOJO_REPO", plist)
+        self.assertNotIn("TRUSTED", plist)
+        self.no_writes_but_runners()
+
+    def test_no_variable_is_written_anywhere(self):
+        self.pf_installed()
+        for args in ((), ("--status",), ("--watchdog",), ("--stop",), ("--probe",), ("--remove",)):
+            out = self.run_script("intel", *args)
+            self.assertEqual(out.returncode, 0, (args, out.stdout + out.stderr))
+        self.no_writes_but_runners()
+        self.assertFalse(any("variable" in c for c in self.calls("gh")))
 
     # --- BUILD_MOJO_RUNNER_COUNT: the loop's slots ------------------------------------------------
 
@@ -1005,7 +1345,14 @@ class MacRunner(unittest.TestCase):
         for f in ("clone-2", "runners-2", "phase-2", "healthy-2", "loop-2.log", "slot-2.lock"):
             self.assertFalse(os.path.lexists(os.path.join(self.state, f)), f)
         self.assertNotIn(self.holder(1), (None, str(loop.pid)))
-        self.assertEqual([c for c in self.calls("gh") if "generate-jitconfig" in c][0].count(f"name={clone} "), 1)
+        jit = [c for c in self.calls("gh") if "generate-jitconfig" in c and "token-check" not in c]
+        self.assertEqual(jit[0].count(f"name={self.mac_id()}-{clone} "), 1)
+        # at the organization, in its group, labelled as config.sh labels a Mac's runner and as the
+        # projects that list this Mac do
+        self.assertTrue(jit[0].startswith("api -X POST orgs/MojoKata/actions/runners/generate-jitconfig "), jit)
+        self.assertIn(" -F runner_group_id=7 ", jit[0])
+        self.assertEqual(self.get_github()["runners"]["orgs/MojoKata"]["101"]["labels"],
+                         ["self-hosted", "macOS", "X64", "hudkata-mac-intel"])
         status = self.run_script("intel", "--status", STUB_JIT="1")
         self.assertIn("clones at once: 1 (the default; 1 or 2)", status.stdout)
         self.assertIn(f"\nclone {clone}: running at 172.16.41.128\n", status.stdout)
@@ -1013,7 +1360,7 @@ class MacRunner(unittest.TestCase):
         self.assertNotIn("slot ", status.stdout)
         self.stop_loop(loop)
         self.assertIn(f"-T fusion deleteVM {self.state_vmx(clone)}", self.calls("vmrun"))
-        self.assertIn("api -X DELETE repos/MojoKata/HudKata/actions/runners/101", self.calls("gh"))
+        self.assertIn("api -X DELETE orgs/MojoKata/actions/runners/101", self.calls("gh"))
         for f in ("clone", "runners", "slot-1.lock"):
             self.assertFalse(os.path.lexists(os.path.join(self.state, f)), f)
 
@@ -1041,7 +1388,8 @@ class MacRunner(unittest.TestCase):
         self.assertNotIn(str(loop.pid), holders)
         jit = sorted(c for c in self.calls("gh") if "generate-jitconfig" in c)
         self.assertEqual(len(jit), 2, jit)
-        self.assertTrue(any(f"name={one} " in c for c in jit) and any(f"name={two} " in c for c in jit), jit)
+        mid = self.mac_id()
+        self.assertTrue(any(f"name={mid}-{one} " in c for c in jit) and any(f"name={mid}-{two} " in c for c in jit), jit)
         started = [c.split()[3] for c in self.calls("vmrun") if c.split()[2:3] == ["start"]]
         self.assertEqual(sorted(started), sorted([self.state_vmx(one), self.state_vmx(two)]))
         status = self.run_script("intel", "--status", STUB_JIT="1", BUILD_MOJO_RUNNER_COUNT="2")
@@ -1055,7 +1403,7 @@ class MacRunner(unittest.TestCase):
         for name in (one, two):
             self.assertIn(f"-T fusion deleteVM {self.state_vmx(name)}", vmrun)
         for rid in ("101", "102"):
-            self.assertIn(f"api -X DELETE repos/MojoKata/HudKata/actions/runners/{rid}", self.calls("gh"))
+            self.assertIn(f"api -X DELETE orgs/MojoKata/actions/runners/{rid}", self.calls("gh"))
         for f in ("clone", "clone-2", "runners", "runners-2", "slot-1.lock", "slot-2.lock"):
             self.assertFalse(os.path.lexists(os.path.join(self.state, f)), f)
 
@@ -1137,10 +1485,20 @@ class MacRunner(unittest.TestCase):
         open(os.path.join(self.state, "healthy-2"), "w").close()
         out = self.run_script("intel", "--watchdog", BUILD_MOJO_RUNNER_COUNT="1")
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertFalse(any(c.startswith("variable set") for c in self.calls("gh")), self.calls("gh"))
+        self.assertIn("the loop: NOT healthy: it runs, but no runner of its was online in the last 10 minutes", out.stderr)
         out = self.run_script("intel", "--watchdog", BUILD_MOJO_RUNNER_COUNT="2")
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertIn("variable set HUDKATA_MAC_RUNNER_INTEL -R MojoKata/HudKata --body self-hosted", self.calls("gh"))
+        self.assertIn("the loop: healthy", out.stderr)
+        # logged only when it changes
+        out = self.run_script("intel", "--watchdog", BUILD_MOJO_RUNNER_COUNT="2")
+        self.assertEqual(out.stderr, "")
+        os.remove(os.path.join(self.stub_dir, "loop-on"))
+        out = self.run_script("intel", "--watchdog", BUILD_MOJO_RUNNER_COUNT="2")
+        self.assertIn("the loop: NOT healthy: it isn't running", out.stderr)
+        # it asks GitHub nothing (and so changes nothing there)
+        self.assertEqual(self.calls("gh"), [])
+        self.assertIn("the loop, as the watchdog last saw it: NOT healthy: it isn't running",
+                      self.run_script("intel", "--status").stdout)
 
     def test_stop_takes_down_every_slot(self):
         self.golden_ready()
@@ -1167,7 +1525,7 @@ class MacRunner(unittest.TestCase):
             self.assertIn(f"-T fusion deleteVM {self.state_vmx(name)}", vmrun)
             self.assertFalse(os.path.exists(os.path.dirname(self.state_vmx(name))))
         for rid in ("101", "102"):
-            self.assertIn(f"api -X DELETE repos/MojoKata/HudKata/actions/runners/{rid}", self.calls("gh"))
+            self.assertIn(f"api -X DELETE orgs/MojoKata/actions/runners/{rid}", self.calls("gh"))
         for f in ("clone", "clone-2", "runners", "runners-2", "slot-1.lock", "slot-2.lock"):
             self.assertFalse(os.path.lexists(os.path.join(self.state, f)), f)
 

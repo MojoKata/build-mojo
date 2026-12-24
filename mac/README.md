@@ -7,17 +7,13 @@ An Apple silicon Mac runs the VMs with [Tart](https://tart.run), an Intel Mac wi
 (below, "An Intel Mac"). It is free software under the GPL, version 3 ([`LICENSE`](../LICENSE)). [build-mojo](../README.md)
 says what else this repository holds.
 
-**What it serves.** Today one repository, [MojoKata/HudKata](https://github.com/MojoKata/HudKata):
-the Apple silicon runs of its CI's `unit` and `macos` jobs, which its `ci.yml` sends here by the
-repository's variables `HUDKATA_MAC_RUNNER` (the switch) and `HUDKATA_MAC_TRUSTED` (the trusted
-logins), both of which the script sets. The repository is a setting, `BUILD_MOJO_REPO` (`OWNER/NAME`,
-`MojoKata/HudKata` by default): the one the clones' runners register with and `gh` must be an admin
-of, whose variables the script sets (by those names, whatever the repository) and whose jobs alone
-the guard lets run. A Mac serves one repository at a time: setting it up and `--probe` record it
-(`~/.build-mojo/mac/repo`; a Mac set up before the record served MojoKata/HudKata), and a run
-naming another stops, saying which it serves, so the first's switch, runners and guard aren't left
-behind: `--remove` it first. An organization-wide pool, the Macs taking the jobs of MojoKata's
-repositories, is to come ([build-mojo](../README.md)).
+**What it serves.** The Mac jobs of the MojoKata organization's projects, each with its file in
+build-mojo's [`projects/`](../projects) (today [MojoKata/HudKata](https://github.com/MojoKata/HudKata)'s
+`unit` and `macos`), which a project's workflow sends here by build-mojo's routing action
+([build-mojo](../README.md), "The routing action"). The Mac's runners are registered with the
+organization (`BUILD_MOJO_ORG`, `MojoKata` by default), in its runner group `build-mojo`, and the
+script writes nothing to GitHub but those runners and that group: no repository's variable, no
+switch (below, "The organization and its token", "No switch").
 
 The script's header says each step in full (`mac/runner.sh --help` prints it).
 
@@ -35,18 +31,19 @@ of `unit` and `macos` (`unit (macos-26)`, `macos (macos-26)`, the names HudKata'
 GitHub.
 
 In Terminal on that Mac (macOS 26, logged in), in the top folder of a clone of this repository,
-with `gh` logged in as an admin of the repository it serves (`BUILD_MOJO_REPO`, above):
+with `gh` logged in by the organization's token (below, "The token"):
 
 ```sh
 mac/runner.sh            # set it up, or again after a change (its header says each step)
-mac/runner.sh --status   # the golden VM, the loop, its clones and runners, and the switch
-mac/runner.sh --stop     # the jobs back on GitHub's Macs, the loop and its clones gone
+mac/runner.sh --status   # the golden VM, its projects, the loop, its clones and runners, its health
+mac/runner.sh --stop     # the loop and its clones gone (the jobs routed here wait for it)
 mac/runner.sh --remove   # the same, then the golden VM, Softnet (Intel: the pf anchor) and the script's Tart gone
 mac/runner.sh --probe    # the golden VM set up (or the one there), then a clone checked
 ```
 
-For another repository, each run names it, `BUILD_MOJO_REPO=OWNER/NAME mac/runner.sh --probe`;
-the loop and the watchdog keep the one the setting up named.
+For another organization, each run names it, `BUILD_MOJO_ORG=NAME mac/runner.sh --probe`; the loop
+and the watchdog keep the one the setting up named. A Mac serves one organization at a time
+(`~/.build-mojo/mac/org`): a run naming another stops, saying which it serves (`--remove` first).
 
 The script picks its tool by the Mac's chip: Tart on Apple silicon, VMware Fusion on an Intel Mac
 (below, "An Intel Mac"), and the rest the same on both.
@@ -63,8 +60,10 @@ shuts down, so it never runs beside a clone (macOS lets a Mac run two macOS VMs 
 again whenever it stops, over and over: clones the golden VM (`tart clone`, to
 `build-mojo-mac-job-<time>`) and starts it headless; once it has an IP and SSH (5 minutes each, else it
 didn't boot), asks GitHub for a just-in-time runner for one job (the REST API's
-["Create configuration for a just-in-time runner for a repository"](https://docs.github.com/en/rest/actions/self-hosted-runners#create-configuration-for-a-just-in-time-runner-for-a-repository):
-named as the clone, labelled `self-hosted`, `macOS`, `ARM64` and `hudkata-mac`, the default group)
+["Create configuration for a just-in-time runner for an organization"](https://docs.github.com/en/rest/actions/self-hosted-runners#create-configuration-for-a-just-in-time-runner-for-an-organization):
+in the runner group `build-mojo`, named for this Mac's ID and the clone, labelled `self-hosted`,
+`macOS` and `ARM64`, and with the labels for this Mac of every project that lists it, as
+`hudkata-mac`)
 and puts its configuration in the clone over SSH, where a LaunchAgent in admin's GUI session starts
 the runner with it (`run.sh --jitconfig`); waits for that runner's one job, after which GitHub
 deregisters it; then deletes the runner on GitHub if it's still there, and stops and deletes the
@@ -83,21 +82,16 @@ keeps the pinned one, so until the pin is raised (and the script run again) ever
 download first. A newer runner's own programs (its Node.js) get no grants of their own; the jobs'
 `/bin/bash`, the LaunchAgent's program, has them.
 
-**The switch** is the repository's variable `HUDKATA_MAC_RUNNER`: `self-hosted` sends the jobs to
-the clones, and anything else, or none, to GitHub's `macos-26` (HudKata's
-[`.github/workflows/ci.yml`](https://github.com/MojoKata/HudKata/blob/master/.github/workflows/ci.yml); GitHub has no fallback of its own). The script sets it once the loop's first runner is online, and `--stop`
-or `--remove` deletes it. **The watchdog**, a LaunchAgent of yours,
-`com.mojokata.build-mojo.mac.watchdog`, keeps it in step with the loop: every minute, and on
-waking, it deletes the variable while the loop isn't running or hasn't seen its runner online on
-GitHub in 10 minutes (more than a clone's start takes), and sets it again once both are (its log,
-`~/.build-mojo/mac/watchdog.log`), so a loop that's stuck sends the jobs back to GitHub's Macs
-within minutes rather than leaving them to wait a day. Set by hand, the watchdog puts it back: turn
-it off with `--stop`. A job that went to the clones before the watchdog saw the loop stuck waits for
-a runner (GitHub fails it after a day), and so does one started while the Mac sleeps, as the
-watchdog doesn't run then: cancel it, and on a pull request the gate lets the other Mac's pass
-stand, unless the pull request changes Mac code while the switch is still on, when it waits for
-Apple silicon's pass: run it again once the Mac is back (HudKata's `scripts/ci_gate.py`;
-[`docs/process/testing.md`](https://github.com/MojoKata/HudKata/blob/master/docs/process/testing.md), "CI").
+**No switch.** Routing is static: the routing action sends a trusted run's jobs for a Mac to that
+Mac's labels whenever the project lists it, whether the Mac is up or not, so while it's down (a
+laptop asleep, the loop stopped, `--stop`) they wait for it, and GitHub fails them after a day.
+Nothing on the Mac changes that: to send a project's jobs to GitHub's runners instead, take the Mac
+out of the project's `macs` by a commit to build-mojo (its README, "The projects"), which the next
+run reads. **The watchdog**, a LaunchAgent of yours, `com.mojokata.build-mojo.mac.watchdog`, still
+watches the loop every minute, and on waking: whether it runs and has seen a runner of its online
+on GitHub in 10 minutes (more than a clone's start takes), kept for `--status`
+(`~/.build-mojo/mac/health`) and logged when it changes (`~/.build-mojo/mac/watchdog.log`). It asks
+GitHub nothing and changes nothing there; launchd starts the loop again whenever it stops.
 
 **What it costs the Mac:** each job's cold start, a minute or two before its first step: the clone
 (seconds, as APFS copies on write), macOS booting and logging in, the runner registering, and the
@@ -114,8 +108,8 @@ wait for it to wake. The size variables apply when the script runs; the disk onl
 
 **Two runners at once.** `BUILD_MOJO_RUNNER_COUNT=2 mac/runner.sh` has the loop keep two clones at
 once, each with its own just-in-time runner, so two jobs run at once: two runners online with the
-same labels take two jobs, and nothing in the repository changes. Setting it up writes the count
-into the loop's and the watchdog's LaunchAgents, as it does `BUILD_MOJO_REPO`, where it stays when
+same labels take two jobs, and nothing in a project changes. Setting it up writes the count
+into the loop's and the watchdog's LaunchAgents, as it does `BUILD_MOJO_ORG`, where it stays when
 `mac/runner.sh` runs again without it; `BUILD_MOJO_RUNNER_COUNT=1 mac/runner.sh` goes back to one, and
 `--status` shows which. It is 1 or 2, nothing else: macOS's licence lets a Mac run two macOS VMs
 at once, and the golden VM counts while it runs. So every VM the script runs holds one of two
@@ -126,8 +120,8 @@ slot 2's end in `-2` (`loop-2.log`), as do its clones' names. `--probe` takes th
 doesn't use, or with two waits for the first one free: a slot gives it up between jobs, and at once
 when its runner has no job. Each clone keeps `BUILD_MOJO_VM_CPUS` and `BUILD_MOJO_VM_MEMORY`, so two
 want twice those: setting it up warns (and goes on) when the Mac's memory is under twice the VM's
-and 8 GB for itself, or its physical cores under twice the VM's CPUs. The watchdog keeps the switch
-on while either slot's runner is online.
+and 8 GB for itself, or its physical cores under twice the VM's CPUs. The watchdog counts the loop
+healthy while either slot's runner is online.
 
 **The network:** each clone, and the golden VM while it's set up, runs on Tart's
 [Softnet](https://github.com/openai/softnet), a packet filter between the VM and the Mac's network
@@ -145,19 +139,22 @@ a folder of root's (`/usr/local/libexec/build-mojo-softnet-<version>`), as Tart 
 loop checks it (its owner, mode and SHA-256) before each clone. Softnet also shortens macOS's DHCP
 leases for VMs to 10 minutes, a setting of the Mac's.
 
-**The guards:** the runner is trusted to the owner alone, as `HUDKATA_MAC_TRUSTED` lists him: the
-logins `dongryphon` and `donclaudio777`, his agent's account, whose fork his pull requests come from
-(one setting: the script's `BUILD_MOJO_MAC_TRUSTED`, space separated, which it writes to the
-golden VM's guard and, as a JSON array, to the repository's variable `HUDKATA_MAC_TRUSTED`, which
-`ci.yml` reads). HudKata's workflow sends a job to the clones only in MojoKata/HudKata: on a push to master, a run
-by hand by a listed login, or a pull request by the repository's owner (author association `OWNER`)
-or by a listed login from a listed login's repository; an organization's member or a collaborator is
-not enough. An admin's approval before a fork's pull request runs is no barrier to count on:
-GitHub's default asks it only of a first-time contributor, and HudKata's setting
+**The guards:** the Macs are trusted to the logins each project's file lists (`trusted`: for
+HudKata, the owner, `dongryphon`, and his agent's account, `donclaudio777`, whose fork his pull
+requests come from), and two checks keep them so, by the one rule
+([`route.sh`](../.github/actions/mac-runner/route.sh)): the routing action, which sends a run's jobs
+to a Mac only when the run is trusted, and the runner's own job-started hook, the guard, in the
+golden VM, which no job can change and which fails any job that isn't of a project that lists this
+Mac, from its repository and its workflow file, one of its `jobs`, and on a push to its branch, a
+run by hand by trusted logins, or a pull request by a trusted login whose head is the project's
+repository or a trusted login's. An organization's member or a collaborator is not enough. An
+admin's approval before a fork's pull request runs is no barrier to count on: GitHub's default asks
+it only of a first-time contributor, and HudKata's setting
 ([`scripts/repo-admin.sh`](https://github.com/MojoKata/HudKata/blob/master/scripts/repo-admin.sh)) of anyone outside the organization. As a pull request runs its own copy of
-the workflow, the barrier is the runner's own check: its job-started hook, in the golden VM, which
-no job can change, fails any job that isn't `ci.yml`'s `unit` or `macos` of the repository it
-serves under the same rule. A job runs as the clone's admin, with sudo, but with nothing of yours in it: no
+its workflow, and could ask for a Mac's labels itself, the barrier is the guard. The runner group
+`build-mojo` is for the projects' repositories alone and allows public ones, as HudKata is: safe
+here, as neither the routing nor the guard admits a job but a trusted login's. A job runs as the
+clone's admin, with sudo, but with nothing of yours in it: no
 secrets but its own runner's one-job registration and what the workflow gives it, nothing left by
 the job before it, and only the network above. The VMs' SSH takes the script's own key alone
 (`~/.build-mojo/mac/id_ed25519`), its password and keyboard-interactive login turned off once
@@ -173,19 +170,89 @@ one that was there already. A VM the script made before per-job clones, which ra
 turn, is deleted and cloned again from the image the first time the new script sets up, and its one
 runner, `hudkata-mac`, deregistered.
 
+## The organization and its token
+
+**The runner group.** Setting it up makes the organization's runner group `build-mojo`, or finds
+it: for selected repositories (every projects file's, whichever Macs it lists, as each Mac's runners
+take only the jobs for their labels and its guard only its projects'), public ones allowed, and
+keeps its repositories in step with the projects files each time it runs. A custom runner group
+needs the organization on GitHub's Team plan; on the Free plan GitHub refuses it, and setting it up
+stops, saying so. `--remove` deletes this Mac's runners (by their names, which start with its ID,
+`~/.build-mojo/mac/mac-id`) and leaves the group, as other Macs' runners are in it: the
+organization's Settings > Actions > Runner groups deletes it once no Mac is left.
+
+**The token.** Each Mac signs in with a fine-grained personal access token for the organization
+whose only permission is the organization's *Self-hosted runners: Read and write*, which registers
+and deletes its runners and keeps the runner group; nothing on a Mac needs a repository's
+Administration or Variables. An owner of the organization makes it (its runners and groups are an
+owner's to change):
+
+1. Once, if the organization doesn't allow them yet: the organization's Settings > Personal access
+   tokens > Settings, *Allow access via fine-grained personal access tokens* (and, if it asks for
+   an administrator's approval of each, approve this one under *Pending requests* once it's made).
+2. Your Settings > Developer settings > Personal access tokens > Fine-grained tokens > Generate new
+   token: a name (`build-mojo, <the Mac>`), an expiration, **Resource owner: MojoKata**;
+   **Repository access: Public repositories** (read-only, which reads the projects' repositories'
+   IDs for the group; a private project's repository needs *Only select repositories* with it,
+   Metadata read-only); **Permissions > Organization permissions > Self-hosted runners: Read and
+   write**; nothing else. Generate it, and save it to a file, `token.txt`.
+3. On the Mac, sign gh in with it and delete the file:
+
+   ```sh
+   gh auth login --hostname github.com --with-token < token.txt && rm token.txt
+   gh auth status   # github.com: logged in, the token in the keyring
+   ```
+
+gh keeps the token in your login keychain, encrypted at rest and opened by your login, which the
+loop's and the watchdog's LaunchAgents (in your login session) read as gh's own login. That's the
+safer of the two ways for an unattended Mac: `GH_TOKEN` in a LaunchAgent's environment instead would
+be the token in plain text in `~/Library/LaunchAgents` (a file other programs of yours, and your
+backups, read) and in the environment of every program the loop starts. Setting it up checks that
+gh lists the organization's runner groups by its own login (not only by a `GH_TOKEN` of the shell
+it runs in), then that it makes a just-in-time runner in the group (one for the check, with a label
+no job asks for, deleted at once), and stops with what to do when it can't. When the token
+expires, the loop gets no runner (`~/.build-mojo/mac/loop.log`: "GitHub gave no just-in-time
+runner"): make another and sign in with it again.
+
+**A Mac set up for one repository** (its runners MojoKata/HudKata's own, before the organization
+step; `--status` says so) is moved by its next `mac/runner.sh`, `--stop` or `--remove`: its loop
+stopped, its runners on the repository deleted while the token can, then the organization recorded.
+Deleting a repository's runner needs the repository's administration, which the organization's token
+hasn't: with it, whether one of them runs a job can't be told, so the move stops until it's run with
+`--force` (once no job runs on the Mac), and names the runners left for you to delete (the
+repository's Settings > Actions > Runners), or for GitHub, which deletes a just-in-time runner
+offline for a day. The repository's variables (`HUDKATA_MAC_RUNNER`, `HUDKATA_MAC_RUNNER_INTEL`,
+`HUDKATA_MAC_TRUSTED`) are left as they are, for you to delete once the repository routes by
+build-mojo's action; `BUILD_MOJO_REPO` and `BUILD_MOJO_MAC_TRUSTED` are refused, as the projects files
+say all they said.
+
+## The projects on a Mac
+
+A Mac serves the projects whose files list it (`macs`, by its name: `apple-silicon`, `intel`).
+Setting it up checks every projects file as build-mojo's CI does, stops if none lists this Mac, and
+sets the golden VM up with them: the routing action's rule, `route.sh`, is its guard, with the files
+beside it, and the files it was set up with are recorded (`~/.build-mojo/mac/projects`). The loop
+reads that record: each clone's runner carries the labels of every project that lists this Mac, for
+it. So **a project added or changed needs `mac/runner.sh` run again**, on each Mac it lists (and on
+one Mac when a repository is added or removed, for the group). Setting it up says which files
+changed since the golden VM was set up; `--status` and `--probe` say when the checkout's differ from
+the golden VM's. Taking a Mac out of service needs no run on the Mac: the routing action reads
+`master`'s files at each run, so a commit that takes it out of `macs` sends that project's next
+jobs to GitHub's runners (`--stop` then frees the Mac itself).
+
 ## An Intel Mac
 
 Tart can't run a macOS VM on an Intel Mac (Apple's Virtualization framework runs macOS guests only
 on Apple silicon), so there the script uses [VMware Fusion](https://www.vmware.com/products/desktop-hypervisor/workstation-and-fusion),
 free from Broadcom, which runs macOS 26 (Tahoe) guests only on Intel. Everything but the tool is
 the same: the golden VM's setting up over SSH, the just-in-time runner, the guard, the grants, the
-loop and the watchdog. The jobs it takes are the Intel ones (`macos-26-intel`), with its own switch,
-`HUDKATA_MAC_RUNNER_INTEL`, and its runners labelled `X64` and `hudkata-mac-intel`, but `ci.yml`
-doesn't read either yet, so none go to it yet. Fusion has no Softnet, so **pf keeps its clones off
+loop and the watchdog. The jobs it takes are the Intel ones (`macos-26-intel`), its name in the
+projects files `intel`, and its runners labelled `X64` and with the projects' labels for it
+(`hudkata-mac-intel`). Fusion has no Softnet, so **pf keeps its clones off
 the Mac's local network and its own services** instead (below, "The network on Intel"). While that
 can't be shown, setting it up stops once the golden VM is ready, the loop refuses to run a job on
 Fusion, and `--status` and `--probe` both say why. The guard would still refuse any job that isn't
-from the repository's trusted logins.
+from the projects' trusted logins.
 
 What to install first, on the Intel Mac (macOS 26, 64 GB is room for two VMs):
 
@@ -195,7 +262,7 @@ What to install first, on the Intel Mac (macOS 26, 64 GB is room for two VMs):
 2. Apple's installer for macOS 26: in Terminal, `softwareupdate --list-full-installers` lists them,
    and `softwareupdate --fetch-full-installer --full-installer-version 26.x` (the newest 26 it
    lists) puts *Install macOS Tahoe* in `/Applications` (`BUILD_MOJO_MACOS_INSTALLER` names another).
-3. `gh`, logged in as an admin of the repository it serves, as on Apple silicon.
+3. `gh`, logged in by the organization's token (above, "The token"), as on Apple silicon.
 
 The script installs one thing as root itself, with your password for `sudo`, once: the pf anchor's
 LaunchDaemon, with the route and DNS it adds to Fusion's DHCP (below, "The network on Intel"), as on
@@ -387,8 +454,8 @@ fail, and `curl -fsS https://api.github.com/zen` works.
 
 1. The Mac: its chip, macOS, the login session, and Fusion's version and `vmrun`. The pf anchor's
    LaunchDaemon is installed first, if it isn't (sudo asks for your password).
-2. `gh`: an admin of the repository, by its own login. A FAIL here doesn't stop the probe, which
-   changes nothing on GitHub.
+2. `gh`: it lists the organization's runner groups, by its own login, and the projects that list
+   this Mac. A FAIL here doesn't stop the probe, which changes nothing on GitHub.
 3. The golden VM: ready from before, or set up as above.
 4. A clone of it, linked to the snapshot: cloned, started headless (`vmrun start ... nogui`), its
    IP (from VMware Tools, else Fusion's DHCP lease) and its SSH, each within 5 minutes, by the
@@ -408,13 +475,13 @@ fail, and `curl -fsS https://api.github.com/zen` works.
 9. The clone stopped (`vmrun stop ... hard`) and deleted (`vmrun deleteVM`).
 
 It ends with `ok the probe: every step ok`, or a `FAIL` and exit status 1. `--status` shows the
-golden VM (and whether it's waiting for you in its window), the LaunchDaemon, the network (isolated,
-on which interface and subnet, its NAT's interface, or not and why), and `HUDKATA_MAC_RUNNER_INTEL`. `--remove` deletes
+golden VM (and whether it's waiting for you in its window), its projects, the LaunchDaemon, the network (isolated,
+on which interface and subnet, its NAT's interface, or not and why), and the loop's health. `--remove` deletes
 the golden VM, its clones and the install image; unloads the LaunchDaemon, turns IP forwarding off
 if it turned it on, empties the anchor and its NAT (`pfctl -a com.apple/build-mojo -F all`), gives
 back its hold on pf, takes its block out of Fusion's `dhcpd.conf` (restarting Fusion's networking),
-and deletes its program, plist, status and log (sudo asks for your password); and leaves Fusion, the installer and the trusted
-logins (`HUDKATA_MAC_TRUSTED`, the Apple silicon Mac's to delete). `--stop` and `--remove` touch only the Intel switch, never the Apple silicon Mac's.
+and deletes its program, plist, status and log (sudo asks for your password), and this Mac's runners in the organization; and
+leaves Fusion, the installer and the runner group.
 
 ## Its own checks
 
@@ -424,7 +491,11 @@ On any machine with a POSIX shell and Python 3, from this repository's top folde
 sh -n mac/runner.sh                          # its syntax
 shellcheck -s sh mac/runner.sh               # its lints
 python3 -m unittest discover -s mac/tests    # against stand-ins for macOS's, gh's, ssh's, pf's and Fusion's commands
+TEST_SH=bash python3 -m unittest discover -s mac/tests   # the same, by bash as sh (dash: TEST_SH=dash)
 ```
+
+gh's stand-in, `mac/tests/fake_gh.py`, is GitHub's API for the organization's runner groups and
+runners as a state file the tests set and read.
 
 The tests check what the script asks of each command, not what the commands do on a Mac, which is
 for a Mac to show (`--probe`). CI (`.github/workflows/ci.yml`) runs the same on every pull request
