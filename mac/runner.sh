@@ -136,8 +136,9 @@
 #      in ~/.build-mojo/mac/fusion. It starts in a window of Fusion's, where you do once by hand
 #      what Cirrus Labs' image templates did for Tart, which the script prints (and README.md says):
 #      SIP off at the installer (csrutil disable), macOS installed, the account admin with the
-#      password admin, Remote Login on and VMware Tools; it waits up to 3 hours for the VM's SSH.
-#   4. The VM's IP from VMware Tools in it (`vmrun getGuestIPAddress`), and the golden VM started
+#      password admin, and Remote Login on; it waits up to 3 hours for the VM's SSH.
+#   4. The VM's IP from VMware Tools in it (`vmrun getGuestIPAddress`), else from Fusion's DHCP lease
+#      for its MAC (vmnet8's leases), and the golden VM started
 #      headless (`vmrun start ... nogui`) once it's been set up.
 #   6. Once it's shut down, the install image detached and deleted, and a snapshot of it taken,
 #      build-mojo-ready, which each clone is linked to: a clone takes only what its job writes.
@@ -416,7 +417,8 @@ vmx_set() {
 vmx_size() {
     vmx_set "$1" numvcpus "$CPUS" && vmx_set "$1" cpuid.coresPerSocket "$CPUS" &&
         vmx_set "$1" memsize "$MEMORY" && vmx_set "$1" svga.autodetect FALSE &&
-        vmx_set "$1" svga.maxWidth "${DISPLAY_SIZE%x*}" && vmx_set "$1" svga.maxHeight "${DISPLAY_SIZE#*x}"
+        vmx_set "$1" svga.maxWidth "${DISPLAY_SIZE%x*}" && vmx_set "$1" svga.maxHeight "${DISPLAY_SIZE#*x}" &&
+        vmx_set "$1" mainMem.useNamedFile FALSE
 }
 
 vm_exists() {
@@ -433,10 +435,21 @@ vm_running() {
 vm_alive() {
     if [ "$BACKEND" = fusion ]; then vm_running "$1"; else [ -z "${2:-}" ] || kill -0 "$2" 2>/dev/null; fi
 }
-# The VM's IP, or a failure while it has none: Tart's, or VMware Tools' in Fusion's VM
+# Fusion's NAT network's DHCP leases (vmnet8), where a VM without VMware Tools is found by its MAC
+LEASES=${BUILD_MOJO_FUSION_LEASES:-/var/db/vmware/vmnet-dhcpd-vmnet8.leases}
+# The IP of the newest lease Fusion's DHCP gave the MAC address of the .vmx VMX, if any
+fusion_lease_ip() {
+    mac=$(sed -n 's/^ethernet0\.generatedAddress = "\(.*\)"$/\1/p' "$1" 2>/dev/null | tr 'A-F' 'a-f')
+    [ -n "$mac" ] && [ -r "$LEASES" ] || return 1
+    awk -v mac="$mac" '$1 == "lease" { ip = $2 } $1 == "hardware" && tolower($3) == mac ";" { last = ip }
+        END { if (last == "") exit 1; print last }' "$LEASES"
+}
+# The VM's IP, or a failure while it has none: Tart's; Fusion's from VMware Tools in the VM, else
+# from Fusion's DHCP lease for its MAC (Tools isn't needed: Fusion's menu no longer installs it)
 vm_ip() {
     if [ "$BACKEND" = fusion ]; then
-        out=$(fusion getGuestIPAddress "$(vmx "$1")" 2>/dev/null) || return 1
+        out=$(fusion getGuestIPAddress "$(vmx "$1")" 2>/dev/null) || out=
+        case $out in '' | *[!0-9.]*) out=$(fusion_lease_ip "$(vmx "$1")") || return 1 ;; esac
         case $out in '' | *[!0-9.]*) return 1 ;; esac
         echo "$out"
     else
@@ -1026,6 +1039,16 @@ if ! sysadminctl -screenLock status 2>&1 | grep -q off; then
     sysadminctl -screenLock off -password admin 2>/dev/null || say "the screen lock couldn't be turned off"
     changed screen-lock
 fi
+# UTC, as GitHub's runners keep it, so a test that reads the time of day reads it the same
+if [ "$(sudo systemsetup -gettimezone 2>/dev/null)" != "Time Zone: UTC" ]; then
+    sudo systemsetup -settimezone UTC >/dev/null 2>&1 || say "the time zone couldn't be set to UTC"
+    changed timezone
+fi
+# No updates behind the script's back: what a clone runs is the golden VM as it was set up
+if softwareupdate --schedule 2>/dev/null | grep -q 'is on'; then
+    sudo softwareupdate --schedule off >/dev/null 2>&1 || say "automatic updates couldn't be turned off"
+    changed updates
+fi
 
 # The disk grown to what the VM has (Cirrus Labs' Packer plugin does the same over SSH)
 store=$(diskutil info / | sed -n 's/^ *APFS Physical Store: *//p')
@@ -1354,6 +1377,7 @@ ethernet0.connectionType = "nat"
 ethernet0.virtualDev = "vmxnet3"
 ethernet0.addressType = "generated"
 tools.syncTime = "TRUE"
+mainMem.useNamedFile = "FALSE"
 tools.upgrade.policy = "manual"
 msg.autoAnswer = "TRUE"
 isolation.tools.hgfs.disable = "TRUE"
@@ -1396,16 +1420,22 @@ by_hand() {
             die "vmrun start failed ($STATE/vm.log; if Fusion doesn't know the guest type $GUEST_OS, BUILD_MOJO_FUSION_GUEST_OS=darwin24-64)"
     fi
     cat >&2 <<EOF
-mac/runner.sh: the golden VM $VM is in a window of VMware Fusion's. In it, once, by hand:
-  1. At the installer's first screen: Utilities > Terminal, and type   csrutil disable   (SIP off,
-     for the grants); quit Terminal. Then Disk Utility: erase the VMware disk as APFS, named
-     Macintosh HD, and quit it; then Install macOS Tahoe, onto that disk.
-  2. In Setup Assistant: an account with the full name admin, the account name admin and the
-     password admin (the script then turns SSH by password off, and logs admin in by itself);
-     no Apple Account; FileVault off.
-  3. System Settings > General > Sharing: Remote Login on.
-  4. Fusion's menu Virtual Machine > Install VMware Tools, and its installer in the VM; allow its
-     system software in System Settings > Privacy & Security if asked, and restart the VM.
+mac/runner.sh: the golden VM $VM is in a window of VMware Fusion's. In it, once, by hand
+(mac/README.md has these with more detail):
+  In the installer, before installing:
+    1. Your language; then, in the menu bar, Utilities > Terminal, and type   csrutil disable
+       (SIP off, for the grants); answer y, then quit Terminal.
+    2. Disk Utility: View > Show All Devices; the VMware disk at the top; Erase, as APFS (or
+       APFS (Case-sensitive)), named Macintosh HD, GUID Partition Map; quit Disk Utility.
+    3. Install macOS Tahoe, onto Macintosh HD. It restarts by itself (30 to 60 minutes).
+  In Setup Assistant, skip everything you can (Apple Account: Set Up Later), and:
+    4. The account: full name admin, account name admin, password admin.
+    5. FileVault off. If a screen hangs (Update Mac Automatically, say), restart the VM:
+       Fusion's Virtual Machine > Restart.
+  In macOS:
+    6. System Settings > General > Sharing: Remote Login on.
+    7. Optional, for a slow VM: System Settings > Accessibility > Display > Reduce transparency.
+  VMware Tools isn't needed: the VM is found by its address on Fusion's network.
   This waits up to 3 hours for the VM's SSH, then goes on by itself. Stopped, it leaves the VM
   running: run it again to go on.
 EOF
@@ -1439,7 +1469,7 @@ golden_up() {
     trap golden_down EXIT
     trap 'exit 130' INT TERM HUP
     IP=$(ip_wait "$VM" 300 "$GOLDEN_PID") ||
-        die "the golden VM has no IP after 5 minutes ($STATE/vm.log)$([ "$BACKEND" = tart ] || echo ": VMware Tools tells Fusion its IP: is it installed in it?")"
+        die "the golden VM has no IP after 5 minutes ($STATE/vm.log)$([ "$BACKEND" = tart ] || echo ": its address comes from VMware Tools, else Fusion's DHCP lease ($LEASES): is Remote Login on, and is the VM on Fusion's NAT?")"
 }
 # shut down from inside, so what it wrote is on its disk (tart's SIGINT is a hard stop); fails when
 # it had to be stopped from outside
@@ -1534,6 +1564,10 @@ R=$HOME/build-mojo-runner
 v=$(sw_vers -productVersion) a=$(uname -m)
 if [ "${v%%.*}" = 26 ] && [ "$a" = "$ARCH" ]; then ok "macOS $v, $a"; else no "macOS $v, $a: not macOS 26 on $ARCH"; fi
 check "SIP off" "SIP is on, so the grants can't be written: $again (it says how)" 'csrutil status | grep -q disabled'
+# The disk's case, which differs between the Macs (Cirrus Labs' image: case-insensitive; Intel's: as
+# made by hand), reported, not judged
+if diskutil info / 2>/dev/null | grep -qi 'case-sensitive'; then ok "the disk: APFS, case-sensitive"; else ok "the disk: APFS, case-insensitive"; fi
+ok "the time zone: $(sudo -n systemsetup -gettimezone 2>/dev/null | sed 's/^Time Zone: //')"
 # shellcheck disable=SC2016 # expanded by the check
 check "admin logged in by itself (auto-login): the GUI session the runner runs in" \
     "no one is logged in at its screen (FileVault on, or admin's password not admin?): $again" \
@@ -1647,7 +1681,7 @@ probe() {
     vm_start "$name" "$STATE/clone.log" || die "it didn't start ($STATE/clone.log)"
     report ok "started headless"
     IP=$(ip_wait "$name" 300 "$TART_PID") ||
-        die "no IP within 5 minutes ($STATE/clone.log)$([ "$BACKEND" = tart ] || echo ": VMware Tools tells Fusion its IP; is it installed in the golden VM? (step 3, by hand)")"
+        die "no IP within 5 minutes ($STATE/clone.log)$([ "$BACKEND" = tart ] || echo ": its address comes from VMware Tools, else Fusion's DHCP lease ($LEASES)")"
     report ok "its IP: $IP"
     SSH_STRICT=yes # a clone has the golden VM's host key
     ssh_up "$name" 300 ||

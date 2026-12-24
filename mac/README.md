@@ -192,19 +192,40 @@ Labs', so the first time, the script makes the golden VM itself in `~/.build-moj
   fit in 64 GB). It is on Fusion's NAT, with no shared folders, drag and drop or clipboard.
 
 It then starts the VM in Fusion's window, for what Cirrus Labs' image templates did for Tart. You
-do this once, by hand, as the script prints it:
+do this once, by hand, as the script also prints it. The VM is slow to draw (macOS guests get no
+graphics acceleration in Fusion), so give each click a few seconds.
 
-1. At the installer's first screen, open Utilities > Terminal and type `csrutil disable` (SIP off,
-   so the grants can be written), then quit Terminal. In Disk Utility, erase the VMware disk as
-   APFS, named Macintosh HD, then install macOS Tahoe onto it.
-2. In Setup Assistant, create an account with the full name `admin`, the account name `admin` and
-   the password `admin`, the image's documented user on Apple silicon too. The script turns SSH by
-   password off once its key is in, and logs admin in by itself. Skip the Apple Account, and leave
-   FileVault off.
-3. In System Settings > General > Sharing, turn Remote Login on.
-4. From Fusion's menu, Virtual Machine > Install VMware Tools, and run its installer in the VM
-   (it's what tells Fusion the VM's IP). Allow its system software in System Settings > Privacy &
-   Security if asked, then restart the VM.
+**In the installer, before installing:**
+
+1. Choose your language, then in the menu bar **Utilities > Terminal**, and type `csrutil disable`
+   (SIP off, so the grants can be written). Answer `y`, wait for "System Integrity Protection is
+   off", and quit Terminal.
+2. **Disk Utility:** View > Show All Devices, select the VMware disk at the top, and **Erase** it:
+   name `Macintosh HD`, format **APFS** or **APFS (Case-sensitive)**, scheme GUID Partition Map.
+   Quit Disk Utility. (Either works. Cirrus Labs' image on Apple silicon is case-insensitive, like most
+   users' Macs, so a case-sensitive Intel VM has CI cover both. `--probe` says which each VM has.)
+3. **Install macOS Tahoe**, onto Macintosh HD. It restarts by itself (30 to 60 minutes).
+
+**In Setup Assistant,** skip everything you can (Apple Account: Set Up Later; Siri, Screen Time and
+the like: Not Now; Location Services and analytics off), and:
+
+4. Create the account: full name `admin`, account name `admin`, password `admin`, the image's
+   documented user on Apple silicon too. The script turns SSH by password off once its key is in,
+   and logs admin in by itself.
+5. Leave FileVault off. If a screen hangs (Update Mac Automatically has, waiting on Apple's servers),
+   restart the VM from Fusion's menu, Virtual Machine > Restart: the account is already made, so it
+   comes back at the desktop or the remaining screens.
+
+**In macOS:**
+
+6. **System Settings > General > Sharing:** turn **Remote Login** on.
+7. Optional, for a slow VM: **System Settings > Accessibility > Display > Reduce transparency**.
+
+VMware Tools isn't needed, and Fusion's Virtual Machine > Install VMware Tools no longer installs it:
+the script finds the VM's address from VMware Tools if it's there, else from Fusion's DHCP lease for
+the VM's MAC address (`/var/db/vmware/vmnet-dhcpd-vmnet8.leases`; `BUILD_MOJO_FUSION_LEASES` names
+another). The VM's memory isn't backed by a file on the Mac's disk (`mainMem.useNamedFile = "FALSE"`),
+which Fusion does by default and which slows the VM.
 
 The script waits up to 3 hours for the VM's SSH, then goes on by itself. Stopped, it leaves the VM
 running, and picks up from there when run again. Next it sets the VM up over SSH, as on Apple
@@ -213,6 +234,8 @@ silicon:
 - passwordless sudo for admin
 - a check that FileVault is off
 - sleep and the screen lock off
+- the time zone UTC, as GitHub's runners keep it
+- automatic updates off, so a clone runs the golden VM as it was set up
 - the command line tools, from Apple's software update
 - python.org's Python (pinned by its SHA-256, as the macOS Python is too old for the packaging)
 - the Intel builds of rustup and GitHub's runner
@@ -230,7 +253,7 @@ up again.
    changes nothing on GitHub.
 3. The golden VM: ready from before, or set up as above.
 4. A clone of it, linked to the snapshot: cloned, started headless (`vmrun start ... nogui`), its
-   IP from VMware Tools (`vmrun getGuestIPAddress`) and its SSH, each within 5 minutes, by the
+   IP (from VMware Tools, else Fusion's DHCP lease) and its SSH, each within 5 minutes, by the
    script's key and the golden VM's host key.
 5. In the clone: macOS 26 on `x86_64`, SIP off, admin logged in by itself, SSH by key alone, the
    tools the jobs use, GitHub's runner with none registered, the guard, and the runner's
