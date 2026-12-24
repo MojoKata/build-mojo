@@ -44,11 +44,10 @@
 # selected repositories alone, every projects file's (whichever Macs it lists), public ones allowed
 # (HudKata is public: safe here, as the routing and the guard admit no job but a trusted login's),
 # and keeps in step with the projects files (on GitHub's Free plan too: MojoKata's group was made
-# there). Only when GitHub won't have a group of the script's own (a plan or policy that doesn't
-# allow one) do the runners go in the organization's Default group instead: when GitHub says the
-# organization is on its Free plan (its plan, where the token sees it; the script then doesn't try
-# its own), or refuses the group with a 403 or 422 naming the plan (that alone, not any other
-# failure, which stops it). The Default group is found by GitHub's default: true, and made to
+# there). Only when GitHub refuses a group of the script's own (a plan or policy that doesn't allow
+# one), by a 403 or 422 naming the plan (that alone, not any other failure, which stops it), do the
+# runners go in the organization's Default group instead; the plan GitHub says the organization is
+# on doesn't decide it, as the group is always tried first. The Default group is found by GitHub's default: true, and made to
 # allow public repositories (when GitHub refuses that too, it stops, saying what to check in the
 # organization's Settings > Actions > Runner groups > Default). With the Default group, every
 # repository in the organization can target the runners' labels, so the guard in the VM is the only
@@ -1824,33 +1823,30 @@ group_sync() {
     projects_repo_ids
     g=$(group_get build-mojo) || die "gh can't list $ORG's runner groups (above): $TOKEN_HOW"
     if [ -z "$g" ]; then
+        # tried whatever plan GitHub says the organization is on (its Free plan allowed it for MojoKata)
         free=
-        if [ "$(gh api "orgs/$ORG" --jq '.plan.name // ""' 2>/dev/null)" = free ]; then
-            free="GitHub says $ORG is on its Free plan, so the script doesn't try a runner group of its own"
+        set --
+        for id in $WANT; do set -- "$@" -F "selected_repository_ids[]=$id"; done
+        if ! out=$(gh api -X POST "orgs/$ORG/actions/runner-groups" -f name="$GROUP_NAME" -f visibility=selected \
+            -F allows_public_repositories=true "$@" \
+            --jq '"\(.id) \(.visibility) \(.allows_public_repositories) \(.name)"' 2>&1); then
+            out=$(printf '%s' "$out" | tr '\n' ' ' | sed 's/ *$//')
+            # a refusal for the plan, precisely: GitHub's 403 or 422 naming the plan, not the
+            # token's permission (which is the token's to fix) nor any other failure
+            low=$(printf '%s' "$out" | tr '[:upper:]' '[:lower:]')
+            case $low in
+                *"http 403"* | *"http 422"*) ;;
+                *) die "GitHub didn't make the runner group $GROUP_NAME in $ORG ($out): $TOKEN_HOW" ;;
+            esac
+            case $low in
+                *"not accessible by"* | *"must have admin"* | *"permission"*)
+                    die "GitHub didn't make the runner group $GROUP_NAME in $ORG ($out): $TOKEN_HOW" ;;
+                *plan* | *upgrade*) free="GitHub refused the runner group $GROUP_NAME for $ORG's plan ($out)" ;;
+                *) die "GitHub didn't make the runner group $GROUP_NAME in $ORG ($out): that isn't a refusal for the organization's plan, so the script doesn't fall back to its Default group" ;;
+            esac
         else
-            set --
-            for id in $WANT; do set -- "$@" -F "selected_repository_ids[]=$id"; done
-            if ! out=$(gh api -X POST "orgs/$ORG/actions/runner-groups" -f name="$GROUP_NAME" -f visibility=selected \
-                -F allows_public_repositories=true "$@" \
-                --jq '"\(.id) \(.visibility) \(.allows_public_repositories) \(.name)"' 2>&1); then
-                out=$(printf '%s' "$out" | tr '\n' ' ' | sed 's/ *$//')
-                # a refusal for the plan, precisely: GitHub's 403 or 422 naming the plan, not the
-                # token's permission (which is the token's to fix) nor any other failure
-                low=$(printf '%s' "$out" | tr '[:upper:]' '[:lower:]')
-                case $low in
-                    *"http 403"* | *"http 422"*) ;;
-                    *) die "GitHub didn't make the runner group $GROUP_NAME in $ORG ($out): $TOKEN_HOW" ;;
-                esac
-                case $low in
-                    *"not accessible by"* | *"must have admin"* | *"permission"*)
-                        die "GitHub didn't make the runner group $GROUP_NAME in $ORG ($out): $TOKEN_HOW" ;;
-                    *plan* | *upgrade*) free="GitHub refused the runner group $GROUP_NAME for $ORG's plan ($out)" ;;
-                    *) die "GitHub didn't make the runner group $GROUP_NAME in $ORG ($out): that isn't a refusal for the organization's plan, so the script doesn't fall back to its Default group" ;;
-                esac
-            else
-                g=$out
-                say "the runner group $GROUP_NAME, made in $ORG, for the projects' repositories alone"
-            fi
+            g=$out
+            say "the runner group $GROUP_NAME, made in $ORG, for the projects' repositories alone"
         fi
         if [ -n "$free" ]; then
             default_group "$free"

@@ -183,9 +183,8 @@ deletes it once no Mac is left.
 
 **When GitHub refuses the group** (a plan or policy that allows an organization no runner group but
 its Default one), the runners fall back to that group. Setting it up tries `build-mojo` first each
-time, and only when GitHub says the organization is on the Free plan (its plan, where the token sees
-it: the script then doesn't try its own), or refuses the group with a 403 or 422 that names the
-plan, does it use the **Default group** instead: found by
+time, whatever plan GitHub says the organization is on, and only when GitHub refuses the group with
+a 403 or 422 that names the plan does it use the **Default group** instead: found by
 GitHub's `default: true` (not by its name), made to allow public repositories (HudKata's jobs need
 it). If GitHub refuses that too, setting it up stops and says what to do: in the organization's
 Settings > Actions > Runner groups > Default, check *Allow public repositories*, then run it again.

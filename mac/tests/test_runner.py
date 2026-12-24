@@ -1277,20 +1277,22 @@ class MacRunner(unittest.TestCase):
         self.assertIn("MojoKata's Default runner group stays, as it's the organization's own", out.stderr)
         self.no_writes_but_runners()
 
-    def test_a_plan_github_shows_is_taken_at_its_word(self):
+    def test_the_plan_github_shows_decides_nothing(self):
+        # the Free plan, which allowed MojoKata its group: the group tried, and made
         out = self.free_plan(plan="free", no_groups=False)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertIn("GitHub says MojoKata is on its Free plan, so the script doesn't try a runner group of its own: "
-                      "the runners go in MojoKata's Default runner group", out.stderr)
-        self.assertFalse(any(c.startswith("api -X POST orgs/MojoKata/actions/runner-groups ") for c in self.calls("gh")))
-        # a plan that allows groups: the group made, as on the Team plan
-        shutil.rmtree(self.state)
-        self.forget()
-        out = self.free_plan(plan="team", no_groups=False)
-        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertTrue(any(c.startswith("api -X POST orgs/MojoKata/actions/runner-groups ") for c in self.calls("gh")))
+        self.assertFalse(any(c.startswith("api orgs/MojoKata ") for c in self.calls("gh")), self.calls("gh"))
         self.assertIn("the runner group build-mojo, made in MojoKata", out.stderr)
         self.assertNotIn("Default runner group", out.stderr)
         self.assertIn("the organization: MojoKata, its runner group build-mojo;", self.run_script("intel", "--status").stdout)
+        # the Free plan and the group refused: the Default group, as for any plan
+        shutil.rmtree(self.state)
+        self.forget()
+        out = self.free_plan(plan="free")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("GitHub refused the runner group build-mojo for MojoKata's plan", out.stderr)
+        self.assertIn("the runners go in MojoKata's Default runner group", out.stderr)
 
     def test_a_default_group_that_cant_allow_public_repositories_stops_it(self):
         out = self.free_plan(default_locked=True)

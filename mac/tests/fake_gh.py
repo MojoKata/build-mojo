@@ -5,7 +5,7 @@ its --jq is jq's own. Anything else it's asked (a repository's variables, say) i
 sees it in the calls the wrapper logs.
 
 The state: "groups", each {"id", "name", "default", "visibility", "allows_public_repositories",
-"repos": [IDs]}; "plan", the organization's plan as GET orgs/ORG shows it (none: not shown, as to a
+"repos": [IDs]}; "plan", the organization's plan as GET orgs/ORG shows it, which the script no longer asks (none: not shown, as to a
 token that isn't an owner's classic one);
 "repo_ids", {"OWNER/NAME": ID}; "runners", {"orgs/ORG" or "repos/OWNER/NAME": {ID: {"name",
 "status", "busy", "labels", "group"}}}; "deny", the prefixes ("repos/OWNER/NAME/actions/runners")
