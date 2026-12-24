@@ -1672,7 +1672,8 @@ cat > "$p/check.sh" <<'PROBE_EOF'
 o=$(dirname "$0")
 {
     echo "accessibility $(osascript -l JavaScript -e 'ObjC.import("ApplicationServices"); $.AXIsProcessTrusted()' 2>&1)"
-    echo "screen $(osascript -l JavaScript -e 'ObjC.import("CoreGraphics"); $.CGPreflightScreenCaptureAccess()' 2>&1)"
+    # CoreGraphics' bridge to JavaScript lacks CGPreflightScreenCaptureAccess (macOS 26, Dec 24): bound by hand
+    echo "screen $(osascript -l JavaScript -e 'ObjC.import("CoreGraphics"); ObjC.bindFunction("CGPreflightScreenCaptureAccess", ["bool", []]); $.CGPreflightScreenCaptureAccess()' 2>&1)"
     echo "events $(osascript -e 'tell application "System Events" to count processes' 2>&1)"
 } > "$o/out"
 touch "$o/done"
