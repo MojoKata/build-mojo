@@ -1,7 +1,8 @@
 """mac-runner.sh's choice of tool by the Mac's chip (Tart on Apple silicon, VMware Fusion on Intel),
---probe's calls to Fusion's vmrun on an Intel Mac, and the loop's refusal there while Fusion's
-clones aren't isolated, against stand-ins for macOS's, gh's, ssh's and Fusion's commands that log
-how they're called. What the commands do on a Mac is for the owner's Mac to show (`--probe`)."""
+--probe's calls to Fusion's vmrun on an Intel Mac, the loop's refusal there while Fusion's clones
+aren't isolated, and the repository it serves (MAC_RUNNER_REPO), one per Mac, against stand-ins
+for macOS's, gh's, ssh's and Fusion's commands that log how they're called. What the commands do
+on a Mac is for the owner's Mac to show (`--probe`)."""
 
 import os
 import signal
@@ -96,9 +97,12 @@ class MacRunner(unittest.TestCase):
             "HUDKATA_VM_AWAKE": "0",
         }
 
-    def run_script(self, chip, *args):
-        return subprocess.run(["sh", SCRIPT, *args], env=self.env(chip), capture_output=True,
-                              text=True, timeout=60)
+    def run_script(self, chip, *args, repo=None):
+        env = self.env(chip)
+        if repo is not None:
+            env["MAC_RUNNER_REPO"] = repo
+        return subprocess.run(["sh", SCRIPT, *args], env=env, capture_output=True, text=True,
+                              timeout=60)
 
     def calls(self, tool):
         with open(self.log) as f:
@@ -190,6 +194,57 @@ class MacRunner(unittest.TestCase):
         self.assertIn("NOT isolated from the Mac's local network", said)
         self.assertIn("the loop runs no job on Fusion", said)
         self.assertFalse(any(c.split()[2] == "clone" for c in self.calls("vmrun")), self.calls("vmrun"))
+
+    def test_the_repository_is_a_setting(self):
+        default = self.run_script("arm", "--status")
+        self.assertEqual(default.returncode, 0, default.stderr)
+        self.assertIn("the repository: MojoKata/HudKata", default.stdout)
+        self.assertIn("api repos/MojoKata/HudKata/actions/variables/HUDKATA_MAC_RUNNER --jq .value",
+                      self.calls("gh"))
+        os.remove(self.log)
+        other = self.run_script("intel", "--status", repo="Example/other.repo")
+        self.assertEqual(other.returncode, 0, other.stderr)
+        self.assertIn("the repository: Example/other.repo", other.stdout)
+        self.assertEqual(self.calls("gh"), [
+            "api repos/Example/other.repo/actions/variables/HUDKATA_MAC_RUNNER_INTEL --jq .value"])
+
+    def test_probe_gives_the_vm_and_the_record_the_repository(self):
+        self.golden_ready()
+        with open(os.path.join(self.state, "repo"), "w") as f:
+            f.write("Example/other\n")
+        probe = self.run_script("intel", "--probe", repo="Example/other")
+        self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
+        self.assertIn("ok    gh: an admin of Example/other", probe.stdout)
+        self.assertIn("api repos/Example/other --jq .permissions.admin", self.calls("gh"))
+        self.assertIn("REPO='Example/other'", read(os.path.join(self.stub_dir, "ssh-stdin-1")))
+        self.assertEqual(read(os.path.join(self.state, "repo")), "Example/other\n")
+
+    def test_a_repository_not_owner_slash_name_is_refused(self):
+        for bad in ("HudKata", "a/b/c", "/HudKata", "MojoKata/", "Mojo Kata/HudKata", "a/b|c",
+                    "a/b&c"):
+            out = self.run_script("arm", "--status", repo=bad)
+            self.assertEqual(out.returncode, 1, bad)
+            self.assertIn(f"MAC_RUNNER_REPO: a repository as OWNER/NAME, not '{bad}'", out.stderr)
+        self.assertEqual(self.calls("gh"), [])
+
+    def test_a_mac_serves_one_repository_until_removed(self):
+        # set up before the record: MojoKata/HudKata's
+        self.golden_ready()
+        for action in ("--status", "--stop", "--remove", "--probe"):
+            out = self.run_script("intel", action, repo="Example/other")
+            self.assertEqual(out.returncode, 1, action)
+            self.assertIn("this Mac's runner serves MojoKata/HudKata, not Example/other: run it with "
+                          "MAC_RUNNER_REPO=MojoKata/HudKata", out.stdout + out.stderr)
+        self.assertFalse(any(" -X " in c or c.startswith("variable ") for c in self.calls("gh")),
+                         self.calls("gh"))
+        self.assertTrue(os.path.exists(self.golden))
+        # recorded: that one's, and the default refused
+        with open(os.path.join(self.state, "repo"), "w") as f:
+            f.write("Example/other\n")
+        out = self.run_script("intel", "--status")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("serves Example/other, not MojoKata/HudKata", out.stderr)
+        self.assertEqual(self.run_script("intel", "--status", repo="Example/other").returncode, 0)
 
 
 if __name__ == "__main__":

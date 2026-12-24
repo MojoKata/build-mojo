@@ -1,11 +1,12 @@
 #!/bin/sh
-# mac-runner.sh [--status | --stop | --remove [--force] | --probe]: CI's Apple silicon Mac jobs
-# (`unit` and `macos` on macos-26) on a Mac of your own, each in a fresh macOS 26 virtual machine made
-# for it and deleted after it, when GitHub's own Apple silicon runners are short (DEVELOP.md, "A Mac
-# of your own as CI's Mac runner"). Run it in Terminal on an Apple silicon Mac on macOS 26, logged in
-# (Tart needs the login session and its keychain), with gh logged in as an admin of the repository.
-# It needs nothing else: macOS's own curl, shasum, ssh and jq, and your password for sudo once (step
-# 2). On an Intel Mac it runs the VMs with VMware Fusion instead, but no job yet (Intel, below).
+# mac-runner.sh [--status | --stop | --remove [--force] | --probe]: a repository's Apple silicon Mac
+# CI jobs (MojoKata/HudKata's `unit` and `macos` on macos-26) on a Mac of your own, each in a fresh
+# macOS 26 virtual machine made for it and deleted after it, when GitHub's own Apple silicon runners
+# are short (README.md). Run it in Terminal on an Apple silicon Mac on macOS 26, logged in (Tart
+# needs the login session and its keychain), with gh logged in as an admin of the repository it
+# serves (the repository, below). It needs nothing else: macOS's own curl, shasum, ssh and jq, and
+# your password for sudo once (step 2). On an Intel Mac it runs the VMs with VMware Fusion instead,
+# but no job yet (Intel, below).
 #
 #     mac-runner.sh            set it up, or again after a change: each step below checks first
 #     mac-runner.sh --status   the golden VM, the loop, its clone and runner, and the switch
@@ -26,6 +27,15 @@
 # Each job runs in a clone of one prepared VM, the golden VM, made for that job and deleted after it:
 # nothing a job does reaches a later one, as the guard (below), the grants and all the rest come
 # from the golden VM each time, and no job runs in that.
+#
+# The repository: MAC_RUNNER_REPO, as OWNER/NAME (MojoKata/HudKata by default), is the one the
+# clones' runners register with and gh must be an admin of, whose variables the script sets (the
+# switch, HUDKATA_MAC_RUNNER or HUDKATA_MAC_RUNNER_INTEL, and HUDKATA_MAC_TRUSTED, by those names
+# whatever the repository) and whose jobs alone the guard lets run; its ci.yml reads them as
+# MojoKata/HudKata's does. A Mac serves one repository at a time: setting it up and --probe record it
+# (~/.hudkata-mac-runner/repo; a Mac set up before the record served MojoKata/HudKata), and the loop
+# and the watchdog get it from their LaunchAgents. A run naming another stops, saying which it
+# serves, so its switch, runners and guard aren't left behind: --remove first, then the other.
 #
 # Setting it up:
 #   1. Tart (Cirrus Labs, now OpenAI; Apple's Virtualization framework), the version below: the one
@@ -85,9 +95,10 @@
 #      (and on waking), the copy of this script deletes the repository's variable HUDKATA_MAC_RUNNER
 #      while the loop isn't running or hasn't seen its runner online on GitHub in 10 minutes, so the
 #      jobs go to GitHub's Macs rather than wait a day for it, and sets it to `self-hosted` again once
-#      both are, which sends the Apple silicon Mac jobs to the clones (.github/workflows/ci.yml); its
-#      log is ~/.hudkata-mac-runner/watchdog.log. --stop and --remove stop it first; it can't run
-#      while the Mac sleeps, so a job started then waits for the Mac to wake.
+#      both are, which sends the Apple silicon Mac jobs to the clones (the repository's
+#      .github/workflows/ci.yml); its log is ~/.hudkata-mac-runner/watchdog.log. --stop and --remove
+#      stop it first; it can't run while the Mac sleeps, so a job started then waits for the Mac to
+#      wake.
 #
 # The network: each clone, and the golden VM while it's set up, runs on Softnet, a packet filter
 # between the VM and the Mac's network that, by default, lets the VM send only to globally routable
@@ -100,12 +111,13 @@
 # grade NAT, and Tailscale's addresses), multicast (224/4) or any of the Mac's own addresses; the
 # Mac's SSH into it stays open. Softnet passes no IPv6 at all.
 #
-# The guard: the runner runs a job only from ci.yml's `unit` and `macos` jobs of $REPO, on a push to
-# master, a run by hand by one of the trusted logins below, or a pull request by the repository's
-# owner (author association OWNER) or by a trusted login from a trusted login's repository (the
-# owner's pull requests come from the fork donclaudio777/HudKata, his agent's); any other fails at
-# its start. It lives in the golden VM, so neither a pull request nor a job can change it. The same
-# list goes to the repository's variable HUDKATA_MAC_TRUSTED, by which ci.yml chooses the runner.
+# The guard: the runner runs a job only from ci.yml's `unit` and `macos` jobs of the repository, on
+# a push to master, a run by hand by one of the trusted logins below, or a pull request by the
+# repository's owner (author association OWNER) or by a trusted login from a trusted login's
+# repository (the owner's pull requests to MojoKata/HudKata come from the fork donclaudio777/HudKata,
+# his agent's); any other fails at its start. It lives in the golden VM, so neither a pull request
+# nor a job can change it. The same list goes to the repository's variable HUDKATA_MAC_TRUSTED, by
+# which ci.yml chooses the runner.
 #
 # Intel: the script picks the tool by the Mac's chip (sysctl hw.optional.arm64, which Rosetta
 # doesn't hide): Tart on Apple silicon, as above, and VMware Fusion on an Intel Mac, as Apple's
@@ -122,7 +134,7 @@
 #      (createinstallmedia, which sudo asks your password for), a disk of $HUDKATA_VM_DISK GB (set as
 #      it's made: the disk of a VM with clones linked to it can't grow) and a .vmx of the VM's size,
 #      in ~/.hudkata-mac-runner/fusion. It starts in a window of Fusion's, where you do once by hand
-#      what Cirrus Labs' image templates did for Tart, which the script prints (and DEVELOP.md says):
+#      what Cirrus Labs' image templates did for Tart, which the script prints (and README.md says):
 #      SIP off at the installer (csrutil disable), macOS installed, the account admin with the
 #      password admin, Remote Login on and VMware Tools; it waits up to 3 hours for the VM's SSH.
 #   4. The VM's IP from VMware Tools in it (`vmrun getGuestIPAddress`), and the golden VM started
@@ -134,13 +146,15 @@
 # Fusion has no Softnet: its clones are on Fusion's NAT, NOT isolated from the Mac's local network or
 # its own services. Until a packet filter stands in for Softnet, setting it up stops once the golden
 # VM is ready, the loop doesn't start, and --probe and --status say so; the guard would still refuse
-# any job not of $REPO's trusted logins.
+# any job not of the repository's trusted logins.
 #
 # A failed download stops it, naming the host that refused it.
 set -eu
 
 # --- what it pins and makes ---------------------------------------------------------------------
-REPO=MojoKata/HudKata
+# The repository it serves (the repository, above), and the one a Mac set up before the record served
+REPO=${MAC_RUNNER_REPO:-MojoKata/HudKata}
+REPO_BEFORE=MojoKata/HudKata
 TART_VERSION=2.43.0
 TART_URL=https://github.com/openai/tart/releases/download/$TART_VERSION/tart.tar.gz
 TART_SHA256=5816bc7d7c292bea1255a0f6a394d3765b07fe776ed899cf8e8de4459a2c1411
@@ -153,7 +167,7 @@ SOFTNET_DIR=/usr/local/libexec/hudkata-softnet-$SOFTNET_VERSION
 SOFTNET=$SOFTNET_DIR/softnet
 # ghcr.io/cirruslabs/macos-tahoe-base:latest as it was on Dec 22, 2026 (built Dec 5)
 IMAGE=ghcr.io/cirruslabs/macos-tahoe-base@sha256:f747a1980f560701c3f91ea5559371df4d12d2ff78a4b0bf34ba2d48135bb51a
-# The runner's version as installed: it updates itself from GitHub past this (DEVELOP.md); its
+# The runner's version as installed: it updates itself from GitHub past this (README.md); its
 # Apple silicon (arm64) and Intel (x64) releases
 RUNNER_VERSION=2.339.1
 RUNNER_SHA256_arm64=7858ee3f0b31047857e4d2a5ab1858ac57dc585152033cc3c806434376826962
@@ -248,6 +262,11 @@ log() { say "$(date '+%F %T'): $*"; }
 case $TRUSTED in
     *[!a-z0-9\ -]* | '' | ' ') die "HUDKATA_MAC_TRUSTED: GitHub logins, space separated, not '$TRUSTED'" ;;
 esac
+case $REPO in
+    */*/* | *[!A-Za-z0-9._/-]*) die "MAC_RUNNER_REPO: a repository as OWNER/NAME, not '$REPO'" ;;
+    ?*/?*) ;;
+    *) die "MAC_RUNNER_REPO: a repository as OWNER/NAME, not '$REPO'" ;;
+esac
 case $IDLE$JOB_LIMIT in
     *[!0-9]*) die "HUDKATA_JIT_IDLE, HUDKATA_JOB_LIMIT: minutes, not '$IDLE' and '$JOB_LIMIT'" ;;
 esac
@@ -310,7 +329,7 @@ gh_ok() {
 
 # VMware Fusion (Intel, above), installed by you: the script doesn't install it
 fusion_ok() {
-    [ -x "$VMRUN" ] && [ -x "$VDISK" ] ||
+    { [ -x "$VMRUN" ] && [ -x "$VDISK" ]; } ||
         die "VMware Fusion isn't at $FUSION_APP (no $VMRUN): it's free from Broadcom (https://www.vmware.com/products/desktop-hypervisor/workstation-and-fusion, a Broadcom account's downloads); install it, open it once, then again (HUDKATA_FUSION_APP names another place)"
 }
 fusion_version() { defaults read "$FUSION_APP/Contents/Info" CFBundleShortVersionString 2>/dev/null || echo "version unknown"; }
@@ -491,6 +510,8 @@ READY=$STATE/ready
 # On Fusion, BY_HAND records that what you do once in the golden VM's window (step 3) is done, as
 # its SSH took the image's password.
 BY_HAND=$STATE/by-hand
+# The repository it serves (the repository, above), recorded as setup or --probe claims the VM
+SERVES=$STATE/repo
 ours() { [ -f "$OWNED" ] && [ "$(cat "$OWNED")" = "$VM" ]; }
 by_hand_done() { [ "$(cat "$BY_HAND" 2>/dev/null)" = "$VM" ]; }
 golden_made() { ours && [ "$(cat "$GOLDEN" 2>/dev/null)" = "$VM" ]; }
@@ -510,16 +531,30 @@ same_vm() {
         die "this script's VM is $(cat "$OWNED"), not $VM: run it with HUDKATA_VM=$(cat "$OWNED")"
     fi
 }
+# The repository this Mac's runner serves: the record, else (set up before it) REPO_BEFORE, else none
+served() {
+    if [ -f "$SERVES" ]; then cat "$SERVES"; elif [ -f "$OWNED" ]; then echo "$REPO_BEFORE"; fi
+}
+same_repo() {
+    s=$(served)
+    if [ -n "$s" ] && [ "$s" != "$REPO" ]; then
+        die "this Mac's runner serves $s, not $REPO: run it with MAC_RUNNER_REPO=$s (its --remove first, to serve $REPO)"
+    fi
+}
 claim() {
     same_vm
-    vm_exists "$VM" && ! ours || return 0
-    # made by this script before it kept the record: its LaunchAgent runs it, and its key reached it
-    if [ -f "$KEY" ] && [ -f "$STATE/known_hosts" ] && [ -f "$AGENT_PLIST" ] &&
-        grep -qF "<string>$VM</string>" "$AGENT_PLIST"; then
-        echo "$VM" > "$OWNED"
-        return
+    same_repo
+    if vm_exists "$VM" && ! ours; then
+        # made by this script before it kept the record: its LaunchAgent runs it, and its key reached it
+        if [ -f "$KEY" ] && [ -f "$STATE/known_hosts" ] && [ -f "$AGENT_PLIST" ] &&
+            grep -qF "<string>$VM</string>" "$AGENT_PLIST"; then
+            echo "$VM" > "$OWNED"
+        else
+            die "a VM $VM is there that this script didn't make, which it won't configure: set HUDKATA_VM to another name"
+        fi
     fi
-    die "a VM $VM is there that this script didn't make, which it won't configure: set HUDKATA_VM to another name"
+    mkdir -p "$STATE"
+    echo "$REPO" > "$SERVES"
 }
 
 # The switch's value, or nothing
@@ -791,6 +826,7 @@ agent_plist() {
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key><string>$(xml "$PATH")</string>
+        <key>MAC_RUNNER_REPO</key><string>$REPO</string>
         <key>HUDKATA_VM</key><string>$VM</string>
         <key>HUDKATA_MAC_TRUSTED</key><string>$TRUSTED</string>
         <key>HUDKATA_VM_AWAKE</key><string>$(xml "$AWAKE")</string>
@@ -961,7 +997,7 @@ fi
 # takes the first value it reads of each, and this file comes before macOS's own in
 # sshd_config.d; it starts per connection, so the next one reads it.
 conf=/etc/ssh/sshd_config.d/000-hudkata.conf
-printf '%s\n' "# Written by HudKata's scripts/mac-runner.sh: SSH by key alone" \
+printf '%s\n' "# Written by mac-runner.sh (github.com/MojoKata/mac-gh-builder): SSH by key alone" \
     'PasswordAuthentication no' 'KbdInteractiveAuthentication no' > "$TMP/sshd.conf"
 if ! sudo cmp -s "$TMP/sshd.conf" "$conf"; then
     sudo install -m 644 -o root -g wheel "$TMP/sshd.conf" "$conf"
@@ -1052,10 +1088,10 @@ put .path "$TMP/path"
 # The guard: the job-started hook (docs.github.com, "Running scripts before or after a job")
 sed -e "s|@REPO@|$REPO|g" -e "s|@TRUSTED@|$TRUSTED|g" > "$TMP/guard" <<'HOOK_EOF'
 #!/bin/sh
-# Written by HudKata's scripts/mac-runner.sh: this runner runs only ci.yml's unit and macos jobs of
-# @REPO@, on a push to master, a run by hand by a trusted login, or a pull request by the
-# repository's owner or by a trusted login from a trusted login's repository. A nonzero exit fails
-# the job before it starts.
+# Written by mac-runner.sh (github.com/MojoKata/mac-gh-builder): this runner runs only ci.yml's unit
+# and macos jobs of @REPO@, on a push to master, a run by hand by a trusted login, or a pull request
+# by the repository's owner or by a trusted login from a trusted login's repository. A nonzero exit
+# fails the job before it starts.
 set -eu
 TRUSTED="@TRUSTED@"
 no() { echo "hudkata-guard: $*: this runner takes only @REPO@'s ci.yml unit and macos jobs, from its owner ($TRUSTED)" >&2; exit 1; }
@@ -1093,8 +1129,9 @@ put .env "$TMP/env"
 # waits for nothing, as the host puts none there.
 cat > "$TMP/jit" <<'JIT_EOF'
 #!/bin/bash
-# Written by HudKata's scripts/mac-runner.sh: the runner for one job, by the just-in-time
-# configuration the host puts in ~/.hudkata-jitconfig; ~/.hudkata-jit-done once it has exited
+# Written by mac-runner.sh (github.com/MojoKata/mac-gh-builder): the runner for one job, by the
+# just-in-time configuration the host puts in ~/.hudkata-jitconfig; ~/.hudkata-jit-done once it has
+# exited
 cd "$(dirname "$0")" || exit 1
 f=$HOME/.hudkata-jitconfig
 until [ -s "$f" ]; do sleep 2; done
@@ -1444,6 +1481,7 @@ golden_build() {
 }
 
 setup() {
+    same_repo
     on_this_mac
     if [ "$BACKEND" = tart ]; then
         install_tart
@@ -1575,6 +1613,7 @@ CHECKS_EOF
 probe() {
     PROBING=1
     fails=0
+    same_repo
     on_this_mac no-gh
     if [ "$BACKEND" = fusion ]; then tool="VMware Fusion $(fusion_version), $VMRUN"; else tool="Tart $TART_VERSION"; fi
     report ok "the Mac: $CHIP, macOS $(sw_vers -productVersion), logged in; its VMs by $tool"
@@ -1625,11 +1664,13 @@ probe() {
 }
 
 status() {
+    same_repo
     if [ "$BACKEND" = fusion ]; then
         if [ -x "$VMRUN" ]; then echo "the Mac: Intel; VMware Fusion $(fusion_version): $VMRUN"; else echo "the Mac: Intel; VMware Fusion: not at $FUSION_APP (it's yours to install)"; fi
     else
         echo "the Mac: $CHIP; Tart $TART_VERSION: $TART"
     fi
+    echo "the repository: $REPO"
     if ! vm_exists "$VM"; then
         echo "no golden VM $VM"
     elif ! ours; then
@@ -1664,6 +1705,7 @@ status() {
 
 stop() {
     same_vm
+    same_repo
     hold
     loop_off
     say "the loop is stopped and its clone deleted; mac-runner.sh starts it again"
@@ -1671,6 +1713,7 @@ stop() {
 
 remove() {
     same_vm
+    same_repo
     hold
     # the trusted logins, which the Apple silicon Mac's set up writes, and its alone to delete
     if [ "$BACKEND" = tart ] && gh api "repos/$REPO/actions/variables/$TRUSTED_VAR" >/dev/null 2>&1; then
