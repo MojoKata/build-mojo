@@ -43,10 +43,11 @@
 # are registered there, in its runner group build-mojo, which setting it up makes (or finds) for
 # selected repositories alone, every projects file's (whichever Macs it lists), public ones allowed
 # (HudKata is public: safe here, as the routing and the guard admit no job but a trusted login's),
-# and keeps in step with the projects files. GitHub's Free plan allows no group but the organization's
-# Default one: when GitHub says the organization is on it (its plan, where the token sees it), or
-# refuses the group with a 403 or 422 naming the plan (that alone, not any other failure, which
-# stops it), the runners go in the Default group instead (found by GitHub's default: true), made to
+# and keeps in step with the projects files (on GitHub's Free plan too: MojoKata's group was made
+# there). Only when GitHub refuses a group of the script's own (a plan or policy that doesn't allow
+# one), by a 403 or 422 naming the plan (that alone, not any other failure, which stops it), do the
+# runners go in the organization's Default group instead; the plan GitHub says the organization is
+# on doesn't decide it, as the group is always tried first. The Default group is found by GitHub's default: true, and made to
 # allow public repositories (when GitHub refuses that too, it stops, saying what to check in the
 # organization's Settings > Actions > Runner groups > Default). With the Default group, every
 # repository in the organization can target the runners' labels, so the guard in the VM is the only
@@ -54,7 +55,7 @@
 # its job-started hook before any of its steps run, which costs that job's clone and nothing more
 # (--probe checks, in a clone, that it refuses a repository that isn't a project's). Setting it up,
 # --status and --probe say which group it is (~/.build-mojo/mac/group), and it tries its own group
-# first each time, so a plan that allows it moves the runners there. gh signs in with a fine-grained token for the
+# first each time, so once GitHub allows it the runners move there. gh signs in with a fine-grained token for the
 # organization whose only permission is the organization's "Self-hosted runners: Read and write"
 # (mac/README.md, "The token"), in a gh config folder of build-mojo's own, ~/.build-mojo/gh, which
 # every gh call of the script's uses, whatever GH_CONFIG_DIR says, and the loop too: the token in its
@@ -78,6 +79,23 @@
 # routing action's: it reads master's files at each run, so a Mac is taken out of service at once by
 # a commit to build-mojo that takes it out of `macs`, and while a Mac is down (asleep, stopped) the
 # jobs routed to it wait (GitHub fails them after a day). There's no switch.
+#
+# The job needs: the golden VM has what the projects' jobs need, so the fastest build loads the Mac
+# least and no job downloads its toolchain each time. Each project that lists this Mac says it in
+# its own repository, .build-mojo/project.json at its branch (its projects file's `branch`), read
+# through GitHub's API by gh's login (a 404: it needs nothing): rust.toolchain-file, the path of its
+# rust-toolchain.toml, and cargo-install, crates as CRATE@VERSION (README.md, "Job needs"). It's
+# checked strictly (no other key, every entry of its shape), and one that isn't stops the setting
+# up, naming the project and the file, before anything changes. It grants no trust, which is the
+# projects files' alone. Step 5 copies each toolchain file into a folder of its own in the VM, where
+# `rustup toolchain install` reads it itself (its channel, components and profile), then builds each
+# crate with that toolchain (cargo install --locked CRATE --version VERSION) as a user of the VM's
+# own without sudo or admin (its build scripts can't change the golden VM), and copies only the
+# binaries into ~/.cargo/bin, on the jobs' PATH, refusing one that shadows a command already there. It's recorded (~/.build-mojo/mac/needs: each project's needs file and toolchain
+# file by their SHA-256), and given again only when that changes, or to a golden VM made anew: else
+# nothing new is installed. --status and --probe read them again and say when they differ from what
+# the golden VM has, which mac/runner.sh then gives it; meanwhile those jobs still work, installing
+# what they need themselves (rustup reads their rust-toolchain.toml), only slower.
 #
 # Two runners at once: BUILD_MOJO_RUNNER_COUNT, 1 (the default) or 2, is how many clones the loop
 # keeps at once, each with its own just-in-time runner, so two jobs run at once (two runners online
@@ -118,9 +136,10 @@
 #      sudo for admin, FileVault off, sleep and the screen lock off, the command line tools (from
 #      Apple's software update, as Homebrew's installer gets them), and python.org's Python, its
 #      installer checked by its SHA-256, if there's no Python of 3.11 or later; the disk grown to the
-#      VM's size; rustup, its release checked by its SHA-256 (a job
-#      installs the toolchain rust-toolchain.toml names); GitHub's runner (actions/runner), its
-#      release checked by its SHA-256, with no runner registered (each clone gets its own, step 7);
+#      VM's size; rustup, its release checked by its SHA-256, and what the projects' jobs need (the
+#      job needs, above) when it doesn't have that yet; GitHub's runner (actions/runner), its
+#      release checked by its SHA-256, with no runner registered (each clone gets its own, step 7),
+#      its .env giving the jobs the PATH of the provisioning, ~/.cargo/bin first;
 #      a LaunchAgent in admin's GUI session that, at login, waits for a just-in-time configuration
 #      and starts the runner with it, for one job; a job-started hook (the guard, below); and the
 #      grants the end-to-end tests need, written to the system's and admin's TCC databases as Cirrus
@@ -294,6 +313,11 @@ RUNNER_SHA256_x64=f959dbe3ace5e5a606cddbdd3ea71f0fedaffcb9b65e1d1e12732a4282287c
 RUSTUP_VERSION=1.29.4
 RUSTUP_SHA256_arm64=217d1f3386b158fa54c14e234bf59b060abfb955d511e2603e94ace0467796f8
 RUSTUP_SHA256_x64=f97e49b1b02ec47930267463c8f1167971e1cef8b664ef98eabb891cdd420d40
+# The golden VM's user for the projects' crates, without sudo (the job needs, above): its name, its
+# home, and the system's folders its builds see (the C compiler and linker, in /usr/bin)
+BUILD_USER=_buildmojo
+BUILD_HOME=/private/var/build-mojo-build
+BUILD_PATH=/usr/bin:/bin:/usr/sbin:/sbin
 # python.org's macOS installer (universal2), for a VM with no Python of 3.11 or later (step 5)
 PYTHON_VERSION=3.14.11
 PYTHON_SHA256=ce89b7aaf6567e80fb08ff2e99626c5779ebf40cba81bcae477060a4b7eefbf9
@@ -1574,20 +1598,178 @@ projects_record() {
     mv "$SET_UP.new" "$SET_UP"
 }
 
+# --- what the projects' jobs need (the job needs, above) -----------------------------------------
+# Each project's own NEEDS_FILE, in its repository at its branch (its projects file's repo and
+# branch); NEEDS_RECORD, what the golden VM was given, a line for each project that lists this Mac:
+# "NAME none" (it has no needs file), else "NAME PATH SHA-256" for its needs file and for its
+# toolchain file, by their contents. NEEDS_DIR is where needs_get read them, once it has.
+NEEDS_FILE=.build-mojo/project.json
+NEEDS_RECORD=$STATE/needs
+NEEDS_DIR=
+# The needs file's fields, a line each ("toolchain PATH", "cargo CRATE VERSION"), each string checked
+# to be of its shape (so no line holds two); "bad WHY" for a field that isn't, "extra KEY" for a key
+# this script doesn't read. No key is required: {} needs nothing.
+# shellcheck disable=SC2016 # jq's variables
+JQ_NEEDS='
+def safe: type == "string" and length > 0 and length <= 200
+    and (explode | all(.[]; (. >= 48 and . <= 57) or (. >= 65 and . <= 90) or (. >= 97 and . <= 122)
+        or . == 45 or . == 46 or . == 47 or . == 95));
+def crate: type == "string"
+    and test("^[A-Za-z][A-Za-z0-9_-]{0,63}@[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z.-]+)?([+][0-9A-Za-z.-]+)?$");
+if type != "object" then "bad not a JSON object" else
+    (keys[] | select(. != "rust" and . != "cargo-install") | "extra \(if safe then . else "?" end)"),
+    (if has("rust") | not then empty
+     elif (.rust | type) != "object" then "bad rust: not an object"
+     else (.rust | keys[] | select(. != "toolchain-file") | "extra rust.\(if safe then . else "?" end)"),
+         (if (.rust["toolchain-file"] | safe) then "toolchain \(.rust["toolchain-file"])"
+          else "bad rust.toolchain-file: not a path of letters, digits and ._/-" end)
+     end),
+    (if has("cargo-install") | not then empty
+     elif (.["cargo-install"] | type) != "array" then "bad cargo-install: not a list"
+     else .["cargo-install"][] | if crate then "cargo \(sub("@"; " "))"
+         else "bad cargo-install: \(tojson | .[0:80]) is not CRATE@VERSION, as cargo-llvm-cov@0.9.4" end
+     end)
+end'
+
+# needs_read FILE: its needs, NEED_TOOLCHAIN (the toolchain file's path in the project's repository,
+# or nothing) and NEED_CARGO ("CRATE VERSION" lines), or a failure, WHY saying why
+needs_read() {
+    NEED_TOOLCHAIN='' NEED_CARGO=''
+    if ! lines=$(jq -r "$JQ_NEEDS" "$1" 2>/dev/null); then WHY="not JSON"; return 1; fi
+    bad=
+    while IFS=' ' read -r tag v; do
+        case $tag in
+            toolchain) NEED_TOOLCHAIN=$v ;;
+            cargo)
+                case " $(printf '%s' "$NEED_CARGO" | cut -d' ' -f1 | tr '\n' ' ') " in
+                    *" ${v%% *} "*) bad="${bad:+$bad; }cargo-install: ${v%% *} more than once" ;;
+                    *) NEED_CARGO="$NEED_CARGO$v
+" ;;
+                esac ;;
+            extra) bad="${bad:+$bad; }$v: a key this script doesn't read (only rust, its toolchain-file, and cargo-install)" ;;
+            bad) bad="${bad:+$bad; }$v" ;;
+            '') ;;
+            *) bad="${bad:+$bad; }a key jq couldn't read" ;;
+        esac
+    done <<EOF
+$lines
+EOF
+    # a file of the repository's, named as rustup reads it, so its copy in the VM is read the same
+    case $NEED_TOOLCHAIN in
+        '') ;;
+        /* | -* | ./* | *..* | *//* | */./*) bad="${bad:+$bad; }rust.toolchain-file: a path in the project's repository to its rust-toolchain.toml (or rust-toolchain), not '$NEED_TOOLCHAIN'" ;;
+        rust-toolchain.toml | rust-toolchain | */rust-toolchain.toml | */rust-toolchain) ;;
+        *) bad="${bad:+$bad; }rust.toolchain-file: a path in the project's repository to its rust-toolchain.toml (or rust-toolchain), not '$NEED_TOOLCHAIN'" ;;
+    esac
+    if [ -n "$NEED_CARGO" ] && [ -z "$NEED_TOOLCHAIN" ]; then
+        bad="${bad:+$bad; }cargo-install needs rust.toolchain-file, the toolchain its crates are built with"
+    fi
+    if [ -n "$bad" ]; then WHY=$bad; return 1; fi
+}
+
+# needs_one REPO PATH BRANCH FILE: REPO's PATH at BRANCH, through GitHub's API, to FILE; else a
+# failure, GOT none for a 404 (no such file there), else gh's error
+needs_one() {
+    if gh api -H 'Accept: application/vnd.github.raw+json' "repos/$1/contents/$2?ref=$3" > "$4" 2> "$4.err"; then
+        rm -f "$4.err"
+        return 0
+    fi
+    if grep -q 'HTTP 404' "$4.err"; then GOT=none; else GOT=$(head -n 1 "$4.err"); fi
+    rm -f "$4" "$4.err"
+    return 1
+}
+
+# needs_get DIR: the needs of the checkout's projects that list this Mac, each read from its
+# repository at its branch, into DIR as the golden VM gets them (NAME.json, its needs file; NAME/,
+# its toolchain file and cargo-install, its crates as "CRATE VERSION" lines), and DIR/record, as
+# NEEDS_RECORD would have them; else a failure, NEEDS_PROBLEM saying why: GitHub not answering, or
+# a needs file this script can't use
+needs_get() {
+    NEEDS_PROBLEM=
+    rm -rf "${1:?}"
+    mkdir -p "$1"
+    : > "$1/record"
+    for f in "$PROJECTS"/*.json; do
+        [ -f "$f" ] || continue
+        rb=$(jq -r --arg m "$MAC_NAME" 'select(.macs | index($m)) | "\(.repo) \(.branch)"' "$f")
+        [ -n "$rb" ] || continue
+        n=${f##*/}
+        n=${n%.json}
+        repo=${rb% *} branch=${rb#* }
+        at="$repo's $NEEDS_FILE, at its $branch (the project $n's job needs)"
+        if ! needs_one "$repo" "$NEEDS_FILE" "$branch" "$1/$n.json"; then
+            if [ "$GOT" = none ]; then echo "$n none" >> "$1/record"; continue; fi
+            NEEDS_PROBLEM="GitHub didn't give $at: $GOT"
+            return 1
+        fi
+        if ! needs_read "$1/$n.json"; then
+            NEEDS_PROBLEM="$at isn't one this script can use: $WHY (README.md, \"Job needs\")"
+            return 1
+        fi
+        echo "$n $NEEDS_FILE $(shasum -a 256 < "$1/$n.json" | cut -d' ' -f1)" >> "$1/record"
+        [ -n "$NEED_TOOLCHAIN" ] || continue
+        mkdir -p "$1/$n"
+        tc=$1/$n/${NEED_TOOLCHAIN##*/}
+        if ! needs_one "$repo" "$NEED_TOOLCHAIN" "$branch" "$tc"; then
+            if [ "$GOT" = none ]; then
+                NEEDS_PROBLEM="$at names the toolchain file $NEED_TOOLCHAIN (rust.toolchain-file), which isn't in $repo at its $branch"
+            else
+                NEEDS_PROBLEM="GitHub didn't give $repo's $NEED_TOOLCHAIN, at its $branch (the project $n's toolchain file): $GOT"
+            fi
+            return 1
+        fi
+        echo "$n $NEED_TOOLCHAIN $(shasum -a 256 < "$tc" | cut -d' ' -f1)" >> "$1/record"
+        if [ -n "$NEED_CARGO" ]; then printf '%s' "$NEED_CARGO" > "$1/$n/cargo-install"; fi
+    done
+}
+# needs_baked DIR: whether the needs needs_get read into DIR are what the golden VM was given
+needs_baked() { [ -f "$NEEDS_RECORD" ] && cmp -s "$1/record" "$NEEDS_RECORD"; }
+# needs_differ DIR: the projects whose needs in DIR differ from what the golden VM was given, space separated
+needs_differ() {
+    # shellcheck disable=SC2013 # the projects' names, a word each
+    for n in $(cut -d' ' -f1 "$1/record" "$NEEDS_RECORD" 2>/dev/null | sort -u); do
+        [ "$(grep "^$n " "$1/record")" = "$(grep "^$n " "$NEEDS_RECORD" 2>/dev/null)" ] || echo "$n"
+    done | tr '\n' ' ' | sed 's/ $//'
+}
+# needs_said DIR: the needs in DIR, for what the script says: "hudkata: rust-toolchain.toml,
+# cargo-llvm-cov 0.9.4", each project's, or none
+needs_said() {
+    ns=
+    # shellcheck disable=SC2013 # the projects' names, a word each
+    for n in $(cut -d' ' -f1 "$1/record" | sort -u); do
+        w=$(awk -v n="$n" -v f="$NEEDS_FILE" '$1 == n && $2 != "none" && $2 != f { print $2 }' "$1/record")
+        if [ -f "$1/$n/cargo-install" ]; then w="$w$(printf ', %s' "$(tr '\n' ',' < "$1/$n/cargo-install" | sed 's/,$//; s/,/, /g')")"; fi
+        ns="${ns:+$ns; }$n: ${w:-nothing}"
+    done
+    echo "${ns:-none}"
+}
+# What --status and --probe say when the needs in DIR aren't what the golden VM has
+needs_stale() {
+    if [ -f "$NEEDS_RECORD" ]; then
+        echo "what the projects' jobs need ($NEEDS_FILE in each one's repository) differs from what the golden VM has ($(needs_differ "$1")): mac/runner.sh gives it them; meanwhile those jobs install what they need themselves, which is slower"
+    else
+        echo "the golden VM has no record of what the projects' jobs need ($NEEDS_FILE in each one's repository; set up before the script read them): mac/runner.sh gives it them; meanwhile those jobs install what they need themselves, which is slower"
+    fi
+}
+# The needs needs_get read recorded as the golden VM's, once it has them
+needs_record() {
+    if [ -n "$NEEDS_DIR" ]; then cp "$NEEDS_DIR/record" "$NEEDS_RECORD"; fi
+}
+
 # --- the organization's runner group and runners (the organization, above) ----------------------
 # Where the runners are, for GitHub's API: the organization's
 RUNNERS_AT=orgs/$ORG/actions
 # The group the runners are in, as setting it up last found it (GROUP_RECORD): build-mojo, the
 # script's own for the projects' repositories alone, or default, the organization's Default group,
-# where GitHub's Free plan, which allows no other, leaves them; build-mojo before it's set up
+# where they go only when GitHub won't have the script's own; build-mojo before it's set up
 GROUP_RECORD=$STATE/group
 group_kind() { if [ "$(cat "$GROUP_RECORD" 2>/dev/null)" = default ]; then echo default; else echo build-mojo; fi; }
 # What the Default group means, said by setting it up, --status, the header and mac/README.md
-DEFAULT_ONLY="with the Default group, every repository in $ORG can target the runners' labels, so the guard in the VM is the only barrier: a job from a repository that isn't a project's, or from an untrusted login, is refused by its job-started hook before any of its steps run, which costs that job's clone and nothing more (on GitHub's Team plan, setting it up makes the group $GROUP_NAME, for the projects' repositories alone, in its place)"
+DEFAULT_ONLY="with the Default group, every repository in $ORG can target the runners' labels, so the guard in the VM is the only barrier: a job from a repository that isn't a project's, or from an untrusted login, is refused by its job-started hook before any of its steps run, which costs that job's clone and nothing more (once GitHub allows a group of the script's own, setting it up makes $GROUP_NAME, for the projects' repositories alone, in its place)"
 # The group, for what the script says: "its runner group build-mojo", or the Default one's
 group_said() {
     if [ "$(group_kind)" = default ]; then
-        echo "its Default runner group (GitHub's Free plan: every repository in $ORG can target the runners' labels, and the guard in the VM is the only barrier)"
+        echo "its Default runner group (GitHub allowed no group of the script's own: every repository in $ORG can target the runners' labels, and the guard in the VM is the only barrier)"
     else
         echo "its runner group $GROUP_NAME"
     fi
@@ -1639,40 +1821,38 @@ group_repos() {
 # repositories alone, every projects file's (whichever Macs it lists: each Mac's runners take only
 # the jobs for its labels, and its guard only its projects'), public ones allowed, as a public
 # project's are (HudKata's), which is safe here as no job but a trusted login's gets past the routing
-# and the guard. When GitHub refuses that group for the organization's plan (its Free plan allows
-# only the Default group), and only then, the Default group in its place (default_group). GROUP_ID,
+# and the guard. When GitHub refuses that group for the organization's plan (a plan or policy that
+# allows no group but the Default one), and only then, the Default group in its place
+# (default_group). GROUP_ID,
 # its ID; GROUP_RECORD, which.
 group_sync() {
     projects_repo_ids
     g=$(group_get build-mojo) || die "gh can't list $ORG's runner groups (above): $TOKEN_HOW"
     if [ -z "$g" ]; then
+        # tried whatever plan GitHub says the organization is on (its Free plan allowed it for MojoKata)
         free=
-        if [ "$(gh api "orgs/$ORG" --jq '.plan.name // ""' 2>/dev/null)" = free ]; then
-            free="GitHub says $ORG is on its Free plan, which allows no runner group but the Default one"
+        set --
+        for id in $WANT; do set -- "$@" -F "selected_repository_ids[]=$id"; done
+        if ! out=$(gh api -X POST "orgs/$ORG/actions/runner-groups" -f name="$GROUP_NAME" -f visibility=selected \
+            -F allows_public_repositories=true "$@" \
+            --jq '"\(.id) \(.visibility) \(.allows_public_repositories) \(.name)"' 2>&1); then
+            out=$(printf '%s' "$out" | tr '\n' ' ' | sed 's/ *$//')
+            # a refusal for the plan, precisely: GitHub's 403 or 422 naming the plan, not the
+            # token's permission (which is the token's to fix) nor any other failure
+            low=$(printf '%s' "$out" | tr '[:upper:]' '[:lower:]')
+            case $low in
+                *"http 403"* | *"http 422"*) ;;
+                *) die "GitHub didn't make the runner group $GROUP_NAME in $ORG ($out): $TOKEN_HOW" ;;
+            esac
+            case $low in
+                *"not accessible by"* | *"must have admin"* | *"permission"*)
+                    die "GitHub didn't make the runner group $GROUP_NAME in $ORG ($out): $TOKEN_HOW" ;;
+                *plan* | *upgrade*) free="GitHub refused the runner group $GROUP_NAME for $ORG's plan ($out)" ;;
+                *) die "GitHub didn't make the runner group $GROUP_NAME in $ORG ($out): that isn't a refusal for the organization's plan, so the script doesn't fall back to its Default group" ;;
+            esac
         else
-            set --
-            for id in $WANT; do set -- "$@" -F "selected_repository_ids[]=$id"; done
-            if ! out=$(gh api -X POST "orgs/$ORG/actions/runner-groups" -f name="$GROUP_NAME" -f visibility=selected \
-                -F allows_public_repositories=true "$@" \
-                --jq '"\(.id) \(.visibility) \(.allows_public_repositories) \(.name)"' 2>&1); then
-                out=$(printf '%s' "$out" | tr '\n' ' ' | sed 's/ *$//')
-                # a refusal for the plan, precisely: GitHub's 403 or 422 naming the plan, not the
-                # token's permission (which is the token's to fix) nor any other failure
-                low=$(printf '%s' "$out" | tr '[:upper:]' '[:lower:]')
-                case $low in
-                    *"http 403"* | *"http 422"*) ;;
-                    *) die "GitHub didn't make the runner group $GROUP_NAME in $ORG ($out): $TOKEN_HOW" ;;
-                esac
-                case $low in
-                    *"not accessible by"* | *"must have admin"* | *"permission"*)
-                        die "GitHub didn't make the runner group $GROUP_NAME in $ORG ($out): $TOKEN_HOW" ;;
-                    *plan* | *upgrade*) free="GitHub refused the runner group $GROUP_NAME for $ORG's plan ($out)" ;;
-                    *) die "GitHub didn't make the runner group $GROUP_NAME in $ORG ($out): that isn't a refusal for the organization's plan, so the script doesn't fall back to its Default group" ;;
-                esac
-            else
-                g=$out
-                say "the runner group $GROUP_NAME, made in $ORG, for the projects' repositories alone"
-            fi
+            g=$out
+            say "the runner group $GROUP_NAME, made in $ORG, for the projects' repositories alone"
         fi
         if [ -n "$free" ]; then
             default_group "$free"
@@ -2493,12 +2673,168 @@ for t in jq git python3; do command -v "$t" >/dev/null || die "no $t in the imag
 python3 -c 'import sys, venv; sys.exit(sys.version_info < (3, 11))' ||
     die "$(command -v python3) is $(python3 --version 2>&1): the packaging needs 3.11 or later"
 
-# rustup, with no toolchain: each job installs the one rust-toolchain.toml names
-if ! command -v rustup >/dev/null; then
+# rustup-init, the pinned release checked by its SHA-256, fetched once for whoever installs rustup
+rustup_init() {
+    [ -x "$TMP/rustup-init" ] && return
     fetch "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/$RUSTUP_TRIPLE/rustup-init" \
         "$TMP/rustup-init" "$RUSTUP_SHA256"
     chmod +x "$TMP/rustup-init"
+}
+
+# rustup, with no toolchain of its own: the projects' are below, and a job whose rust-toolchain.toml
+# names another installs that one itself
+if ! command -v rustup >/dev/null; then
+    rustup_init
     "$TMP/rustup-init" -y --no-modify-path --default-toolchain none --profile minimal >/dev/null
+fi
+
+# The projects' crates are built as BUILD_USER, a user of the VM's own with no sudo and in no admin
+# group, hidden, with no password and no shell (/usr/bin/false: sudo runs its builds directly),
+# made by dscl, which needs nothing but admin's sudo, over SSH, headless (sysadminctl -addUser wants
+# a password and may ask for a secure token's). Its home, BUILD_HOME, holds its own rustup, its own
+# copy of each project's toolchain, and what cargo builds; it can write nothing of admin's (checked)
+# or the system's, so a crate's build scripts change nothing that the jobs or the guard use. Only the binaries it built are copied out, by admin.
+# as_build COMMAND...: COMMAND as the build user, in its home (so no tool of its finds a folder it
+# can't read as its own), with nothing of admin's environment
+as_build() {
+    (cd "$BUILD_HOME" && sudo -u "$BUILD_USER" -H /usr/bin/env -i HOME="$BUILD_HOME" TMPDIR="$BUILD_HOME/tmp" \
+        PATH="$BUILD_HOME/.cargo/bin:$BUILD_PATH" "$@")
+}
+# as_build_can SHELL-COMMAND ARG...: whether the build user can do it (the checks below)
+as_build_can() { c=$1; shift; as_build /bin/sh -c "$c" build-mojo-check "$@" < /dev/null > /dev/null 2>&1; }
+build_user() {
+    [ -z "$BUILT_USER" ] || return 0
+    if ! id "$BUILD_USER" >/dev/null 2>&1; then
+        # a UID and GID free for both, under 500 (hidden, as macOS's own service users are)
+        u=451
+        while dscl . -list /Users UniqueID | awk '{ print $2 }' | grep -qx "$u" ||
+            dscl . -list /Groups PrimaryGroupID | awk '{ print $2 }' | grep -qx "$u"; do
+            u=$((u + 1))
+            [ "$u" -lt 500 ] || die "no UID and GID free from 451 to 499 for the build user $BUILD_USER"
+        done
+        say "the build user $BUILD_USER (UID $u, no sudo, no admin), for the projects' crates"
+        sudo dscl . -create "/Groups/$BUILD_USER"
+        sudo dscl . -create "/Groups/$BUILD_USER" PrimaryGroupID "$u"
+        sudo dscl . -create "/Groups/$BUILD_USER" Password '*'
+        sudo dscl . -create "/Users/$BUILD_USER"
+        sudo dscl . -create "/Users/$BUILD_USER" UniqueID "$u"
+        sudo dscl . -create "/Users/$BUILD_USER" PrimaryGroupID "$u"
+        sudo dscl . -create "/Users/$BUILD_USER" UserShell /usr/bin/false
+        sudo dscl . -create "/Users/$BUILD_USER" NFSHomeDirectory "$BUILD_HOME"
+        sudo dscl . -create "/Users/$BUILD_USER" RealName "build-mojo's crate builds"
+        sudo dscl . -create "/Users/$BUILD_USER" Password '*'
+        sudo dscl . -create "/Users/$BUILD_USER" IsHidden 1
+        changed build-user
+    fi
+    # its home, its own, readable by admin (who copies the binaries out)
+    sudo mkdir -p "$BUILD_HOME"
+    sudo chown "$BUILD_USER:$BUILD_USER" "$BUILD_HOME"
+    sudo chmod 755 "$BUILD_HOME"
+    # never an admin, never with sudo, and writing nothing of admin's
+    ! dseditgroup -o checkmember -m "$BUILD_USER" admin >/dev/null 2>&1 ||
+        die "the build user $BUILD_USER is in the admin group: it mustn't be (sudo dseditgroup -o edit -d $BUILD_USER -t user admin)"
+    ! as_build_can 'sudo -n true' || die "the build user $BUILD_USER has sudo: it mustn't (sudoers)"
+    for w in "$HOME" "$HOME/.cargo" "$HOME/.cargo/bin" "$HOME/.rustup"; do
+        ! as_build_can '[ -w "$1" ]' "$w" || die "the build user $BUILD_USER can write $w, admin's: it mustn't"
+    done
+    as_build mkdir -p "$BUILD_HOME/tmp" "$BUILD_HOME/needs" "$BUILD_HOME/root"
+    # its own rustup, from the same pinned rustup-init
+    if ! as_build_can 'command -v rustup'; then
+        rustup_init
+        as_build /bin/sh -c 'cat > "$1" && chmod 755 "$1"' sh "$BUILD_HOME/rustup-init" < "$TMP/rustup-init"
+        as_build "$BUILD_HOME/rustup-init" -y --no-modify-path --default-toolchain none --profile minimal >/dev/null
+        as_build rm -f "$BUILD_HOME/rustup-init"
+    fi
+    BUILT_USER=1
+}
+BUILT_USER=
+
+# The crates' binaries copied into ~/.cargo/bin, each recorded (CRATES: "BINARY CRATE VERSION"), so
+# a later setting up knows its own copies. shadows BINARY CRATE: the command of that name already on
+# the jobs' PATH (this PATH), other than a copy of the same crate's, or a failure when there's none
+CRATES=$HOME/.build-mojo-crates
+shadows() {
+    s_ifs=$IFS
+    IFS=:
+    for s_dir in $PATH; do
+        IFS=$s_ifs
+        [ -e "$s_dir/$1" ] || continue
+        if [ "$s_dir" = "$HOME/.cargo/bin" ] &&
+            awk -v b="$1" -v c="$2" '$1 == b && $2 == c { f = 1 } END { exit !f }' "$CRATES" 2>/dev/null; then
+            continue
+        fi
+        echo "$s_dir/$1"
+        return 0
+    done
+    IFS=$s_ifs
+    return 1
+}
+
+# What the projects' jobs need (their .build-mojo/project.json, which the host read), when the host
+# says the golden VM doesn't have it yet (NEEDS): for each project, its toolchain file in a folder of
+# its own, where admin's rustup reads it itself (its channel, components and profile) and installs
+# that toolchain for the jobs, kept at the pinned rustup (--no-self-update); then each crate it
+# lists, built by the build user's rustup from the same file (cargo install --locked, into a root of
+# its own), and only its binaries copied into admin's ~/.cargo/bin, on the jobs' PATH (below), once
+# none shadows a command already there
+if [ -n "$NEEDS" ]; then
+    mkdir "$TMP/needs"
+    needs_text "$TMP/needs"
+    for d in "$TMP/needs"/*; do
+        [ -d "$d" ] || continue
+        p=${d##*/}
+        tf=
+        for t in rust-toolchain.toml rust-toolchain; do
+            [ -f "$d/$t" ] || continue
+            tf=$t
+            say "$p's toolchain, as its $t names it (rustup toolchain install)"
+            (cd "$d" && rustup toolchain install --no-self-update) < /dev/null >&2 ||
+                die "rustup toolchain install, by $p's $t, failed (above)"
+        done
+        [ -f "$d/cargo-install" ] || continue
+        build_user
+        bd=$BUILD_HOME/needs/$p
+        as_build rm -rf "$bd"
+        as_build mkdir -p "$bd"
+        as_build /bin/sh -c 'cat > "$1"' sh "$bd/$tf" < "$d/$tf"
+        say "$p's toolchain for its crates, as the build user $BUILD_USER"
+        as_build /bin/sh -c 'cd "$1" && rustup toolchain install --no-self-update' sh "$bd" < /dev/null >&2 ||
+            die "rustup toolchain install, as the build user $BUILD_USER, by $p's $tf, failed (above)"
+        while read -r c v; do
+            [ -n "$c" ] || continue
+            r=$BUILD_HOME/root/$c
+            say "$p's $c $v (cargo install --locked, as the build user $BUILD_USER)"
+            as_build rm -rf "$r"
+            as_build /bin/sh -c 'cd "$1" && shift && exec "$@"' sh "$bd" \
+                cargo install --locked "$c" --version "$v" --root "$r" < /dev/null >&2 ||
+                die "cargo install --locked $c --version $v, for $p, as the build user $BUILD_USER, failed (above)"
+            bins=
+            for f in "$r"/bin/*; do
+                [ -e "$f" ] || [ -L "$f" ] || continue
+                b=${f##*/}
+                case $b in
+                    '' | .* | *[!A-Za-z0-9._+-]*) die "$p's crate $c $v has a binary '$b', which isn't a command's name" ;;
+                esac
+                [ -f "$f" ] && [ ! -L "$f" ] || die "$p's crate $c $v has a binary $b that isn't a file of its own (a link?)"
+                if s=$(shadows "$b" "$c"); then
+                    die "$p's crate $c $v has a binary $b, which would shadow $s on the jobs' PATH: the setting up stops (rename it, or take the crate out of $p's .build-mojo/project.json)"
+                fi
+                bins="$bins $b"
+            done
+            [ -n "$bins" ] || die "$p's crate $c $v installed no binary ($r/bin)"
+            mkdir -p "$HOME/.cargo/bin"
+            for b in $bins; do
+                cp "$r/bin/$b" "$HOME/.cargo/bin/.$b.build-mojo"
+                chmod 755 "$HOME/.cargo/bin/.$b.build-mojo"
+                mv -f "$HOME/.cargo/bin/.$b.build-mojo" "$HOME/.cargo/bin/$b"
+            done
+            { awk -v c="$c" '$2 != c' "$CRATES" 2>/dev/null || true
+              for b in $bins; do echo "$b $c $v"; done; } > "$TMP/crates"
+            cp "$TMP/crates" "$CRATES"
+            say "$p's $c $v: in ~/.cargo/bin,$bins"
+        done < "$d/cargo-install"
+    done
+    changed needs
 fi
 
 # GitHub's runner, with no runner registered: each clone gets its own, for one job
@@ -2542,8 +2878,12 @@ EOF
 put build-mojo-guard.sh "$TMP/guard"
 chmod 755 build-mojo-guard.sh
 touch .env
-grep -v '^ACTIONS_RUNNER_HOOK_JOB_STARTED=' .env > "$TMP/env" || true
+grep -v -e '^ACTIONS_RUNNER_HOOK_JOB_STARTED=' -e '^PATH=' .env > "$TMP/env" || true
 echo "ACTIONS_RUNNER_HOOK_JOB_STARTED=$ROOT/build-mojo-guard.sh" >> "$TMP/env"
+# The jobs' PATH, ~/.cargo/bin first (rustup, cargo and the projects' crates): the just-in-time
+# runner's run.sh reads no .path (only the runner's service, runsvc.sh, does), but its listener sets
+# each line of .env in its environment, which every job's steps inherit
+echo "PATH=$PATH" >> "$TMP/env"
 put .env "$TMP/env"
 
 # In a clone, the runner for one job: at admin's login, a LaunchAgent in that GUI session (the
@@ -2681,6 +3021,30 @@ guest_payload() {
         echo 'BUILD_MOJO_PROJECT_EOF'
     done
     echo '}'
+    needs_payload "$NEEDS_BAKE"
+}
+
+# needs_payload [WANT]: the projects' needs as needs_get read them (NEEDS_DIR), for the VM: NEEDS,
+# WANT, and needs_text DIR, which writes each project's folder in DIR (its toolchain file, its
+# cargo-install) when WANT is set, else nothing. Each file single-quoted whole, as a toolchain file
+# is another repository's text: no line of it can end a here-document.
+needs_payload() {
+    printf "NEEDS='%s'\n" "${1:-}"
+    echo 'needs_text() {'
+    echo ':'
+    if [ -n "${1:-}" ] && [ -n "$NEEDS_DIR" ]; then
+        for d in "$NEEDS_DIR"/*; do
+            [ -d "$d" ] || continue
+            echo "mkdir -p \"\$1/${d##*/}\""
+            for f in "$d"/*; do
+                [ -f "$f" ] || continue
+                printf "printf '%%s' '"
+                sed "s/'/'\\\\''/g" "$f"
+                printf "' > \"\$1/%s/%s\"\n" "${d##*/}" "${f##*/}"
+            done
+        done
+    fi
+    echo '}'
 }
 
 # guest_run: the script on stdin run in the VM as admin, after the values the host gives it; its
@@ -2694,6 +3058,7 @@ guest_run() {
         printf "ARCH='%s' DISPLAY_SIZE='%s' GW='%s'\n" "$ARCH" "$DISPLAY_SIZE" "$GUEST_GW"
         printf "RUNNER_VERSION='%s' RUNNER_ARCH='%s' RUNNER_SHA256='%s'\n" "$RUNNER_VERSION" "$RUNNER_ARCH" "$RUNNER_SHA256"
         printf "RUSTUP_VERSION='%s' RUSTUP_TRIPLE='%s' RUSTUP_SHA256='%s'\n" "$RUSTUP_VERSION" "$RUSTUP_TRIPLE" "$RUSTUP_SHA256"
+        printf "BUILD_USER='%s' BUILD_HOME='%s' BUILD_PATH='%s'\n" "$BUILD_USER" "$BUILD_HOME" "$BUILD_PATH"
         printf "PYTHON_VERSION='%s' PYTHON_SHA256='%s'\n" "$PYTHON_VERSION" "$PYTHON_SHA256"
         cat
         echo '# build-mojo-provision: the end'
@@ -2756,7 +3121,8 @@ golden_make_tart() {
     if ! vm_exists "$VM"; then
         say "the golden VM $VM, from $IMAGE (about 27 GB to download, unless Tart has it)"
         mkdir -p "$STATE"
-        rm -f "$STATE/known_hosts"
+        # a new VM: none of what the projects' jobs need is in it yet
+        rm -f "$STATE/known_hosts" "$NEEDS_RECORD"
         # the image is the script's to delete (--remove) only if it pulls it now
         pulled=
         if list=$("$TART" list --source oci --format json 2>/dev/null) &&
@@ -2870,7 +3236,7 @@ golden_make_fusion() {
         # what a make that stopped left: the script's own folder, by the VM's name
         rm -rf "${d:?}"
         mkdir -p "$d"
-        rm -f "$STATE/known_hosts" "$BY_HAND"
+        rm -f "$STATE/known_hosts" "$BY_HAND" "$NEEDS_RECORD"
         "$VDISK" -c -s "${DISK}GB" -a lsilogic -t 0 "$d/$VM.vmdk" >/dev/null ||
             die "vmware-vdiskmanager couldn't make the disk (above)"
         fusion_vmx "$VM" > "$f.new" && vmx_net "$f.new" && mv "$f.new" "$f"
@@ -2980,10 +3346,22 @@ golden_down() {
 }
 
 # Steps 3 to 6: the golden VM made or set up again, then shut down and recorded as ready; on Fusion,
-# its install image detached and deleted, and its snapshot taken
+# its install image detached and deleted, and its snapshot taken. What the projects' jobs need, as
+# needs_get read it, goes in only when the golden VM doesn't have it yet (NEEDS_BAKE), and is
+# recorded with the rest; with nothing read (--probe without gh), nothing of it is.
+NEEDS_BAKE=
 golden_build() {
     golden_make
     rm -f "$READY"
+    NEEDS_BAKE=
+    if [ -z "$NEEDS_DIR" ]; then
+        :
+    elif needs_baked "$NEEDS_DIR"; then
+        say "what the projects' jobs need, as the golden VM has it, so nothing new: $(needs_said "$NEEDS_DIR")"
+    else
+        NEEDS_BAKE=1
+        say "what the projects' jobs need, which the golden VM doesn't have yet ($(needs_differ "$NEEDS_DIR")), goes in now: $(needs_said "$NEEDS_DIR")"
+    fi
     golden_up
     say "the golden VM is at $IP"
     vm_reach
@@ -3000,6 +3378,7 @@ golden_build() {
     fi
     echo "$VM" > "$READY"
     projects_record
+    needs_record
     say "the golden VM is ready, and shut down"
 }
 
@@ -3037,6 +3416,10 @@ setup() {
     mac_served
     on_this_mac
     count_check
+    # what the projects' jobs need, read before anything changes: a needs file it can't use stops it
+    needs_get "$STATE/needs.x" ||
+        die "$NEEDS_PROBLEM: setting it up stops here, with nothing changed"
+    NEEDS_DIR=$STATE/needs.x
     if [ "$BACKEND" = tart ]; then
         install_tart
         install_softnet
@@ -3058,6 +3441,7 @@ setup() {
     slots_take all 3600 || die "a --probe still has a slot after an hour: $(slots_held)"
     golden_build
     slots_release
+    rm -rf "${NEEDS_DIR:?}"
     isolated_within 180 || die "the golden VM is ready, but the loop isn't started: $(not_isolated). mac/runner.sh --probe checks a clone of it meanwhile"
     k=1
     while [ "$k" -le "$SLOTS" ]; do rm -f "$STATE/healthy$(slot_suffix "$k")"; k=$((k + 1)); done
@@ -3123,9 +3507,50 @@ esac
 check "admin logged in by itself (auto-login): the GUI session the runner runs in" \
     "no one is logged in at its screen (FileVault on, or admin's password not admin?): $again" \
     '[ "$(stat -f %Su /dev/console)" = admin ]'
-check "rustup, git, jq, the command line tools, a Python of 3.11 or later" "$again" \
-    'command -v rustup && command -v git && command -v jq && xcrun --find clang &&
-        python3 -c "import sys, venv; sys.exit(sys.version_info < (3, 11))"'
+# The jobs' PATH, as the runner's listener sets it from its .env, and what the jobs find on it
+jp=$(sed -n 's/^PATH=//p' "$R/.env" 2>/dev/null | tail -n 1)
+case :$jp: in
+    *":$HOME/.cargo/bin:"*) ok "the jobs' PATH, from the runner's .env: $jp" ;;
+    *) no "the jobs' PATH, from the runner's .env, is ${jp:-not there}, without $HOME/.cargo/bin: $again" ;;
+esac
+check "rustup, cargo, git, jq, the command line tools, a Python of 3.11 or later, on the jobs' PATH" "$again" \
+    "PATH='$jp'; command -v rustup && command -v cargo && command -v git && command -v jq && xcrun --find clang &&
+        python3 -c 'import sys, venv; sys.exit(sys.version_info < (3, 11))'"
+# crate_ok CRATE VERSION: its binaries, as the setting up recorded them, each in ~/.cargo/bin and the
+# one the jobs' PATH finds
+crate_ok() {
+    bins=$(awk -v c="$1" -v v="$2" '$2 == c && $3 == v { print $1 }' "$HOME/.build-mojo-crates" 2>/dev/null)
+    [ -n "$bins" ] || return 1
+    for b in $bins; do
+        [ "$(PATH=$jp; command -v "$b")" = "$HOME/.cargo/bin/$b" ] || return 1
+    done
+}
+# What the projects' jobs need, when the host says it's what the golden VM was given (NEEDS): each
+# project's toolchain, as its toolchain file names it, installed (rustup installs nothing here), and
+# each of its crates, as cargo lists what it installed
+needs_again="mac/runner.sh gives the golden VM what the projects' jobs need again once its record of them, ~/.build-mojo/mac/needs on the Mac, is deleted"
+if [ -n "$NEEDS" ]; then
+    nd=$(mktemp -d)
+    needs_text "$nd"
+    for d in "$nd"/*; do
+        [ -d "$d" ] || continue
+        for t in rust-toolchain.toml rust-toolchain; do
+            [ -f "$d/$t" ] || continue
+            check "${d##*/}'s toolchain, as its $t names it" "$needs_again" \
+                "cd '$d' && PATH='$jp' RUSTUP_AUTO_INSTALL=0 rustc --version < /dev/null"
+        done
+        [ -f "$d/cargo-install" ] || continue
+        while read -r c v; do
+            [ -n "$c" ] || continue
+            if crate_ok "$c" "$v"; then
+                ok "${d##*/}'s $c $v: its binaries in ~/.cargo/bin, as the jobs' PATH finds them"
+            else
+                no "${d##*/}'s $c $v: not in ~/.cargo/bin as the jobs' PATH finds it (~/.build-mojo-crates): $needs_again"
+            fi
+        done < "$d/cargo-install"
+    done
+    rm -rf "$nd"
+fi
 check "GitHub's runner, with none registered" "$again" "[ -x '$R/config.sh' ] && [ ! -e '$R/.runner' ]"
 check "the guard, the runner's job-started hook, with the routing rule and the projects files" "$again" \
     "[ -x '$R/build-mojo-guard.sh' ] && [ -f '$R/build-mojo-route.sh' ] && ls '$R'/build-mojo-projects/*.json &&
@@ -3218,6 +3643,16 @@ probe() {
     else
         report WARN "no projects file lists this Mac, $MAC_NAME (projects/*.json, their macs): setting it up stops"
     fi
+    # what their jobs need, from each one's repository, which setting it up gives the golden VM
+    if [ -n "$GH_PROBLEM" ]; then
+        report WARN "what the projects' jobs need: not read, as gh can't (above), so a golden VM set up now gets none of it"
+    elif needs_get "$STATE/needs.x"; then
+        NEEDS_DIR=$STATE/needs.x
+        report ok "what the projects' jobs need ($NEEDS_FILE in each one's repository): $(needs_said "$NEEDS_DIR")"
+    else
+        report FAIL "$NEEDS_PROBLEM: setting it up stops on it"
+        fails=$((fails + 1))
+    fi
     if [ "$BACKEND" = tart ]; then
         install_tart
         install_softnet
@@ -3236,6 +3671,7 @@ probe() {
         report ok "the golden VM $VM: ready, from before (mac/runner.sh sets it up again)"
         c=$(projects_changed)
         if [ -n "$c" ]; then report WARN "the golden VM's projects files differ from projects/ ($c): its guard has the old ones until mac/runner.sh sets it up again"; fi
+        if [ -n "$NEEDS_DIR" ] && ! needs_baked "$NEEDS_DIR"; then report WARN "$(needs_stale "$NEEDS_DIR")"; fi
     else
         # alone while it's set up: every slot, then all but the one for the clone given back
         mine=$SLOT
@@ -3274,7 +3710,9 @@ probe() {
         report FAIL "admin's session in the clone: not up within 10 minutes (auto-login, as the golden VM's start shows?)"
         fails=$((fails + 1))
     fi
-    guest_checks | guest_run || fails=$((fails + 1))
+    # what the projects' jobs need checked in it too, when it's what the golden VM was given
+    if [ -n "$NEEDS_DIR" ] && needs_baked "$NEEDS_DIR"; then want=1; else want=; fi
+    { needs_payload "$want"; guest_checks; } | guest_run || fails=$((fails + 1))
     if key_only; then
         report ok "in the clone: SSH by the script's key alone, no password login"
     else
@@ -3297,6 +3735,7 @@ probe() {
     trap - EXIT INT TERM HUP
     slot_release "$SLOT"
     report ok "the clone stopped and deleted"
+    if [ -n "$NEEDS_DIR" ]; then rm -rf "${NEEDS_DIR:?}"; fi
     if [ "$fails" -gt 0 ]; then
         report FAIL "the probe: what failed is above, with what to do"
         exit 1
@@ -3332,6 +3771,17 @@ status() {
         elif [ "$BACKEND" = fusion ] && ! vmx_on_net "$(vmx "$VM")"; then g="not on build-mojo's network in Fusion, ${VNET:-not made yet}, as the script makes it (mac/runner.sh says what to do)"
         else g="not set up (mac/runner.sh)"; fi
         echo "golden VM $VM: $g, $(vm_running "$VM" && echo running || echo "shut down")"
+        # what the projects' jobs need, from each one's repository, against what the golden VM has
+        if [ -n "$PROJECTS" ]; then
+            if ! needs_get "$STATE/needs.x"; then
+                echo "what the projects' jobs need: $NEEDS_PROBLEM (setting it up stops on it)"
+            elif needs_baked "$STATE/needs.x"; then
+                echo "what the projects' jobs need, as the golden VM has it: $(needs_said "$STATE/needs.x")"
+            else
+                needs_stale "$STATE/needs.x"
+            fi
+            rm -rf "${STATE:?}/needs.x"
+        fi
     fi
     if [ "$BACKEND" = fusion ]; then
         if [ -z "$VNET" ]; then echo "build-mojo's network in Fusion: none yet (mac/runner.sh makes it)"

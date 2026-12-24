@@ -7,10 +7,11 @@ GPL, version 3 ([`LICENSE`](LICENSE)).
 
 - [`mac/`](mac/README.md): a Mac's runner, `mac/runner.sh`, for an Apple silicon Mac (by
   [Tart](https://tart.run)) or an Intel Mac (by VMware Fusion), registered with the organization,
-  in its runner group `build-mojo` for the projects' repositories, or, on GitHub's Free plan (which
-  allows no other), in its Default group, where every repository in the organization can target the
-  runners' labels and the guard in each VM is the only barrier ([`mac/README.md`](mac/README.md),
-  "On GitHub's Free plan").
+  in its runner group `build-mojo` for the projects' repositories alone (made on MojoKata's Free
+  plan too), or, only if GitHub refuses a group of its own (a plan or policy that doesn't allow
+  one), in its Default group, where every repository in the organization can target the runners'
+  labels and the guard in each VM is the only barrier ([`mac/README.md`](mac/README.md), "When
+  GitHub refuses the group").
 - [`projects/`](projects): who may use the Macs, a file for each project (below, "The projects").
 - [`.github/actions/mac-runner`](.github/actions/mac-runner/action.yml): the routing action a
   project's workflow uses to send its Mac jobs to the Macs or to GitHub's (below, "The routing
@@ -72,9 +73,41 @@ any one Mac for a repository added or removed, which the organization's runner g
 golden VM's guard and the runners' labels come from the files the Mac was set up with
 ([`mac/README.md`](mac/README.md), "The projects on a Mac").
 
-**To come, not here:** what a project's jobs need of a Mac (more Apple Events targets, tools) is to
-live in the project's own `.build-mojo/project.json`, beside its code, and be read from there; this
-step has only what the Macs need to know of who may use them.
+## Job needs
+
+The Macs' rule is the fastest build with the least load on the Mac: a Mac's golden VM carries
+whatever the jobs of the projects that list it need, so no job downloads its toolchain each time. A
+project says what its jobs need in its own repository, beside its code, in `.build-mojo/project.json`
+on its `branch` (its projects file's). HudKata's:
+
+```json
+{ "rust": { "toolchain-file": "rust-toolchain.toml" }, "cargo-install": ["cargo-llvm-cov@0.9.4"] }
+```
+
+- `rust.toolchain-file`: the path, in the project's repository, of its `rust-toolchain.toml` (or
+  `rust-toolchain`), so the version is written once. The golden VM gets that toolchain as rustup
+  reads the file itself: its channel, components and profile.
+- `cargo-install`: crates as `CRATE@VERSION`, an exact version, each built by that toolchain
+  (`cargo install --locked CRATE --version VERSION`), and its binaries put in `~/.cargo/bin`, on the
+  jobs' `PATH`. It needs `rust.toolchain-file`.
+
+Every key is optional (`{}` needs nothing), and no file at all (a 404) needs nothing too.
+`mac/runner.sh` reads each file through GitHub's API with the Mac's token (which reads public
+repositories), only for the projects that list that Mac, and checks it strictly: a key it doesn't
+know, or an entry not of its shape, stops the Mac's setting up, naming the project and the file,
+before anything on the Mac changes. A needs file grants no trust: who may use the Macs is this
+repository's projects files' alone. A toolchain comes from rustup's own signed downloads, with no
+build script. A crate's build scripts do run in the golden VM as it's set up, but as a user of its
+own with no sudo and in no admin group, which can write nothing of the jobs' user's or the
+system's, so they can't change the golden VM. What's shared with the jobs is only the
+binaries they built, copied out into `~/.cargo/bin`; one whose name is already a command on the
+jobs' `PATH` (other than an earlier copy of the same crate's) stops the setting up instead.
+
+A change to a project's needs needs `mac/runner.sh` run again on the Macs that list it, as a
+projects file's does; `--status` and `--probe` say when a Mac's golden VM has other needs than the
+project's branch. Until then its jobs still work, slower: they install what they need themselves, as
+on GitHub's runners (rustup reads their `rust-toolchain.toml`). [`mac/README.md`](mac/README.md),
+"Job needs on a Mac", says how a Mac gives them to its golden VM.
 
 ## The routing action
 
@@ -141,8 +174,11 @@ switch that sends them to GitHub's runners meanwhile. Taking a Mac out of `macs`
 ## The contract
 
 A project's workflow depends on the labels, the projects files' fields and the action's inputs and
-outputs, at whatever build-mojo its submodule pins, while the action reads `master`'s files. So
-each of these changes only by adding beside the old (a new label, field, input or output), and the
-old is removed only once every project has moved off it. The action reads a field it doesn't know as
+outputs, at whatever build-mojo its submodule pins, while the action reads `master`'s files; and
+its `.build-mojo/project.json` on the keys of the job needs. So each of these changes only by adding
+beside the old (a new label, field, input, output or key), and the old is removed only once every
+project has moved off it. A new key of the job needs is first allowed by `mac/runner.sh`, and a
+project uses it only once the Macs that list it have that `mac/runner.sh`, as an older one stops on
+a key it doesn't know. The action reads a field it doesn't know as
 nothing (a newer file still reads with an older action), and the strict check, build-mojo's own, is
 where a new field is first allowed.

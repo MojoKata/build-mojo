@@ -95,8 +95,8 @@ running, no clone, or its runner not online in that time.
 
 **What it costs the Mac:** each job's cold start, a minute or two before its first step: the clone
 (seconds, as APFS copies on write), macOS booting and logging in, the runner registering, and the
-runner's update when the pin is behind; the job then installs the toolchain and restores its cache
-from GitHub as on GitHub's own runners. 4 CPUs and 8 GB of memory while a clone runs
+runner's update when the pin is behind; the job then finds its toolchain and tools in the golden VM
+already (below, "Job needs on a Mac"), and restores its cache from GitHub as on GitHub's own runners. 4 CPUs and 8 GB of memory while a clone runs
 (`BUILD_MOJO_VM_CPUS`, `BUILD_MOJO_VM_MEMORY` in MB), busy only during a job. Disk: the golden VM, a
 100 GB disk (`BUILD_MOJO_VM_DISK`) filled only as far as macOS and its tools fill it, plus one clone at
 a time (two with `BUILD_MOJO_RUNNER_COUNT=2`, below), which takes only what its job writes (its toolchain, its build) and gives it back when it's
@@ -147,9 +147,9 @@ golden VM, which no job can change and which fails any job that isn't of a proje
 Mac, from its repository and its workflow file, one of its `jobs`, and on a push to its branch, a
 run by hand by trusted logins, or a pull request by a trusted login whose head is the project's
 repository or a trusted login's, its run's actor and triggering actor trusted too (who pushed to it,
-and who re-ran it). While the runners are in the organization's Default group
-(GitHub's Free plan, below), any repository there can ask for their labels, and the guard is the
-only barrier. An organization's member or a collaborator is not enough. An
+and who re-ran it). Were the runners in the organization's Default group
+(below, "When GitHub refuses the group"), any repository there could ask for their labels, and the
+guard would be the only barrier. An organization's member or a collaborator is not enough. An
 admin's approval before a fork's pull request runs is no barrier to count on: GitHub's default asks
 it only of a first-time contributor, and HudKata's setting
 ([`scripts/repo-admin.sh`](https://github.com/MojoKata/HudKata/blob/master/scripts/repo-admin.sh)) of anyone outside the organization. As a pull request runs its own copy of
@@ -175,15 +175,16 @@ one that was there already.
 **The runner group.** Setting it up makes the organization's runner group `build-mojo`, or finds
 it: for selected repositories (every projects file's, whichever Macs it lists, as each Mac's runners
 take only the jobs for their labels and its guard only its projects'), public ones allowed, and
-keeps its repositories in step with the projects files each time it runs. `--remove` deletes this
+keeps its repositories in step with the projects files each time it runs. It does so on GitHub's
+Free plan too: MojoKata's `build-mojo` group was made there. `--remove` deletes this
 Mac's runners (by their names, which start with its ID, `~/.build-mojo/mac/mac-id`) and leaves the
 group, as other Macs' runners are in it: the organization's Settings > Actions > Runner groups
 deletes it once no Mac is left.
 
-**On GitHub's Free plan** (MojoKata's, today), an organization has no runner group but its Default
-one, and GitHub refuses `build-mojo`. Setting it up tries `build-mojo` first each time, and only
-when GitHub says the organization is on the Free plan (its plan, where the token sees it), or refuses
-the group with a 403 or 422 that names the plan, does it use the **Default group** instead: found by
+**When GitHub refuses the group** (a plan or policy that allows an organization no runner group but
+its Default one), the runners fall back to that group. Setting it up tries `build-mojo` first each
+time, whatever plan GitHub says the organization is on, and only when GitHub refuses the group with
+a 403 or 422 that names the plan does it use the **Default group** instead: found by
 GitHub's `default: true` (not by its name), made to allow public repositories (HudKata's jobs need
 it). If GitHub refuses that too, setting it up stops and says what to do: in the organization's
 Settings > Actions > Runner groups > Default, check *Allow public repositories*, then run it again.
@@ -196,8 +197,8 @@ can target the runners' labels, so **the guard in the VM is the only barrier**. 
 repository that isn't a project's, or from an untrusted login, is refused by the runner's
 job-started hook before any of its steps run: it costs that job's clone, and nothing more (no secret
 is on the Mac or in the clone, and the clone is deleted after it). `--probe` checks, in a clone,
-that the guard refuses a job of a repository that isn't a project's. On the Team plan, the runners
-move to `build-mojo`, for the projects' repositories alone, the next time it's set up.
+that the guard refuses a job of a repository that isn't a project's. Once GitHub allows the group,
+the runners move to `build-mojo`, for the projects' repositories alone, the next time it's set up.
 
 **The token.** Each Mac signs in with a fine-grained personal access token for the organization
 whose only permission is the organization's *Self-hosted runners: Read and write*, which registers
@@ -211,8 +212,8 @@ owner's to change):
 2. Your Settings > Developer settings > Personal access tokens > Fine-grained tokens > Generate new
    token: a name (`build-mojo, <the Mac>`), an expiration, **Resource owner: MojoKata**;
    **Repository access: Public repositories** (read-only, which reads the projects' repositories'
-   IDs for the group; a private project's repository needs *Only select repositories* with it,
-   Metadata read-only); **Permissions > Organization permissions > Self-hosted runners: Read and
+   IDs for the group, and their job needs, "Job needs on a Mac"; a private project's repository
+   needs *Only select repositories* with it, Metadata and Contents read-only); **Permissions > Organization permissions > Self-hosted runners: Read and
    write**; nothing else. Generate it, and save it to a file, `token.txt`.
 3. On the Mac, sign gh in with it, in build-mojo's own gh folder, and delete the file:
 
@@ -253,6 +254,55 @@ changed since the golden VM was set up; `--status` and `--probe` say when the ch
 the golden VM's. Taking a Mac out of service needs no run on the Mac: the routing action reads
 `master`'s files at each run, so a commit that takes it out of `macs` sends that project's next
 jobs to GitHub's runners (`--stop` then frees the Mac itself).
+
+## Job needs on a Mac
+
+The golden VM carries what the jobs of the projects that list this Mac need, as each project says
+in its own `.build-mojo/project.json` ([build-mojo](../README.md), "Job needs"), so a job builds at
+once instead of downloading its toolchain first, and the Mac does that work once, not for each job.
+Setting it up reads each of those files from the project's repository at its `branch`, through
+GitHub's API by build-mojo's gh login (a 404: the project needs nothing), and the toolchain file it
+names from the same branch. A file it can't use stops it, naming the project and the file, before
+anything on the Mac changes.
+
+In the golden VM, after rustup (pinned, its `rustup-init` checked by its SHA-256): each project's
+toolchain file copied into a folder of its own, where admin's `rustup toolchain install` reads it
+itself (its channel, components and profile; `--no-self-update`, so rustup stays at its pin), for
+the jobs. A toolchain is rustup's signed download, with no build script to run. The same on Tart
+and on Fusion: it's part of step 5's provisioning, over SSH.
+
+**The crates are built by a user without sudo.** A crate's build scripts are code of the crate's
+and its dependencies', so they run as `_buildmojo`, a user the provisioning makes once in the
+golden VM with `dscl` (which needs only admin's sudo over SSH, headless, where `sysadminctl
+-addUser` wants a password and may ask for a secure token): hidden (a UID under 500), no password,
+no shell (`/usr/bin/false`: sudo runs its builds directly), in no admin group and with no sudo, which
+the provisioning checks, along with its not being able to write admin's home, `~/.cargo`,
+`~/.cargo/bin` or `~/.rustup`. Its home, `/private/var/build-mojo-build`, holds its own rustup (from
+the same pinned `rustup-init`) and its own copy of each project's toolchain, installed from the
+same file, rather than read access to admin's: so the builds never need admin's home opened to
+them. Each crate is built as it, `sudo -u _buildmojo -H env -i ... cargo install --locked CRATE
+--version VERSION --root <its own folder>`, with a clean environment and the system's folders for
+the compiler and linker. Then admin copies only the binaries into its own `~/.cargo/bin`, which the
+build user can't write, each recorded in `~/.build-mojo-crates` (the binary, its crate and
+version). A binary whose name is already a command on the jobs' `PATH`, rustup's own `cargo` or the
+system's `cat`, say, other than an earlier copy of the same crate's, stops the setting up, naming
+the project, the crate and the binary, before anything is copied.
+
+**The jobs' `PATH`.** The runner's `.env` gives every job the provisioning's `PATH`,
+`~/.cargo/bin` first, then Homebrew's and the system's. A clone's just-in-time runner starts by
+`run.sh`, which reads no `.path` (only the runner's service does), but its listener sets each line
+of `.env` in its environment, which every step inherits. `--probe` checks, in its clone, that
+`PATH` and what's on it: rustup, cargo, git, jq, the compiler, Python, each project's toolchain
+(installed, so rustup installs nothing) and each of its crates' binaries, as recorded, the ones the
+jobs' `PATH` finds.
+
+**When the needs change.** What the golden VM was given is recorded (`~/.build-mojo/mac/needs`: for
+each project, its needs file and its toolchain file by their SHA-256, or `none`). Setting it up
+gives them again only when they differ from that record, or when the golden VM is made anew, and
+otherwise installs nothing new. `--status` and `--probe` read them again and say when they differ
+from what the golden VM has, and that `mac/runner.sh` gives it them. Until then the jobs still
+work: rustup installs the toolchain their `rust-toolchain.toml` names, and they install their own
+tools, as on GitHub's runners, which is slower.
 
 ## An Intel Mac
 
@@ -353,7 +403,8 @@ silicon:
 - automatic updates off, so a clone runs the golden VM as it was set up
 - the command line tools, from Apple's software update
 - python.org's Python (pinned by its SHA-256, as the macOS Python is too old for the packaging)
-- the Intel builds of rustup and GitHub's runner
+- the Intel builds of rustup and GitHub's runner, and what the projects' jobs need (above, "Job
+  needs on a Mac")
 - the guard, the LaunchAgent and the grants
 
 Then it shuts the VM down from inside, detaches and deletes the install image, takes the snapshot
@@ -492,14 +543,16 @@ fail, and `curl -fsS https://api.github.com/zen` works.
 1. The Mac: its chip, macOS, the login session, and Fusion's version and `vmrun`. The pf anchor's
    LaunchDaemon is installed first, if it isn't (sudo asks for your password).
 2. `gh`: it lists the organization's runner groups, by its own login, the projects that list
-   this Mac, and, while its runners are in the organization's Default group, what that means. A FAIL
-   here doesn't stop the probe, which changes nothing on GitHub.
+   this Mac, what their jobs need (`FAIL` for a needs file setting it up would stop on), and,
+   while its runners are in the organization's Default group, what that means. A FAIL here
+   doesn't stop the probe, which changes nothing on GitHub.
 3. The golden VM: ready from before, or set up as above.
 4. A clone of it, linked to the snapshot: cloned, started headless (`vmrun start ... nogui`), its
    IP (from VMware Tools, else Fusion's DHCP lease) and its SSH, each within 5 minutes, by the
    script's key and the golden VM's host key.
 5. In the clone: macOS 26 on `x86_64`, SIP off, admin logged in by itself, SSH by key alone, the
-   tools the jobs use, GitHub's runner with none registered, the guard with the routing rule and the
+   jobs' `PATH` from the runner's `.env` and the tools the jobs use on it, what the projects' jobs
+   need (when it's what the golden VM was given; else a `WARN` that it differs), GitHub's runner with none registered, the guard with the routing rule and the
    projects files, that the guard refuses a job of a repository that isn't a project's (the only
    barrier, with the Default group), and the runner's LaunchAgent in admin's GUI session.
 6. The 30 grants in each of TCC's two databases, and the grants as macOS applies them. A one-shot
@@ -556,7 +609,7 @@ TEST_SH=bash python3 -m unittest discover -s mac/tests   # the same, by bash as 
 ```
 
 gh's stand-in, `mac/tests/fake_gh.py`, is GitHub's API for the organization's runner groups and
-runners as a state file the tests set and read.
+runners, and for the projects' repositories' files, as a state file the tests set and read.
 
 The tests check what the script asks of each command, not what the commands do on a Mac, which is
 for a Mac to show (`--probe`). CI (`.github/workflows/ci.yml`) runs the same on every pull request

@@ -5,20 +5,26 @@ its --jq is jq's own. Anything else it's asked (a repository's variables, say) i
 sees it in the calls the wrapper logs.
 
 The state: "groups", each {"id", "name", "default", "visibility", "allows_public_repositories",
-"repos": [IDs]}; "plan", the organization's plan as GET orgs/ORG shows it (none: not shown, as to a
+"repos": [IDs]}; "plan", the organization's plan as GET orgs/ORG shows it, which the script no longer asks (none: not shown, as to a
 token that isn't an owner's classic one);
 "repo_ids", {"OWNER/NAME": ID}; "runners", {"orgs/ORG" or "repos/OWNER/NAME": {ID: {"name",
 "status", "busy", "labels", "group"}}}; "deny", the prefixes ("repos/OWNER/NAME/actions/runners")
 it answers 403 to, as for a token without that repository's administration; "no_groups", that
-making a runner group is refused, with a 403 naming the plan (GitHub's Free plan), or "post_error",
+making a runner group is refused, with a 403 naming the plan (a plan that allows no group but the Default one), or "post_error",
 with that 403's message instead; "default_locked", that the Default group can't be changed. With $STUB_JIT, a clone's just-in-time runner is
-given (the token check's always is)."""
+given (the token check's always is). "contents", {"OWNER/NAME": {"BRANCH": {"PATH": text}}}: a
+repository's files, as GET repos/OWNER/NAME/contents/PATH?ref=BRANCH gives them, raw with gh's
+-H 'Accept: application/vnd.github.raw+json' (else only its type and path; a file not there, a 404)."""
 
 import fcntl
 import json
 import os
 import subprocess
 import sys
+
+
+class Raw(str):
+    """A body given as it is, not as JSON: a file's text, for the raw media type."""
 
 
 def fail(code, message):
@@ -59,11 +65,14 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX)
         with open(state_path) as f:
             state = json.load(f)
-        body = answer(state, method, path or "", fields)
+        body = answer(state, method, path or "", fields, headers)
         with open(state_path + ".new", "w") as f:
             json.dump(state, f, indent=1)
         os.replace(state_path + ".new", state_path)
     if body is None:
+        return
+    if isinstance(body, Raw):
+        sys.stdout.write(body)
         return
     text = json.dumps(body)
     if jq:
@@ -78,7 +87,8 @@ def group_view(g):
                 default=g.get("default", False))
 
 
-def answer(state, method, path, fields):
+def answer(state, method, path, fields, headers=()):
+    path, _, query = path.partition("?")
     parts = path.split("/")
     for prefix in state.get("deny", []):
         if path.startswith(prefix):
@@ -120,6 +130,16 @@ def answer(state, method, path, fields):
                 g["repos"] = many("selected_repository_ids")
                 return None
         fail(404, "Not Found")
+    # repos/OWNER/NAME/contents/PATH?ref=BRANCH
+    if parts[:1] == ["repos"] and parts[3:4] == ["contents"] and len(parts) > 4 and method == "GET":
+        ref = dict(q.split("=", 1) for q in query.split("&") if "=" in q).get("ref", "master")
+        name, file = "/".join(parts[1:3]), "/".join(parts[4:])
+        text = state.get("contents", {}).get(name, {}).get(ref, {}).get(file)
+        if text is None:
+            fail(404, "Not Found")
+        if any(h.lower() == "accept: application/vnd.github.raw+json" for h in headers):
+            return Raw(text)
+        return {"type": "file", "path": file}
     # orgs/ORG
     if parts[:1] == ["orgs"] and len(parts) == 2 and method == "GET":
         return dict({"login": parts[1]}, **({"plan": {"name": state["plan"]}} if "plan" in state else {}))
