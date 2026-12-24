@@ -364,12 +364,17 @@ class MacRunner(unittest.TestCase):
                 f.write(f'#!/bin/sh\necho "{name} $*" >> "$STUB_LOG"\n{body}\n')
             os.chmod(path, 0o755)
         # gh: GitHub's API as a state file (fake_gh.py), by absolute paths, as gh_ok runs it with no
-        # environment but HOME and PATH
+        # environment but HOME and PATH; each call's GH_CONFIG_DIR kept; and logged in, in
+        # build-mojo's own gh folder
         self.github = os.path.join(self.stub_dir, "github.json")
         self.set_github(GITHUB)
         with open(os.path.join(self.bin, "gh"), "w") as f:
             f.write(f'#!/bin/sh\necho "gh $*" >> "{self.log}"\n'
+                    f'echo "${{GH_CONFIG_DIR:-none}}" >> "{self.stub_dir}/gh-config"\n'
                     f'exec python3 "{os.path.join(TESTS, "fake_gh.py")}" "{self.github}" "$@"\n')
+        self.gh_dir = os.path.join(self.home, ".build-mojo", "gh")
+        os.makedirs(self.gh_dir)
+        self.write(os.path.join(self.gh_dir, "hosts.yml"), "github.com:\n    oauth_token: github_pat_stand-in\n")
         os.chmod(os.path.join(self.bin, "gh"), 0o755)
         if os.environ.get("TEST_SH"):
             os.symlink(shutil.which(os.environ["TEST_SH"]), os.path.join(self.bin, "sh"))
@@ -1020,6 +1025,14 @@ class MacRunner(unittest.TestCase):
         out = self.run_script("intel", "--remove")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertIn(f"-T fusion deleteVM {self.golden}", self.calls("vmrun"))
+        # build-mojo's gh login stays, saying how to delete it
+        self.assertEqual(os.listdir(top), ["gh"])
+        self.assertIn(f"build-mojo's gh login, {self.gh_dir}, stays, for setting a Mac up again: rm -rf "
+                      "~/.build-mojo/gh deletes it", out.stderr)
+        shutil.rmtree(self.gh_dir)
+        self.golden_ready()
+        out = self.run_script("intel", "--remove")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertFalse(os.path.exists(top))
         # ~/.build-mojo stays while something else is in it
         self.golden_ready()
@@ -1038,6 +1051,28 @@ class MacRunner(unittest.TestCase):
             self.assertNotIn("variable", c)
             if re.search(r" -X (POST|PUT|PATCH|DELETE) ", " " + c + " "):
                 self.assertRegex(c, r"/actions/(runner-groups|runners)(/|$| )", c)
+
+    def test_gh_has_build_mojos_own_folder(self):
+        self.pf_installed()
+        # whatever GH_CONFIG_DIR the caller has, each gh call, the loop's LaunchAgent's too, has the one
+        out = self.run_script("intel", GH_CONFIG_DIR=os.path.join(self.tmp.name, "owners-own-gh"))
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.run_script("intel", "--status", GH_CONFIG_DIR="/elsewhere")
+        self.run_script("intel", "--stop", GH_CONFIG_DIR="/elsewhere")
+        used = set(read(os.path.join(self.stub_dir, "gh-config")).split())
+        self.assertEqual(used, {self.gh_dir})
+        plist = read(os.path.join(self.home, "Library", "LaunchAgents", "com.mojokata.build-mojo.mac.runner.plist"))
+        self.assertIn(f"<key>GH_CONFIG_DIR</key><string>{self.gh_dir}</string>", plist)
+        # no login there: setting it up stops with the command that signs in there, and --probe says it
+        os.remove(os.path.join(self.gh_dir, "hosts.yml"))
+        sign_in = ("GH_CONFIG_DIR=~/.build-mojo/gh gh auth login --with-token --insecure-storage < token.txt "
+                   "&& rm token.txt")
+        out = self.run_script("intel")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn(f"gh has no login in build-mojo's own gh folder, {self.gh_dir} (your own gh login is left "
+                      f"alone): sign in there with the token,   {sign_in}", out.stderr)
+        probe = self.run_script("intel", "--probe")
+        self.assertIn(f"FAIL  gh has no login in build-mojo's own gh folder, {self.gh_dir}", probe.stdout)
 
     def test_the_organization_is_a_setting(self):
         default = self.run_script("arm", "--status")
@@ -1184,7 +1219,7 @@ class MacRunner(unittest.TestCase):
                       "runners go in MojoKata's Default runner group", out.stderr)
         self.assertFalse(any(c.startswith("api -X POST orgs/MojoKata/actions/runner-groups ") for c in self.calls("gh")))
         # a plan that allows groups: the group made, as on the Team plan
-        shutil.rmtree(os.path.dirname(self.state))
+        shutil.rmtree(self.state)
         self.forget()
         out = self.free_plan(plan="team", no_groups=False)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
@@ -1213,7 +1248,7 @@ class MacRunner(unittest.TestCase):
             self.assertNotIn("Default runner group", out.stderr)
             self.assertFalse(any("bootout" in c for c in self.calls("launchctl")), self.calls("launchctl"))
             self.assertFalse(any(c.startswith("api -X PATCH") for c in self.calls("gh")), self.calls("gh"))
-            shutil.rmtree(os.path.dirname(self.state))
+            shutil.rmtree(self.state)
             self.forget()
 
     def test_a_token_that_cant_stops_it(self):

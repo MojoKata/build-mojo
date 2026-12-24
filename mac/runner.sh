@@ -18,8 +18,9 @@
 #     mac/runner.sh --remove   the same, then this Mac's runners in the organization, the golden VM
 #                              and the image (if the script made the one and pulled the other),
 #                              Softnet, its key and the script's Tart deleted (on Intel, the pf
-#                              anchor, its NAT and its LaunchDaemon in Softnet's place, and the route
-#                              and DNS in Fusion's DHCP); the runner group stays, as others' use it
+#                              anchor, its NAT and its LaunchDaemon in Softnet's place, and
+#                              build-mojo's network in Fusion); the runner group stays, as others'
+#                              use it, and so does build-mojo's gh login (~/.build-mojo/gh)
 #     mac/runner.sh --probe    the golden VM set up (steps 3 to 6), or the one there if it's ready,
 #                              then a clone of it started headless and checked, each step ok or FAIL
 #                              with what to do, and deleted: its IP, its SSH, what step 5 put in it,
@@ -55,8 +56,10 @@
 # --status and --probe say which group it is (~/.build-mojo/mac/group), and it tries its own group
 # first each time, so a plan that allows it moves the runners there. gh signs in with a fine-grained token for the
 # organization whose only permission is the organization's "Self-hosted runners: Read and write"
-# (mac/README.md, "The token"), kept in your login keychain (gh auth login --with-token), which the
-# loop reads; setting it up checks it lists the runner groups and makes a
+# (mac/README.md, "The token"), in a gh config folder of build-mojo's own, ~/.build-mojo/gh, which
+# every gh call of the script's uses, whatever GH_CONFIG_DIR says, and the loop too: the token in its
+# hosts.yml (gh auth login --insecure-storage), so neither your own gh login nor its keychain entry,
+# for the same account, is replaced. Setting it up checks it lists the runner groups and makes a
 # just-in-time runner (one for the check, deleted at once). The script writes nothing to GitHub but
 # its runners and that group, and no repository's variable. A Mac serves one organization: setting
 # it up and --probe record it (~/.build-mojo/mac/org), with this Mac's ID (~/.build-mojo/mac/mac-id:
@@ -354,6 +357,11 @@ SLOTS=2
 # Mac (the projects, above)
 BASE_LABELS="self-hosted macOS $ARCH_LABEL"
 STATE=$HOME/.build-mojo/mac
+# gh's config folder, build-mojo's own (the organization, above), for every gh call, the loop's too
+# (its LaunchAgent has it); outside $STATE, so --remove leaves its login
+GH_CONFIG_DIR=$HOME/.build-mojo/gh
+export GH_CONFIG_DIR
+SIGN_IN='GH_CONFIG_DIR=~/.build-mojo/gh gh auth login --with-token --insecure-storage < token.txt && rm token.txt'
 # The projects (above): the checkout's projects files and the routing action's rule, route.sh, which
 # checks them and is the guard; or, in the script's copy the loop runs, none (it reads what the
 # golden VM was set up with, $SET_UP). BUILD_MOJO_PROJECTS is the tests' stand-in for
@@ -508,7 +516,7 @@ on_this_mac() {
 }
 
 # How to make the token gh signs in with, for what says it's missing
-TOKEN_HOW="the token is a fine-grained one for $ORG with the organization permission Self-hosted runners: Read and write and nothing else, signed in with gh auth login --with-token (mac/README.md, \"The token\")"
+TOKEN_HOW="the token is a fine-grained one for $ORG with the organization permission Self-hosted runners: Read and write and nothing else, signed in to build-mojo's own gh folder with   $SIGN_IN   (mac/README.md, \"The token\")"
 
 # gh, logged in by its own login with a token that reads the organization's runner groups, or
 # GH_PROBLEM says what's wrong (setting it up then checks it makes a just-in-time runner, jit_check)
@@ -516,12 +524,14 @@ gh_ok() {
     GH_PROBLEM=
     if ! command -v gh >/dev/null; then
         GH_PROBLEM="gh isn't installed (https://cli.github.com)"
+    elif [ ! -s "$GH_CONFIG_DIR/hosts.yml" ]; then
+        GH_PROBLEM="gh has no login in build-mojo's own gh folder, $GH_CONFIG_DIR (your own gh login is left alone): sign in there with the token,   $SIGN_IN   ($TOKEN_HOW)"
     elif ! gh api "orgs/$ORG/actions/runner-groups" --jq .total_count >/dev/null 2>&1; then
         GH_PROBLEM="gh can't list $ORG's runner groups: $TOKEN_HOW"
     # the loop reads gh's stored login, not a GH_TOKEN of this shell's
-    elif ! env -i HOME="$HOME" PATH="$PATH" GH_CONFIG_DIR="${GH_CONFIG_DIR:-}" \
+    elif ! env -i HOME="$HOME" PATH="$PATH" GH_CONFIG_DIR="$GH_CONFIG_DIR" \
         gh api "orgs/$ORG/actions/runner-groups" --jq .total_count >/dev/null 2>&1; then
-        GH_PROBLEM="gh works here only by this shell's environment (GH_TOKEN?): the loop needs gh's own login, the token kept in your login keychain (gh auth login --with-token: mac/README.md, \"The token\")"
+        GH_PROBLEM="gh works here only by this shell's environment (GH_TOKEN?): the loop needs the login in build-mojo's own gh folder, $GH_CONFIG_DIR,   $SIGN_IN   (mac/README.md, \"The token\")"
     fi
     [ -z "$GH_PROBLEM" ]
 }
@@ -2170,7 +2180,7 @@ agent_plist() {
         <key>BUILD_MOJO_JIT_IDLE</key><string>$IDLE</string>
         <key>BUILD_MOJO_JOB_LIMIT</key><string>$JOB_LIMIT</string>
         <key>BUILD_MOJO_RUNNER_COUNT</key><string>$RUNNER_COUNT</string>
-        <key>GH_CONFIG_DIR</key><string>$(xml "${GH_CONFIG_DIR:-}")</string>
+        <key>GH_CONFIG_DIR</key><string>$(xml "$GH_CONFIG_DIR")</string>
     </dict>
 $3
     <key>RunAtLoad</key><true/>
@@ -3382,6 +3392,7 @@ remove() {
     # Fusion's install image, the golden VM's folder and the clones', all the script's (in $STATE),
     # then ~/.build-mojo if nothing else is in it
     rm -rf "$STATE"
+    say "build-mojo's gh login, $GH_CONFIG_DIR, stays, for setting a Mac up again: rm -rf ~/.build-mojo/gh deletes it (and the token itself is deleted in GitHub's Settings > Developer settings > Personal access tokens)"
     rmdir "$(dirname "$STATE")" 2>/dev/null || true
     if [ "$BACKEND" = fusion ]; then
         say "removed; VMware Fusion and the macOS installer stay"

@@ -31,7 +31,7 @@ of `unit` and `macos` (`unit (macos-26)`, `macos (macos-26)`, the names HudKata'
 GitHub.
 
 In Terminal on that Mac (macOS 26, logged in), in the top folder of a clone of this repository,
-with `gh` logged in by the organization's token (below, "The token"):
+with `gh` logged in by the organization's token in build-mojo's own gh folder (below, "The token"):
 
 ```sh
 mac/runner.sh            # set it up, or again after a change (its header says each step)
@@ -214,20 +214,27 @@ owner's to change):
    IDs for the group; a private project's repository needs *Only select repositories* with it,
    Metadata read-only); **Permissions > Organization permissions > Self-hosted runners: Read and
    write**; nothing else. Generate it, and save it to a file, `token.txt`.
-3. On the Mac, sign gh in with it and delete the file:
+3. On the Mac, sign gh in with it, in build-mojo's own gh folder, and delete the file:
 
    ```sh
-   gh auth login --hostname github.com --with-token < token.txt && rm token.txt
-   gh auth status   # github.com: logged in, the token in the keyring
+   GH_CONFIG_DIR=~/.build-mojo/gh gh auth login --with-token --insecure-storage < token.txt && rm token.txt
+   GH_CONFIG_DIR=~/.build-mojo/gh gh auth status   # github.com: logged in, the token in hosts.yml
    ```
 
-gh keeps the token in your login keychain, encrypted at rest and opened by your login, which the
-loop's LaunchAgent (in your login session) reads as gh's own login. That's the
-safer of the two ways for an unattended Mac: `GH_TOKEN` in a LaunchAgent's environment instead would
-be the token in plain text in `~/Library/LaunchAgents` (a file other programs of yours, and your
-backups, read) and in the environment of every program the loop starts. Setting it up checks that
-gh lists the organization's runner groups by its own login (not only by a `GH_TOKEN` of the shell
-it runs in), then that it makes a just-in-time runner in the group (one for the check, with a label
+**build-mojo's own gh folder.** The token is a token of your own account, so signing gh in with it
+in your usual gh config would replace your own login for that account; and gh keeps a token in
+the keychain by host and account, not by config folder, so a second folder with the keychain would
+replace that entry too. So `mac/runner.sh` uses a gh config folder of its own, `~/.build-mojo/gh`,
+for every gh call it makes (whatever `GH_CONFIG_DIR` your shell has), and the loop's LaunchAgent
+has it too; `--insecure-storage` keeps the token in that folder's `hosts.yml` (mode 0600, yours
+alone) instead of the keychain. Your own gh login and its keychain entry stay as they are, and the
+token there can do nothing but manage the organization's self-hosted runners. `GH_TOKEN` in a
+LaunchAgent's environment instead would put the token in `~/Library/LaunchAgents` (a file other
+programs of yours, and your backups, read) and in the environment of every program the loop
+starts. Setting it up stops, printing the command above, while that folder has no login; `--remove`
+leaves it, for setting a Mac up again (`rm -rf ~/.build-mojo/gh` deletes it). Setting it up checks
+that gh lists the organization's runner groups by that folder's login (not only by a `GH_TOKEN` of
+the shell it runs in), then that it makes a just-in-time runner in the group (one for the check, with a label
 no job asks for, deleted at once), and stops with what to do when it can't. When the token
 expires, the loop gets no runner (`~/.build-mojo/mac/loop-1.log`: "GitHub gave no just-in-time
 runner"): make another and sign in with it again.
