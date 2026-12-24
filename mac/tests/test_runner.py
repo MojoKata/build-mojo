@@ -1775,5 +1775,116 @@ class MacRunner(unittest.TestCase):
         self.stop_loop(loop)
 
 
+# --- --fix-legacy: TEMPORARY, deleted with it ------------------------------------------------------
+
+class FixLegacy(unittest.TestCase):
+    """--fix-legacy, on the Intel Mac as the script at master left it: the golden VM on vmnet1, whose
+    dhcpd.conf has #13's block, slot 1's files by their old names, the records that script wrote.
+    MacRunner's stand-ins and helpers, by one of its own (self.m)."""
+
+    def setUp(self):
+        self.m = MacRunner("setUp")
+        self.m.setUp()
+        self.addCleanup(self.m.tearDown)
+        m = self.m
+        m.golden_ready(connection="hostonly", vnet=None)
+        # build-mojo's network not made yet: Fusion's file as it was, no vmnet77, no record
+        m.write(m.networking, NETWORKING)
+        shutil.rmtree(os.path.dirname(m.dhcpd))
+        os.remove(m.net_record)
+        # vmnet1's bridge, which the golden VM was on; and its DHCP with the block #13's setup wrote in
+        m.write(os.path.join(m.stub_dir, "ifconfig"), IFCONFIG.replace("172.22.0.1 ", "172.16.41.1 "))
+        self.block = DHCP_BLOCK.replace("172.22.0.1", "172.16.41.1")
+        m.write(m.dhcpd_vmnet1, DHCPD_VMNET1.replace(SECTION, self.block + SECTION))
+        # slot 1's files, and records, as that script left them
+        for f, text in (("phase", "2026-12-23 10:00:00 stopping\n"), ("healthy", ""), ("clone.log", "booted\n"),
+                        ("loop.log", "the loop\n"), ("golden", VM + "\n"), ("repo", "MojoKata/HudKata\n")):
+            m.write(os.path.join(m.state, f), text)
+        os.remove(os.path.join(m.state, "org"))
+
+    def fix(self, **more):
+        return self.m.run_script("intel", "--fix-legacy", **more)
+
+    def test_it_makes_the_mac_as_setting_it_up_expects_once(self):
+        m = self.m
+        # setting it up first: it says --fix-legacy, and changes nothing
+        out = m.run_script("intel")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("the golden VM build-mojo-mac is on Fusion's vmnet1, as on a Mac set up before build-mojo had a "
+                      "network of its own: mac/runner.sh --fix-legacy, once", out.stderr)
+        self.assertEqual(m.calls("sudo"), [])
+        self.assertEqual(read(m.networking), NETWORKING)
+        m.forget()
+        out = self.fix()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        # build-mojo's network, as setting it up makes it
+        self.assertIn("answer VNET_77_HOSTONLY_SUBNET 172.22.0.0\n", read(m.networking))
+        self.assertIn("answer VNET_77_HOSTONLY_SUBNET 172.22.0.0\n", read(m.net_record))
+        # the golden VM moved onto it while shut down, its snapshot taken again
+        golden = read(m.golden)
+        self.assertIn('ethernet0.connectionType = "custom"', golden)
+        self.assertIn('ethernet0.vnet = "vmnet77"', golden)
+        vmrun = [c.split()[2] for c in m.calls("vmrun") if c.split()[2] in ("deleteSnapshot", "snapshot", "start")]
+        self.assertEqual(vmrun, ["deleteSnapshot", "snapshot"])
+        # vmnet1's DHCP as Fusion had it, and Fusion's networking restarted
+        self.assertEqual(read(m.dhcpd_vmnet1), DHCPD_VMNET1)
+        self.assertEqual(m.calls("sudo")[1], f"sh -s {m.dhcpd_vmnet1} {m.fusion_app}/Contents/Library/vmnet-cli")
+        # slot 1's files by their names now; the loop's own log stays loop.log
+        for old, new in (("phase", "phase-1"), ("healthy", "healthy-1"), ("clone.log", "clone-1.log")):
+            self.assertFalse(os.path.exists(os.path.join(m.state, old)), old)
+            self.assertTrue(os.path.exists(os.path.join(m.state, new)), new)
+        self.assertEqual(read(os.path.join(m.state, "loop.log")), "the loop\n")
+        self.assertIn("now mac/runner.sh, then mac/runner.sh --probe", out.stderr)
+        # again: nothing to do
+        m.forget()
+        out = self.fix()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(m.calls("sudo"), [])
+        self.assertFalse(any(c.split()[2] in ("deleteSnapshot", "snapshot") for c in m.calls("vmrun")))
+        self.assertEqual(read(m.dhcpd_vmnet1), DHCPD_VMNET1)
+        # then setting it up and --probe, as it says (vmnet's bridge for build-mojo's network there)
+        m.write(os.path.join(m.stub_dir, "ifconfig"), IFCONFIG)
+        out = m.run_script("intel")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        probe = m.run_script("intel", "--probe")
+        self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
+        self.assertIn("ok    the probe: every step ok", probe.stdout)
+        self.assertIn("\nFusion's host-only network vmnet77, build-mojo's own, 172.22.0.0/24\n",
+                      m.run_script("intel", "--status").stdout)
+
+    def test_the_vm_record_only_for_a_vm_clearly_the_scripts(self):
+        m = self.m
+        os.remove(os.path.join(m.state, "vm"))
+        # not its loop's LaunchAgent's: left as it is, and nothing changed
+        out = self.fix()
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("a VM build-mojo-mac is there that isn't clearly the script's", out.stderr)
+        self.assertEqual(m.calls("sudo"), [])
+        self.assertFalse(os.path.exists(os.path.join(m.state, "vm")))
+        # its key reached it, and its loop's LaunchAgent names it: recorded
+        agents = os.path.join(m.home, "Library", "LaunchAgents")
+        os.makedirs(agents)
+        m.write(os.path.join(agents, "com.mojokata.build-mojo.mac.runner.plist"),
+                f"        <key>BUILD_MOJO_VM</key><string>{VM}</string>\n")
+        out = self.fix()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(read(os.path.join(m.state, "vm")), VM + "\n")
+        self.assertIn('ethernet0.vnet = "vmnet77"', read(m.golden))
+
+    def test_not_while_the_golden_vm_or_the_loop_runs_nor_on_apple_silicon(self):
+        m = self.m
+        m.write(os.path.join(m.stub_dir, "running"), m.golden + "\n")
+        out = self.fix()
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("the golden VM build-mojo-mac is running: shut it down from inside it", out.stderr)
+        self.assertIn('ethernet0.connectionType = "hostonly"', read(m.golden))
+        open(os.path.join(m.stub_dir, "loop-on"), "w").close()
+        self.assertIn("the loop is running: mac/runner.sh --stop first", self.fix().stderr)
+        out = m.run_script("arm", "--fix-legacy")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("--fix-legacy is for the Intel Mac set up before build-mojo#15", out.stderr)
+# --- end of --fix-legacy ---------------------------------------------------------------------------
+
+
 if __name__ == "__main__":
     unittest.main()

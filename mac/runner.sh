@@ -26,6 +26,9 @@
 #                              the grants as the jobs' shell sees them, and the network
 #     mac/runner.sh --loop     the loop (step 7: its LaunchAgent runs it)
 #     mac/runner.sh --slot=K   one of the loop's slots, 1 or 2 (two runners at once: the loop runs it)
+#     mac/runner.sh --fix-legacy   TEMPORARY, once, on an Intel Mac set up before build-mojo#15 (the
+#                              owner's): what it has from then made as setting it up now expects
+#                              (--fix-legacy, near the end); then mac/runner.sh, then --probe
 #
 # Setting it up, --stop and --remove each delete the loop's idle runners on GitHub first, so no job
 # lands on one while they work, then refuse while a clone's runner is running a job (GitHub won't
@@ -471,6 +474,7 @@ for arg in "$@"; do
         --loop) ACTION=loop ;;
         --slot=1 | --slot=2) ACTION=slot SLOT_ARG=${arg#--slot=} ;;
         --probe) ACTION=probe ;;
+        --fix-legacy) ACTION=fix-legacy ;; # (TEMPORARY: --fix-legacy, below)
         --force) FORCE=1 ;;
         *) usage ;;
     esac
@@ -2840,6 +2844,10 @@ golden_make_fusion() {
 golden_net_ok() {
     if [ "$BACKEND" != fusion ] || ! ours || ! vm_exists "$VM"; then return 0; fi
     f=$(vmx "$VM")
+    # (TEMPORARY: --fix-legacy, below) on vmnet1, as a Mac set up before build-mojo#15 has it
+    if [ "$(vmx_get "$f" ethernet0.connectionType)" = hostonly ] && [ -z "$(vmx_get "$f" ethernet0.vnet)" ]; then
+        die "the golden VM $VM is on Fusion's vmnet1, as on a Mac set up before build-mojo had a network of its own: mac/runner.sh --fix-legacy, once, moves it and the rest, then mac/runner.sh"
+    fi
     vmx_on_net "$f" ||
         die "the golden VM $VM isn't on build-mojo's network in Fusion, ${VNET:-not made yet}, as the script makes it (its .vmx, $f: ethernet0.connectionType $(vmx_get "$f" ethernet0.connectionType)$([ -z "$(vmx_get "$f" ethernet0.vnet)" ] || echo ", ethernet0.vnet $(vmx_get "$f" ethernet0.vnet)")), and the script moves no VM: mac/runner.sh --remove, then mac/runner.sh, makes it again"
 }
@@ -3382,12 +3390,78 @@ remove() {
     fi
 }
 
+# --- --fix-legacy: TEMPORARY -----------------------------------------------------------------------
+# For the one Mac set up before build-mojo#15, the owner's Intel MacBook, run once by him; a later
+# pull request deletes this block, the two lines marked for it (its argument, its action), the
+# vmnet1 case in golden_net_ok, and its tests (mac/tests, FixLegacy). That Mac has, as the script at
+# master left it: the golden VM on Fusion's vmnet1, whose dhcpd.conf has the block of #13's setup;
+# slot 1's files by their old names; its records as that script wrote them; its loop stopped and its
+# runner deleted by its --stop, and the watchdog's plist removed by hand. This does what it needs to
+# be as setting it up now expects, and nothing more, each step checked first, so a rerun is
+# harmless: the VM record, if there's none and the VM is clearly the script's (its key reached it,
+# and its loop's LaunchAgent names it); build-mojo's network (as setting it up makes it); the golden
+# VM's adapter moved onto it while it's shut down, and its snapshot taken again; vmnet1's dhcpd.conf
+# as Fusion had it (the block out, Fusion's networking restarted, sudo); slot 1's files renamed. Then
+# mac/runner.sh sets it up, and mac/runner.sh --probe checks it.
+LEGACY_DHCPD=$(dirname "$NETWORKING")/vmnet1/dhcpd.conf
+fix_legacy() {
+    [ "$BACKEND" = fusion ] || die "--fix-legacy is for the Intel Mac set up before build-mojo#15; there's nothing of it on $CHIP"
+    on_this_mac no-gh
+    same_vm
+    ! loop_running || die "the loop is running: mac/runner.sh --stop first"
+    if vm_exists "$VM" && ! ours; then
+        if [ -f "$KEY" ] && [ -f "$STATE/known_hosts" ] && [ -f "$AGENT_PLIST" ] &&
+            grep -qF "<string>$VM</string>" "$AGENT_PLIST"; then
+            mkdir -p "$STATE"
+            echo "$VM" > "$OWNED"
+            say "the golden VM $VM recorded as the script's ($OWNED): its key reached it, and its loop's LaunchAgent names it"
+        else
+            die "a VM $VM is there that isn't clearly the script's (no record, $OWNED, and not its key and its loop's LaunchAgent): left as it is"
+        fi
+    fi
+    fusion_net
+    if ours && vm_exists "$VM"; then
+        f=$(vmx "$VM")
+        if ! vmx_on_net "$f"; then
+            ! vm_running "$VM" || die "the golden VM $VM is running: shut it down from inside it, then --fix-legacy again"
+            snap=
+            if snapshot_ok; then
+                snap=1
+                fusion deleteSnapshot "$f" "$SNAPSHOT" || die "vmrun deleteSnapshot failed (above)"
+            fi
+            vmx_net "$f"
+            if [ -n "$snap" ]; then fusion snapshot "$f" "$SNAPSHOT" || die "vmrun snapshot failed (above)"; fi
+            say "the golden VM $VM: its network adapter on build-mojo's network $VNET (from $(vmx_get "$f" ethernet0.connectionType)), its snapshot $SNAPSHOT taken again"
+        fi
+    fi
+    if [ -f "$LEGACY_DHCPD" ] && grep -q '^# build-mojo: begin' "$LEGACY_DHCPD"; then
+        say "Fusion's vmnet1 as Fusion had it: the block of #13's setup out of $LEGACY_DHCPD, then Fusion's networking restarted: sudo asks for your password"
+        sudo sh -s "$LEGACY_DHCPD" "$VMNET_CLI" <<'LEGACY_EOF' || die "$LEGACY_DHCPD isn't as Fusion had it (above)"
+f=$1
+awk 'index($0, "# build-mojo: begin") == 1 { skip = 1 } !skip { print } skip && $0 == "# build-mojo: end" { skip = 0 }' "$f" > "$f.build-mojo" &&
+    cat "$f.build-mojo" > "$f" && rm -f "$f.build-mojo" || exit 1
+"$2" --stop >/dev/null 2>&1
+"$2" --start
+LEGACY_EOF
+    fi
+    for lf in clone runners phase healthy clone.log; do
+        case $lf in *.log) to=${lf%.log}-1.log ;; *) to=$lf-1 ;; esac
+        if [ -e "$STATE/$lf" ] && [ ! -e "$STATE/$to" ]; then
+            mv "$STATE/$lf" "$STATE/$to"
+            say "slot 1's $lf: $to"
+        fi
+    done
+    say "this Mac is as setting it up expects: now mac/runner.sh, then mac/runner.sh --probe"
+}
+# --- end of --fix-legacy --------------------------------------------------------------------------
+
 case $ACTION in
     setup) setup ;;
     status) status ;;
     stop) stop ;;
     remove) remove ;;
     probe) probe ;;
+    fix-legacy) fix_legacy ;; # (TEMPORARY: --fix-legacy, above)
     loop) loop ;;
     slot) slot_loop ;;
 esac

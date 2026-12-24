@@ -506,6 +506,25 @@ Fusion's networking file, with its folder, restarting Fusion's networking (sudo 
 password); deletes this Mac's runners in the organization; and
 leaves Fusion, the installer and the runner group.
 
+## A Mac set up before build-mojo#15 (temporary)
+
+`mac/runner.sh --fix-legacy` is for the one Mac set up before build-mojo had a network of its own
+in Fusion (the owner's Intel MacBook), run once, and goes in a later pull request. On that Mac,
+`mac/runner.sh` and `--probe` stop and point at it. It does only what that Mac needs to be as
+setting it up now expects, each step checked first, so running it again is harmless:
+
+1. The golden VM's record, if there's none and the VM is clearly the script's (its key reached it,
+   and the loop's LaunchAgent names it).
+2. build-mojo's network in Fusion, as setting it up makes it (above, "The network on Intel").
+3. The golden VM's network adapter moved from `vmnet1` onto it, while the VM is shut down, and its
+   snapshot taken again.
+4. `vmnet1`'s `dhcpd.conf` as Fusion had it: the block the earlier setup wrote taken out, and
+   Fusion's networking restarted (sudo asks for your password).
+5. Slot 1's files renamed to their `-1` names (`phase-1`, `healthy-1`, `clone-1.log`, ...).
+
+It stops while the loop or the golden VM runs. Then `mac/runner.sh` sets the Mac up, and
+`mac/runner.sh --probe` checks it.
+
 ## Its own checks
 
 On any machine with a POSIX shell and Python 3, from this repository's top folder:
