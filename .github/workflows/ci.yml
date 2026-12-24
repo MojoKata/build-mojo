@@ -1,4 +1,4 @@
-# mac-gh-builder's CI, on every pull request and push to main (and by hand). `check`: mac-runner.sh's
+# mac-gh-builder's CI, on every pull request and push to master (and by hand). `check`: mac-runner.sh's
 # syntax (sh -n) and lints (shellcheck, as POSIX sh, the image's own, else Ubuntu's), and its tests
 # against stand-ins for the Mac's commands (python3 -m unittest, the standard library only: nothing
 # to install). `ci` is the one check the branch requires, and passes only when every job before it
@@ -8,7 +8,7 @@ name: ci
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [master]
   workflow_dispatch:
 
 permissions:

@@ -258,4 +258,4 @@ python3 -m unittest discover -s tests    # against stand-ins for macOS's, gh's, 
 
 The tests check what the script asks of each command, not what the commands do on a Mac, which is
 for a Mac to show (`--probe`). CI (`.github/workflows/ci.yml`) runs the same on every pull request
-and push to `main`; its `ci` job passes only when they did.
+and push to `master`; its `ci` job passes only when they did.
