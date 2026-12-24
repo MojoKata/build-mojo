@@ -960,9 +960,18 @@ class MacRunner(unittest.TestCase):
         env.update(more)
         out = open(err, "w")
         self.addCleanup(out.close)
+        # in a process group of its own, as launchd runs it, so what's left of it when a test fails
+        # is killed with it, as launchd kills the group (its slots, their naps)
         loop = subprocess.Popen(["sh", SCRIPT, "--loop"], env=env, stdout=out, stderr=out,
-                                stdin=subprocess.DEVNULL)
-        self.addCleanup(lambda: loop.poll() is not None or (loop.kill(), loop.wait()))
+                                stdin=subprocess.DEVNULL, start_new_session=True)
+
+        def kill_group():
+            try:
+                os.killpg(loop.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            loop.wait()
+        self.addCleanup(kill_group)
         return loop, err
 
     def stop_loop(self, loop):
