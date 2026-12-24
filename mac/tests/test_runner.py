@@ -6,7 +6,9 @@ makes the clones isolated, a golden VM off build-mojo's network refused, and the
 while they aren't), the organization it serves (BUILD_MOJO_ORG: its runner group, kept to the
 projects files' repositories, just-in-time runners there with the labels of the projects that list
 the Mac, the guard and the projects files given to the golden VM, and no repository's variable
-written), and the loop's slots (BUILD_MOJO_RUNNER_COUNT: one or
+written), the job needs (each project's .build-mojo/project.json, read for the projects that list
+the Mac, checked strictly, given to the golden VM by rustup and cargo only when they change, on the
+jobs' PATH from the runner's .env, and said by --status and --probe), and the loop's slots (BUILD_MOJO_RUNNER_COUNT: one or
 two clones at once, each its own, and --probe's beside them), against stand-ins for macOS's, gh's
 (fake_gh.py, GitHub's API as a state file), ssh's, pf's and Fusion's commands that log how they're
 called. $TEST_SH names the shell that `sh` is for the script (bash or dash; the system's sh when not
@@ -151,6 +153,16 @@ block return in quick on ! lo0 inet from 172.22.0.0/24 to { 0.0.0.0/8, 10.0.0.0/
 pass in quick on ! lo0 inet from 172.22.0.0/24 to any keep state
 """
 
+# A project's needs file, as HudKata's is, and its toolchain file (with a quote, which the golden VM
+# gets as it is)
+NEEDS = '{ "rust": { "toolchain-file": "rust-toolchain.toml" }, "cargo-install": ["cargo-llvm-cov@0.9.4"] }\n'
+TOOLCHAIN = """# The Rust every build uses, locally and in CI: rustup reads it and installs this one ('quoted').
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt", "llvm-tools-preview"]
+profile = "minimal"
+"""
+
 # Each stand-in logs its name and arguments to $STUB_LOG, then does as below. $STUB_ARCH is the
 # Mac's chip as uname -m says it, $STUB_ARM64 sysctl's hw.optional.arm64 (empty: Intel's none).
 STUBS = {
@@ -200,6 +212,8 @@ STUBS = {
         # (each its own file, as two slots' clones are reached at once)
         'n=$(ls "$STUB_DIR" | grep -c "^ssh-stdin" || true)-$$\n'
         'if [ ! -t 0 ]; then cat > "$STUB_DIR/ssh-stdin-$n"; fi\n'
+        # with $STUB_PROVISION_FAIL, the golden VM's provisioning fails
+        'if [ -n "${STUB_PROVISION_FAIL:-}" ] && grep -q vmware-resolutionSet "$STUB_DIR/ssh-stdin-$n" 2>/dev/null; then exit 1; fi\n'
         'if grep -q "build-mojo-provision: the end" "$STUB_DIR/ssh-stdin-$n" 2>/dev/null; then\n'
         '    echo "ok    in the clone: (stand-in) every check"\n'
         "fi\n"
@@ -1478,6 +1492,334 @@ class MacRunner(unittest.TestCase):
             self.assertEqual(out.returncode, 0, (args, out.stdout + out.stderr))
         self.no_writes_but_runners()
         self.assertFalse(any("variable" in c for c in self.calls("gh")))
+
+    # --- the job needs: each project's .build-mojo/project.json -----------------------------------
+
+    def set_needs(self, needs=None, toolchain=None, repo="MojoKata/HudKata", branch="master",
+                  toolchain_path="rust-toolchain.toml"):
+        """REPO's files at BRANCH on GitHub: its needs file NEEDS (None: none, a 404) and its
+        toolchain file TOOLCHAIN at TOOLCHAIN_PATH (None: none)."""
+        state = self.get_github()
+        files = {}
+        if needs is not None:
+            files[".build-mojo/project.json"] = needs
+        if toolchain is not None:
+            files[toolchain_path] = toolchain
+        state.setdefault("contents", {}).setdefault(repo, {})[branch] = files
+        self.set_github(state)
+
+    def needs_calls(self):
+        return [c for c in self.calls("gh") if "/contents/" in c]
+
+    def test_the_needs_are_read_for_the_projects_that_list_this_mac_alone(self):
+        self.project("other", repo="MojoKata/Other", macs=["apple-silicon"],
+                     labels={"apple-silicon": ["self-hosted", "other-mac"]})
+        self.pf_installed()
+        self.set_needs(NEEDS, TOOLCHAIN)
+        self.set_needs(NEEDS, TOOLCHAIN, repo="MojoKata/Other")
+        out = self.run_script("intel")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        # HudKata's, from its repository at its branch, by the raw media type; not Other's
+        raw = "api -H Accept: application/vnd.github.raw+json repos/MojoKata/HudKata/contents/"
+        self.assertEqual(self.needs_calls(), [raw + ".build-mojo/project.json?ref=master",
+                                              raw + "rust-toolchain.toml?ref=master"])
+        self.assertIn("what the projects' jobs need, which the golden VM doesn't have yet (hudkata), goes in now: "
+                      "hudkata: rust-toolchain.toml, cargo-llvm-cov 0.9.4", out.stderr)
+        # recorded by their contents' SHA-256
+        sha = lambda t: hashlib.sha256(t.encode()).hexdigest()
+        self.assertEqual(read(os.path.join(self.state, "needs")),
+                         f"hudkata .build-mojo/project.json {sha(NEEDS)}\nhudkata rust-toolchain.toml {sha(TOOLCHAIN)}\n")
+        self.assertFalse(os.path.exists(os.path.join(self.state, "needs.x")))
+        # and given to the golden VM, each file as it is
+        sent = self.guest_script(having="vmware-resolutionSet")
+        self.assertIn("NEEDS='1'\n", sent)
+        payload = sent[sent.index("MAC_NAME='intel'\n"):sent.index("\nset -eu\nrm -f \"$0\"")]
+        vm = os.path.join(self.tmp.name, "vm")
+        os.makedirs(vm)
+        made = subprocess.run(["sh", "-c", payload + '\nneeds_text "$1"', "sh", vm], capture_output=True, text=True)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        self.assertEqual(sorted(os.listdir(vm)), ["hudkata"])
+        self.assertEqual(sorted(os.listdir(os.path.join(vm, "hudkata"))), ["cargo-install", "rust-toolchain.toml"])
+        self.assertEqual(read(os.path.join(vm, "hudkata", "rust-toolchain.toml")), TOOLCHAIN)
+        self.assertEqual(read(os.path.join(vm, "hudkata", "cargo-install")), "cargo-llvm-cov 0.9.4\n")
+
+    def test_a_404_is_no_needs(self):
+        self.pf_installed()
+        out = self.run_script("intel")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(len(self.needs_calls()), 1, self.needs_calls())
+        self.assertEqual(read(os.path.join(self.state, "needs")), "hudkata none\n")
+        self.assertIn("goes in now: hudkata: nothing", out.stderr)
+        # recorded, so the next setting up has nothing new to give it
+        self.forget()
+        out = self.run_script("intel")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("what the projects' jobs need, as the golden VM has it, so nothing new: hudkata: nothing",
+                      out.stderr)
+        self.assertIn("NEEDS=''\n", self.guest_script(having="vmware-resolutionSet"))
+
+    def test_a_needs_file_it_cant_use_stops_setting_it_up(self):
+        self.pf_installed()
+        at = "MojoKata/HudKata's .build-mojo/project.json, at its master (the project hudkata's job needs)"
+        for needs, toolchain, why in (
+            ("not json", TOOLCHAIN, "not JSON"),
+            ('["rust"]', TOOLCHAIN, "not a JSON object"),
+            ('{"rust": {"toolchain-file": "rust-toolchain.toml"}, "brew": ["jq"]}', TOOLCHAIN,
+             "brew: a key this script doesn't read (only rust, its toolchain-file, and cargo-install)"),
+            ('{"rust": {"toolchain-file": "rust-toolchain.toml", "version": "1.0"}}', TOOLCHAIN,
+             "rust.version: a key this script doesn't read"),
+            ('{"rust": "1.100.1"}', TOOLCHAIN, "rust: not an object"),
+            ('{"rust": {}}', TOOLCHAIN, "rust.toolchain-file: not a path of letters, digits and ._/-"),
+            ('{"rust": {"toolchain-file": "../rust-toolchain.toml"}}', TOOLCHAIN,
+             "rust.toolchain-file: a path in the project's repository to its rust-toolchain.toml (or rust-toolchain), "
+             "not '../rust-toolchain.toml'"),
+            ('{"rust": {"toolchain-file": "Cargo.toml"}}', TOOLCHAIN, "not 'Cargo.toml'"),
+            ('{"rust": {"toolchain-file": "rust-toolchain.toml"}, "cargo-install": "cargo-llvm-cov@0.9.4"}', TOOLCHAIN,
+             "cargo-install: not a list"),
+            ('{"rust": {"toolchain-file": "rust-toolchain.toml"}, "cargo-install": ["cargo-llvm-cov"]}', TOOLCHAIN,
+             'cargo-install: "cargo-llvm-cov" is not CRATE@VERSION, as cargo-llvm-cov@0.9.4'),
+            ('{"rust": {"toolchain-file": "rust-toolchain.toml"}, "cargo-install": ["x@^1.0"]}', TOOLCHAIN,
+             'cargo-install: "x@^1.0" is not CRATE@VERSION'),
+            ('{"rust": {"toolchain-file": "rust-toolchain.toml"}, "cargo-install": ["a@1.0.0", "a@1.0.1"]}', TOOLCHAIN,
+             "cargo-install: a more than once"),
+            ('{"cargo-install": ["cargo-llvm-cov@0.9.4"]}', TOOLCHAIN,
+             "cargo-install needs rust.toolchain-file, the toolchain its crates are built with"),
+        ):
+            self.set_needs(needs, toolchain)
+            self.forget()
+            out = self.run_script("intel")
+            self.assertEqual(out.returncode, 1, needs)
+            self.assertIn(f"{at} isn't one this script can use: ", out.stderr, needs)
+            self.assertIn(why, out.stderr, needs)
+            self.assertIn("setting it up stops here, with nothing changed", out.stderr, needs)
+            # before anything changed: the loop, the golden VM, the group
+            self.assertFalse(any(c.startswith(("bootout", "bootstrap")) for c in self.calls("launchctl")), needs)
+            self.assertEqual(self.calls("vmrun"), [], needs)
+            self.assertFalse(any(" -X " in c for c in self.calls("gh")), needs)
+        # the toolchain file it names not there
+        self.set_needs(NEEDS, None)
+        out = self.run_script("intel")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn(f"{at} names the toolchain file rust-toolchain.toml (rust.toolchain-file), which isn't in "
+                      "MojoKata/HudKata at its master", out.stderr)
+        # GitHub not answering: stopped too, saying so
+        self.set_github(dict(self.get_github(), deny=["repos/MojoKata/HudKata/contents"]))
+        out = self.run_script("intel")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn(f"GitHub didn't give {at}: gh: Resource not accessible", out.stderr)
+        # --probe says it, and goes on
+        self.set_github(dict(self.get_github(), deny=[]))
+        self.set_needs('{"later": 1}', TOOLCHAIN)
+        probe = self.run_script("intel", "--probe")
+        self.assertEqual(probe.returncode, 1)
+        self.assertIn(f"FAIL  {at} isn't one this script can use: later: a key", probe.stdout)
+        self.assertIn("setting it up stops on it", probe.stdout)
+        self.assertIn("ok    the clone stopped and deleted", probe.stdout)
+
+    def test_the_golden_vm_is_given_them_only_when_they_change(self):
+        self.pf_installed()
+        self.set_needs(NEEDS, TOOLCHAIN)
+        self.assertEqual(self.run_script("intel").returncode, 0)
+        self.assertIn("NEEDS='1'\n", self.guest_script(having="vmware-resolutionSet"))
+        # the same: nothing new
+        self.forget()
+        out = self.run_script("intel")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("as the golden VM has it, so nothing new: hudkata: rust-toolchain.toml, cargo-llvm-cov 0.9.4",
+                      out.stderr)
+        sent = self.guest_script(having="vmware-resolutionSet")
+        self.assertIn("NEEDS=''\n", sent)
+        self.assertNotIn("mkdir -p \"$1/hudkata\"", sent)
+        # a new toolchain: given again, and recorded
+        newer = TOOLCHAIN.replace("1.100.1", "1.101.0")
+        self.set_needs(NEEDS, newer)
+        self.forget()
+        out = self.run_script("intel")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("which the golden VM doesn't have yet (hudkata), goes in now", out.stderr)
+        self.assertIn("NEEDS='1'\n", self.guest_script(having="vmware-resolutionSet"))
+        self.assertIn(hashlib.sha256(newer.encode()).hexdigest(), read(os.path.join(self.state, "needs")))
+        # a failed setting up records nothing: the next one gives them again
+        self.set_needs(NEEDS.replace("0.9.4", "0.9.5"), newer)
+        before = read(os.path.join(self.state, "needs"))
+        self.forget()
+        out = self.run_script("intel", STUB_PROVISION_FAIL="1")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("the golden VM's provisioning failed", out.stderr)
+        self.assertEqual(read(os.path.join(self.state, "needs")), before)
+        self.forget()
+        self.assertEqual(self.run_script("intel").returncode, 0)
+        self.assertIn("NEEDS='1'\n", self.guest_script(having="vmware-resolutionSet"))
+        self.assertNotEqual(read(os.path.join(self.state, "needs")), before)
+
+    def test_status_and_probe_say_when_the_golden_vm_has_other_needs(self):
+        self.pf_installed()
+        # set up before the script read them: no record
+        status = self.run_script("intel", "--status")
+        self.assertIn("the golden VM has no record of what the projects' jobs need (.build-mojo/project.json in each "
+                      "one's repository; set up before the script read them): mac/runner.sh gives it them; meanwhile "
+                      "those jobs install what they need themselves, which is slower", status.stdout)
+        self.set_needs(NEEDS, TOOLCHAIN)
+        self.assertEqual(self.run_script("intel").returncode, 0)
+        status = self.run_script("intel", "--status")
+        self.assertIn("what the projects' jobs need, as the golden VM has it: hudkata: rust-toolchain.toml, "
+                      "cargo-llvm-cov 0.9.4\n", status.stdout)
+        self.forget()
+        probe = self.run_script("intel", "--probe")
+        self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
+        self.assertIn("ok    what the projects' jobs need (.build-mojo/project.json in each one's repository): "
+                      "hudkata: rust-toolchain.toml, cargo-llvm-cov 0.9.4", probe.stdout)
+        self.assertNotIn("differs", probe.stdout)
+        # the clone checked for them
+        checks = self.guest_script(having="the jobs' PATH, from the runner's .env")
+        self.assertIn("NEEDS='1'\n", checks)
+        self.assertIn("mkdir -p \"$1/hudkata\"", checks)
+        self.assertEqual(subprocess.run(["sh", "-n", "-c", checks]).returncode, 0)
+        # those checks, run on the jobs' PATH with stand-ins for rustc and cargo: ok while the
+        # toolchain is there (rustup installs nothing) and cargo lists the crate, else FAIL
+        jobs = os.path.join(self.tmp.name, "jobs-bin")
+        os.makedirs(jobs)
+        for name, body in (("rustc", '[ "$RUSTUP_AUTO_INSTALL" = 0 ] && [ -f rust-toolchain.toml ] && [ -z "$NO_TOOLCHAIN" ]'),
+                           ("cargo", '[ "$*" = "install --list" ] && echo "cargo-llvm-cov v${CRATE_V:-0.9.4}:" '
+                                     '&& echo "    cargo-llvm-cov"')):
+            self.write(os.path.join(jobs, name), "#!/bin/sh\n" + body + "\n")
+            os.chmod(os.path.join(jobs, name), 0o755)
+        lines = checks.splitlines(True)
+        helpers = "".join(l for l in lines if l.startswith(("ok() {", "no() {", "check() {")))
+        part = self.guest_part(checks, "# What the projects' jobs need, when the host says",
+                               "check \"GitHub's runner, with none registered\"")
+        prefix = checks[:checks.index("\nset -u\nrm -f \"$0\"")]
+
+        def needs_checks(**env):
+            script = prefix + "\nset -u\nfails=0\n" + helpers + f"jp='{jobs}:/usr/bin:/bin'\n" + part + 'echo "fails $fails"\n'
+            return subprocess.run(["sh", "-c", script], env=dict({"PATH": os.environ["PATH"]}, **env),
+                                  capture_output=True, text=True, timeout=30).stdout
+        self.assertEqual(needs_checks(), "ok    in the clone: hudkata's toolchain, as its rust-toolchain.toml names it\n"
+                                         "ok    in the clone: hudkata's cargo-llvm-cov 0.9.4, installed by cargo\nfails 0\n")
+        out = needs_checks(NO_TOOLCHAIN="1", CRATE_V="0.9.3")
+        self.assertIn("FAIL  in the clone: hudkata's toolchain, as its rust-toolchain.toml names it: mac/runner.sh gives "
+                      "the golden VM what the projects' jobs need again once its record of them, ~/.build-mojo/mac/needs "
+                      "on the Mac, is deleted", out)
+        self.assertIn("FAIL  in the clone: hudkata's cargo-llvm-cov 0.9.4, installed by cargo", out)
+        self.assertIn("fails 2", out)
+        # changed on the project's branch since
+        self.set_needs(NEEDS.replace("0.9.4", "0.9.5"), TOOLCHAIN)
+        stale = ("what the projects' jobs need (.build-mojo/project.json in each one's repository) differs from what "
+                 "the golden VM has (hudkata): mac/runner.sh gives it them; meanwhile those jobs install what they "
+                 "need themselves, which is slower")
+        self.assertIn(stale + "\n", self.run_script("intel", "--status").stdout)
+        self.forget()
+        probe = self.run_script("intel", "--probe")
+        self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
+        self.assertIn("WARN  " + stale, probe.stdout)
+        self.assertIn("NEEDS=''\n", self.guest_script(having="the jobs' PATH, from the runner's .env"))
+        # nothing was changed by either
+        self.assertNotIn("0.9.5", read(os.path.join(self.state, "needs")))
+        self.assertFalse(os.path.exists(os.path.join(self.state, "needs.x")))
+
+    def guest_part(self, sent, start, end):
+        """The part of the provisioning SENT from the line START to the line END, not including it."""
+        i = sent.index("\n" + start) + 1
+        return sent[i:sent.index("\n" + end, i) + 1]
+
+    def test_the_golden_vm_gets_rustup_by_its_pin_then_each_toolchain_and_crate(self):
+        self.pf_installed()
+        self.set_needs(NEEDS, TOOLCHAIN)
+        self.assertEqual(self.run_script("intel").returncode, 0)
+        sent = self.guest_script(having="vmware-resolutionSet")
+        # the Intel release, by its pin
+        self.assertIn("RUSTUP_VERSION='1.29.4' RUSTUP_TRIPLE='x86_64-apple-darwin' RUSTUP_SHA256="
+                      "'f97e49b1b02ec47930267463c8f1167971e1cef8b664ef98eabb891cdd420d40'\n", sent)
+        # the provisioning's rust, run with stand-ins: curl serves a rustup-init that installs rustup's
+        # and cargo's, each logging what it's asked and where
+        vm = os.path.join(self.tmp.name, "vm")
+        stubs = os.path.join(self.tmp.name, "vm-stubs")
+        os.makedirs(stubs)
+        log = os.path.join(self.tmp.name, "vm.log")
+        init = ('#!/bin/sh\necho "rustup-init $*" >> "$VM_LOG"\nmkdir -p "$HOME/.cargo/bin"\n'
+                'cp "$VM_STUBS/rustup" "$VM_STUBS/cargo" "$HOME/.cargo/bin/"\n')
+        os.makedirs(os.path.join(stubs, "bin"))
+        for name, body in (
+            ("bin/curl", 'for a do last=$a; done\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && o=$2; shift; done\n'
+                         'echo "curl $last" >> "$VM_LOG"\ncp "$VM_STUBS/rustup-init" "$o"\nprintf %s "$last"'),
+            ("rustup-init", init[len("#!/bin/sh\n"):-1]),
+            ("rustup", 'echo "rustup $* in $PWD" >> "$VM_LOG"\ncat rust-toolchain.toml > "$VM_LOG.toolchain"'),
+            ("cargo", 'echo "cargo $* in $PWD" >> "$VM_LOG"'),
+        ):
+            self.write(os.path.join(stubs, name), "#!/bin/sh\n" + body + "\n")
+            os.chmod(os.path.join(stubs, name), 0o755)
+        prefix = sent[:sent.index("\nset -eu\nrm -f \"$0\"")]
+        helpers = self.guest_part(sent, "say() {", "PATH=$HOME/.cargo/bin:")
+        rust = self.guest_part(sent, "# rustup, with no toolchain of its own", "# GitHub's runner, with no runner")
+
+        def provision(sha=None, needs=True):
+            pin = f"RUSTUP_SHA256='{sha or hashlib.sha256(init.encode()).hexdigest()}'\n"
+            script = ((prefix if needs else prefix.replace("\nNEEDS='1'\n", "\nNEEDS=''\n")) + "\n" + pin + "set -eu\n" + helpers + 'TMP=$(mktemp -d)\nCHANGED=\n'
+                      'changed() { CHANGED="$CHANGED $*"; }\n' + rust + 'echo "changed:$CHANGED"\n')
+            env = {"PATH": f"{vm}/.cargo/bin:{stubs}/bin:{self.bin}:{os.environ['PATH']}", "HOME": vm,
+                   "VM_LOG": log, "VM_STUBS": stubs, "STUB_LOG": self.log, "STUB_DIR": self.stub_dir}
+            return subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True, timeout=30)
+        os.makedirs(vm)
+        # a rustup-init whose SHA-256 isn't the pin: stopped before it runs
+        out = provision(sha="0" * 64)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn(f"SHA-256 {hashlib.sha256(init.encode()).hexdigest()}, not the pinned {'0' * 64}", out.stderr)
+        self.assertFalse(os.path.exists(os.path.join(vm, ".cargo")))
+        os.remove(log)
+        out = provision()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        lines = read(log).splitlines()
+        self.assertEqual(lines[:2], [
+            "curl https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-apple-darwin/rustup-init",
+            "rustup-init -y --no-modify-path --default-toolchain none --profile minimal"])
+        self.assertRegex(lines[2], r"^rustup toolchain install --no-self-update in .*/needs/hudkata$")
+        self.assertRegex(lines[3], r"^cargo install --locked cargo-llvm-cov --version 0\.9\.4 in .*/needs/hudkata$")
+        self.assertEqual(len(lines), 4, lines)
+        # rustup read the project's own file, as it is
+        self.assertEqual(read(log + ".toolchain"), TOOLCHAIN)
+        self.assertIn("changed: needs", out.stdout)
+        # rustup there: not fetched again; the needs not wanted: nothing installed
+        os.remove(log)
+        out = provision()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertNotIn("curl", read(log))
+        os.remove(log)
+        self.assertIn("\nNEEDS='1'\n", prefix)
+        out = provision(needs=False)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertFalse(os.path.exists(log))
+        self.assertIn("changed:\n", out.stdout)
+
+    def test_the_jobs_path_has_cargos_bin_from_the_runners_env(self):
+        self.pf_installed()
+        self.assertEqual(self.run_script("intel").returncode, 0)
+        sent = self.guest_script(having="vmware-resolutionSet")
+        self.assertEqual(subprocess.run(["sh", "-n", "-c", sent]).returncode, 0)
+        path_line = next(l for l in sent.splitlines() if l.startswith("PATH=$HOME/.cargo/bin:"))
+        put = next(l for l in sent.splitlines() if l.startswith("put() {"))
+        env_part = self.guest_part(sent, "touch .env", "\n# In a clone, the runner for one job")
+        vm = os.path.join(self.tmp.name, "vm")
+        root = os.path.join(vm, "build-mojo-runner")
+        os.makedirs(root)
+        # what config.sh's env.sh left, with a PATH of its own, and what setting it up wrote before
+        self.write(os.path.join(root, ".env"), "LANG=en_US.UTF-8\nPATH=/usr/bin:/bin\n"
+                                               "ACTIONS_RUNNER_HOOK_JOB_STARTED=/old\n")
+        script = (path_line + "\nexport PATH\nset -eu\nTMP=$(mktemp -d)\nCHANGED=\n"
+                  'changed() { CHANGED="$CHANGED $*"; }\n' + put + f"\nROOT='{root}'\ncd \"$ROOT\"\n" + env_part)
+        out = subprocess.run(["sh", "-c", script], env={"HOME": vm, "PATH": os.environ["PATH"]},
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(read(os.path.join(root, ".env")).splitlines(), [
+            "LANG=en_US.UTF-8",
+            f"ACTIONS_RUNNER_HOOK_JOB_STARTED={root}/build-mojo-guard.sh",
+            f"PATH={vm}/.cargo/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        ])
+        # and --probe's clone checks what the jobs find on that PATH
+        self.forget()
+        self.run_script("intel", "--probe")
+        checks = self.guest_script(having="the jobs' PATH, from the runner's .env")
+        self.assertIn("jp=$(sed -n 's/^PATH=//p' \"$R/.env\"", checks)
+        self.assertIn("\"PATH='$jp'; command -v rustup && command -v cargo && command -v git", checks)
 
     # --- BUILD_MOJO_RUNNER_COUNT: the loop's slots ------------------------------------------------
 

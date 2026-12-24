@@ -79,6 +79,22 @@
 # a commit to build-mojo that takes it out of `macs`, and while a Mac is down (asleep, stopped) the
 # jobs routed to it wait (GitHub fails them after a day). There's no switch.
 #
+# The job needs: the golden VM has what the projects' jobs need, so the fastest build loads the Mac
+# least and no job downloads its toolchain each time. Each project that lists this Mac says it in
+# its own repository, .build-mojo/project.json at its branch (its projects file's `branch`), read
+# through GitHub's API by gh's login (a 404: it needs nothing): rust.toolchain-file, the path of its
+# rust-toolchain.toml, and cargo-install, crates as CRATE@VERSION (README.md, "Job needs"). It's
+# checked strictly (no other key, every entry of its shape), and one that isn't stops the setting
+# up, naming the project and the file, before anything changes. It grants no trust, which is the
+# projects files' alone. Step 5 copies each toolchain file into a folder of its own in the VM, where
+# `rustup toolchain install` reads it itself (its channel, components and profile), then builds each
+# crate with that toolchain (cargo install --locked CRATE --version VERSION) into ~/.cargo/bin, on
+# the jobs' PATH. It's recorded (~/.build-mojo/mac/needs: each project's needs file and toolchain
+# file by their SHA-256), and given again only when that changes, or to a golden VM made anew: else
+# nothing new is installed. --status and --probe read them again and say when they differ from what
+# the golden VM has, which mac/runner.sh then gives it; meanwhile those jobs still work, installing
+# what they need themselves (rustup reads their rust-toolchain.toml), only slower.
+#
 # Two runners at once: BUILD_MOJO_RUNNER_COUNT, 1 (the default) or 2, is how many clones the loop
 # keeps at once, each with its own just-in-time runner, so two jobs run at once (two runners online
 # with the same labels take two jobs; nothing in a project changes). Setting it up writes it
@@ -118,9 +134,10 @@
 #      sudo for admin, FileVault off, sleep and the screen lock off, the command line tools (from
 #      Apple's software update, as Homebrew's installer gets them), and python.org's Python, its
 #      installer checked by its SHA-256, if there's no Python of 3.11 or later; the disk grown to the
-#      VM's size; rustup, its release checked by its SHA-256 (a job
-#      installs the toolchain rust-toolchain.toml names); GitHub's runner (actions/runner), its
-#      release checked by its SHA-256, with no runner registered (each clone gets its own, step 7);
+#      VM's size; rustup, its release checked by its SHA-256, and what the projects' jobs need (the
+#      job needs, above) when it doesn't have that yet; GitHub's runner (actions/runner), its
+#      release checked by its SHA-256, with no runner registered (each clone gets its own, step 7),
+#      its .env giving the jobs the PATH of the provisioning, ~/.cargo/bin first;
 #      a LaunchAgent in admin's GUI session that, at login, waits for a just-in-time configuration
 #      and starts the runner with it, for one job; a job-started hook (the guard, below); and the
 #      grants the end-to-end tests need, written to the system's and admin's TCC databases as Cirrus
@@ -1574,6 +1591,164 @@ projects_record() {
     mv "$SET_UP.new" "$SET_UP"
 }
 
+# --- what the projects' jobs need (the job needs, above) -----------------------------------------
+# Each project's own NEEDS_FILE, in its repository at its branch (its projects file's repo and
+# branch); NEEDS_RECORD, what the golden VM was given, a line for each project that lists this Mac:
+# "NAME none" (it has no needs file), else "NAME PATH SHA-256" for its needs file and for its
+# toolchain file, by their contents. NEEDS_DIR is where needs_get read them, once it has.
+NEEDS_FILE=.build-mojo/project.json
+NEEDS_RECORD=$STATE/needs
+NEEDS_DIR=
+# The needs file's fields, a line each ("toolchain PATH", "cargo CRATE VERSION"), each string checked
+# to be of its shape (so no line holds two); "bad WHY" for a field that isn't, "extra KEY" for a key
+# this script doesn't read. No key is required: {} needs nothing.
+# shellcheck disable=SC2016 # jq's variables
+JQ_NEEDS='
+def safe: type == "string" and length > 0 and length <= 200
+    and (explode | all(.[]; (. >= 48 and . <= 57) or (. >= 65 and . <= 90) or (. >= 97 and . <= 122)
+        or . == 45 or . == 46 or . == 47 or . == 95));
+def crate: type == "string"
+    and test("^[A-Za-z][A-Za-z0-9_-]{0,63}@[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z.-]+)?([+][0-9A-Za-z.-]+)?$");
+if type != "object" then "bad not a JSON object" else
+    (keys[] | select(. != "rust" and . != "cargo-install") | "extra \(if safe then . else "?" end)"),
+    (if has("rust") | not then empty
+     elif (.rust | type) != "object" then "bad rust: not an object"
+     else (.rust | keys[] | select(. != "toolchain-file") | "extra rust.\(if safe then . else "?" end)"),
+         (if (.rust["toolchain-file"] | safe) then "toolchain \(.rust["toolchain-file"])"
+          else "bad rust.toolchain-file: not a path of letters, digits and ._/-" end)
+     end),
+    (if has("cargo-install") | not then empty
+     elif (.["cargo-install"] | type) != "array" then "bad cargo-install: not a list"
+     else .["cargo-install"][] | if crate then "cargo \(sub("@"; " "))"
+         else "bad cargo-install: \(tojson | .[0:80]) is not CRATE@VERSION, as cargo-llvm-cov@0.9.4" end
+     end)
+end'
+
+# needs_read FILE: its needs, NEED_TOOLCHAIN (the toolchain file's path in the project's repository,
+# or nothing) and NEED_CARGO ("CRATE VERSION" lines), or a failure, WHY saying why
+needs_read() {
+    NEED_TOOLCHAIN='' NEED_CARGO=''
+    if ! lines=$(jq -r "$JQ_NEEDS" "$1" 2>/dev/null); then WHY="not JSON"; return 1; fi
+    bad=
+    while IFS=' ' read -r tag v; do
+        case $tag in
+            toolchain) NEED_TOOLCHAIN=$v ;;
+            cargo)
+                case " $(printf '%s' "$NEED_CARGO" | cut -d' ' -f1 | tr '\n' ' ') " in
+                    *" ${v%% *} "*) bad="${bad:+$bad; }cargo-install: ${v%% *} more than once" ;;
+                    *) NEED_CARGO="$NEED_CARGO$v
+" ;;
+                esac ;;
+            extra) bad="${bad:+$bad; }$v: a key this script doesn't read (only rust, its toolchain-file, and cargo-install)" ;;
+            bad) bad="${bad:+$bad; }$v" ;;
+            '') ;;
+            *) bad="${bad:+$bad; }a key jq couldn't read" ;;
+        esac
+    done <<EOF
+$lines
+EOF
+    # a file of the repository's, named as rustup reads it, so its copy in the VM is read the same
+    case $NEED_TOOLCHAIN in
+        '') ;;
+        /* | -* | ./* | *..* | *//* | */./*) bad="${bad:+$bad; }rust.toolchain-file: a path in the project's repository to its rust-toolchain.toml (or rust-toolchain), not '$NEED_TOOLCHAIN'" ;;
+        rust-toolchain.toml | rust-toolchain | */rust-toolchain.toml | */rust-toolchain) ;;
+        *) bad="${bad:+$bad; }rust.toolchain-file: a path in the project's repository to its rust-toolchain.toml (or rust-toolchain), not '$NEED_TOOLCHAIN'" ;;
+    esac
+    if [ -n "$NEED_CARGO" ] && [ -z "$NEED_TOOLCHAIN" ]; then
+        bad="${bad:+$bad; }cargo-install needs rust.toolchain-file, the toolchain its crates are built with"
+    fi
+    if [ -n "$bad" ]; then WHY=$bad; return 1; fi
+}
+
+# needs_one REPO PATH BRANCH FILE: REPO's PATH at BRANCH, through GitHub's API, to FILE; else a
+# failure, GOT none for a 404 (no such file there), else gh's error
+needs_one() {
+    if gh api -H 'Accept: application/vnd.github.raw+json' "repos/$1/contents/$2?ref=$3" > "$4" 2> "$4.err"; then
+        rm -f "$4.err"
+        return 0
+    fi
+    if grep -q 'HTTP 404' "$4.err"; then GOT=none; else GOT=$(head -n 1 "$4.err"); fi
+    rm -f "$4" "$4.err"
+    return 1
+}
+
+# needs_get DIR: the needs of the checkout's projects that list this Mac, each read from its
+# repository at its branch, into DIR as the golden VM gets them (NAME.json, its needs file; NAME/,
+# its toolchain file and cargo-install, its crates as "CRATE VERSION" lines), and DIR/record, as
+# NEEDS_RECORD would have them; else a failure, NEEDS_PROBLEM saying why: GitHub not answering, or
+# a needs file this script can't use
+needs_get() {
+    NEEDS_PROBLEM=
+    rm -rf "${1:?}"
+    mkdir -p "$1"
+    : > "$1/record"
+    for f in "$PROJECTS"/*.json; do
+        [ -f "$f" ] || continue
+        rb=$(jq -r --arg m "$MAC_NAME" 'select(.macs | index($m)) | "\(.repo) \(.branch)"' "$f")
+        [ -n "$rb" ] || continue
+        n=${f##*/}
+        n=${n%.json}
+        repo=${rb% *} branch=${rb#* }
+        at="$repo's $NEEDS_FILE, at its $branch (the project $n's job needs)"
+        if ! needs_one "$repo" "$NEEDS_FILE" "$branch" "$1/$n.json"; then
+            if [ "$GOT" = none ]; then echo "$n none" >> "$1/record"; continue; fi
+            NEEDS_PROBLEM="GitHub didn't give $at: $GOT"
+            return 1
+        fi
+        if ! needs_read "$1/$n.json"; then
+            NEEDS_PROBLEM="$at isn't one this script can use: $WHY (README.md, \"Job needs\")"
+            return 1
+        fi
+        echo "$n $NEEDS_FILE $(shasum -a 256 < "$1/$n.json" | cut -d' ' -f1)" >> "$1/record"
+        [ -n "$NEED_TOOLCHAIN" ] || continue
+        mkdir -p "$1/$n"
+        tc=$1/$n/${NEED_TOOLCHAIN##*/}
+        if ! needs_one "$repo" "$NEED_TOOLCHAIN" "$branch" "$tc"; then
+            if [ "$GOT" = none ]; then
+                NEEDS_PROBLEM="$at names the toolchain file $NEED_TOOLCHAIN (rust.toolchain-file), which isn't in $repo at its $branch"
+            else
+                NEEDS_PROBLEM="GitHub didn't give $repo's $NEED_TOOLCHAIN, at its $branch (the project $n's toolchain file): $GOT"
+            fi
+            return 1
+        fi
+        echo "$n $NEED_TOOLCHAIN $(shasum -a 256 < "$tc" | cut -d' ' -f1)" >> "$1/record"
+        if [ -n "$NEED_CARGO" ]; then printf '%s' "$NEED_CARGO" > "$1/$n/cargo-install"; fi
+    done
+}
+# needs_baked DIR: whether the needs needs_get read into DIR are what the golden VM was given
+needs_baked() { [ -f "$NEEDS_RECORD" ] && cmp -s "$1/record" "$NEEDS_RECORD"; }
+# needs_differ DIR: the projects whose needs in DIR differ from what the golden VM was given, space separated
+needs_differ() {
+    # shellcheck disable=SC2013 # the projects' names, a word each
+    for n in $(cut -d' ' -f1 "$1/record" "$NEEDS_RECORD" 2>/dev/null | sort -u); do
+        [ "$(grep "^$n " "$1/record")" = "$(grep "^$n " "$NEEDS_RECORD" 2>/dev/null)" ] || echo "$n"
+    done | tr '\n' ' ' | sed 's/ $//'
+}
+# needs_said DIR: the needs in DIR, for what the script says: "hudkata: rust-toolchain.toml,
+# cargo-llvm-cov 0.9.4", each project's, or none
+needs_said() {
+    ns=
+    # shellcheck disable=SC2013 # the projects' names, a word each
+    for n in $(cut -d' ' -f1 "$1/record" | sort -u); do
+        w=$(awk -v n="$n" -v f="$NEEDS_FILE" '$1 == n && $2 != "none" && $2 != f { print $2 }' "$1/record")
+        if [ -f "$1/$n/cargo-install" ]; then w="$w$(printf ', %s' "$(tr '\n' ',' < "$1/$n/cargo-install" | sed 's/,$//; s/,/, /g')")"; fi
+        ns="${ns:+$ns; }$n: ${w:-nothing}"
+    done
+    echo "${ns:-none}"
+}
+# What --status and --probe say when the needs in DIR aren't what the golden VM has
+needs_stale() {
+    if [ -f "$NEEDS_RECORD" ]; then
+        echo "what the projects' jobs need ($NEEDS_FILE in each one's repository) differs from what the golden VM has ($(needs_differ "$1")): mac/runner.sh gives it them; meanwhile those jobs install what they need themselves, which is slower"
+    else
+        echo "the golden VM has no record of what the projects' jobs need ($NEEDS_FILE in each one's repository; set up before the script read them): mac/runner.sh gives it them; meanwhile those jobs install what they need themselves, which is slower"
+    fi
+}
+# The needs needs_get read recorded as the golden VM's, once it has them
+needs_record() {
+    if [ -n "$NEEDS_DIR" ]; then cp "$NEEDS_DIR/record" "$NEEDS_RECORD"; fi
+}
+
 # --- the organization's runner group and runners (the organization, above) ----------------------
 # Where the runners are, for GitHub's API: the organization's
 RUNNERS_AT=orgs/$ORG/actions
@@ -2493,12 +2668,41 @@ for t in jq git python3; do command -v "$t" >/dev/null || die "no $t in the imag
 python3 -c 'import sys, venv; sys.exit(sys.version_info < (3, 11))' ||
     die "$(command -v python3) is $(python3 --version 2>&1): the packaging needs 3.11 or later"
 
-# rustup, with no toolchain: each job installs the one rust-toolchain.toml names
+# rustup, with no toolchain of its own: the projects' are below, and a job whose rust-toolchain.toml
+# names another installs that one itself
 if ! command -v rustup >/dev/null; then
     fetch "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/$RUSTUP_TRIPLE/rustup-init" \
         "$TMP/rustup-init" "$RUSTUP_SHA256"
     chmod +x "$TMP/rustup-init"
     "$TMP/rustup-init" -y --no-modify-path --default-toolchain none --profile minimal >/dev/null
+fi
+
+# What the projects' jobs need (their .build-mojo/project.json, which the host read), when the host
+# says the golden VM doesn't have it yet (NEEDS): for each project, its toolchain file in a folder of
+# its own, where rustup reads it itself (its channel, components and profile) and installs that
+# toolchain, kept at the pinned rustup (--no-self-update); then each crate it lists, built by that
+# toolchain into ~/.cargo/bin, on the jobs' PATH (below)
+if [ -n "$NEEDS" ]; then
+    mkdir "$TMP/needs"
+    needs_text "$TMP/needs"
+    for d in "$TMP/needs"/*; do
+        [ -d "$d" ] || continue
+        p=${d##*/}
+        for t in rust-toolchain.toml rust-toolchain; do
+            [ -f "$d/$t" ] || continue
+            say "$p's toolchain, as its $t names it (rustup toolchain install)"
+            (cd "$d" && rustup toolchain install --no-self-update) < /dev/null >&2 ||
+                die "rustup toolchain install, by $p's $t, failed (above)"
+        done
+        [ -f "$d/cargo-install" ] || continue
+        while read -r c v; do
+            [ -n "$c" ] || continue
+            say "$p's $c $v (cargo install --locked)"
+            (cd "$d" && cargo install --locked "$c" --version "$v") < /dev/null >&2 ||
+                die "cargo install --locked $c --version $v, for $p, failed (above)"
+        done < "$d/cargo-install"
+    done
+    changed needs
 fi
 
 # GitHub's runner, with no runner registered: each clone gets its own, for one job
@@ -2542,8 +2746,12 @@ EOF
 put build-mojo-guard.sh "$TMP/guard"
 chmod 755 build-mojo-guard.sh
 touch .env
-grep -v '^ACTIONS_RUNNER_HOOK_JOB_STARTED=' .env > "$TMP/env" || true
+grep -v -e '^ACTIONS_RUNNER_HOOK_JOB_STARTED=' -e '^PATH=' .env > "$TMP/env" || true
 echo "ACTIONS_RUNNER_HOOK_JOB_STARTED=$ROOT/build-mojo-guard.sh" >> "$TMP/env"
+# The jobs' PATH, ~/.cargo/bin first (rustup, cargo and the projects' crates): the just-in-time
+# runner's run.sh reads no .path (only the runner's service, runsvc.sh, does), but its listener sets
+# each line of .env in its environment, which every job's steps inherit
+echo "PATH=$PATH" >> "$TMP/env"
 put .env "$TMP/env"
 
 # In a clone, the runner for one job: at admin's login, a LaunchAgent in that GUI session (the
@@ -2681,6 +2889,30 @@ guest_payload() {
         echo 'BUILD_MOJO_PROJECT_EOF'
     done
     echo '}'
+    needs_payload "$NEEDS_BAKE"
+}
+
+# needs_payload [WANT]: the projects' needs as needs_get read them (NEEDS_DIR), for the VM: NEEDS,
+# WANT, and needs_text DIR, which writes each project's folder in DIR (its toolchain file, its
+# cargo-install) when WANT is set, else nothing. Each file single-quoted whole, as a toolchain file
+# is another repository's text: no line of it can end a here-document.
+needs_payload() {
+    printf "NEEDS='%s'\n" "${1:-}"
+    echo 'needs_text() {'
+    echo ':'
+    if [ -n "${1:-}" ] && [ -n "$NEEDS_DIR" ]; then
+        for d in "$NEEDS_DIR"/*; do
+            [ -d "$d" ] || continue
+            echo "mkdir -p \"\$1/${d##*/}\""
+            for f in "$d"/*; do
+                [ -f "$f" ] || continue
+                printf "printf '%%s' '"
+                sed "s/'/'\\\\''/g" "$f"
+                printf "' > \"\$1/%s/%s\"\n" "${d##*/}" "${f##*/}"
+            done
+        done
+    fi
+    echo '}'
 }
 
 # guest_run: the script on stdin run in the VM as admin, after the values the host gives it; its
@@ -2756,7 +2988,8 @@ golden_make_tart() {
     if ! vm_exists "$VM"; then
         say "the golden VM $VM, from $IMAGE (about 27 GB to download, unless Tart has it)"
         mkdir -p "$STATE"
-        rm -f "$STATE/known_hosts"
+        # a new VM: none of what the projects' jobs need is in it yet
+        rm -f "$STATE/known_hosts" "$NEEDS_RECORD"
         # the image is the script's to delete (--remove) only if it pulls it now
         pulled=
         if list=$("$TART" list --source oci --format json 2>/dev/null) &&
@@ -2870,7 +3103,7 @@ golden_make_fusion() {
         # what a make that stopped left: the script's own folder, by the VM's name
         rm -rf "${d:?}"
         mkdir -p "$d"
-        rm -f "$STATE/known_hosts" "$BY_HAND"
+        rm -f "$STATE/known_hosts" "$BY_HAND" "$NEEDS_RECORD"
         "$VDISK" -c -s "${DISK}GB" -a lsilogic -t 0 "$d/$VM.vmdk" >/dev/null ||
             die "vmware-vdiskmanager couldn't make the disk (above)"
         fusion_vmx "$VM" > "$f.new" && vmx_net "$f.new" && mv "$f.new" "$f"
@@ -2980,10 +3213,22 @@ golden_down() {
 }
 
 # Steps 3 to 6: the golden VM made or set up again, then shut down and recorded as ready; on Fusion,
-# its install image detached and deleted, and its snapshot taken
+# its install image detached and deleted, and its snapshot taken. What the projects' jobs need, as
+# needs_get read it, goes in only when the golden VM doesn't have it yet (NEEDS_BAKE), and is
+# recorded with the rest; with nothing read (--probe without gh), nothing of it is.
+NEEDS_BAKE=
 golden_build() {
     golden_make
     rm -f "$READY"
+    NEEDS_BAKE=
+    if [ -z "$NEEDS_DIR" ]; then
+        :
+    elif needs_baked "$NEEDS_DIR"; then
+        say "what the projects' jobs need, as the golden VM has it, so nothing new: $(needs_said "$NEEDS_DIR")"
+    else
+        NEEDS_BAKE=1
+        say "what the projects' jobs need, which the golden VM doesn't have yet ($(needs_differ "$NEEDS_DIR")), goes in now: $(needs_said "$NEEDS_DIR")"
+    fi
     golden_up
     say "the golden VM is at $IP"
     vm_reach
@@ -3000,6 +3245,7 @@ golden_build() {
     fi
     echo "$VM" > "$READY"
     projects_record
+    needs_record
     say "the golden VM is ready, and shut down"
 }
 
@@ -3037,6 +3283,10 @@ setup() {
     mac_served
     on_this_mac
     count_check
+    # what the projects' jobs need, read before anything changes: a needs file it can't use stops it
+    needs_get "$STATE/needs.x" ||
+        die "$NEEDS_PROBLEM: setting it up stops here, with nothing changed"
+    NEEDS_DIR=$STATE/needs.x
     if [ "$BACKEND" = tart ]; then
         install_tart
         install_softnet
@@ -3058,6 +3308,7 @@ setup() {
     slots_take all 3600 || die "a --probe still has a slot after an hour: $(slots_held)"
     golden_build
     slots_release
+    rm -rf "${NEEDS_DIR:?}"
     isolated_within 180 || die "the golden VM is ready, but the loop isn't started: $(not_isolated). mac/runner.sh --probe checks a clone of it meanwhile"
     k=1
     while [ "$k" -le "$SLOTS" ]; do rm -f "$STATE/healthy$(slot_suffix "$k")"; k=$((k + 1)); done
@@ -3123,9 +3374,38 @@ esac
 check "admin logged in by itself (auto-login): the GUI session the runner runs in" \
     "no one is logged in at its screen (FileVault on, or admin's password not admin?): $again" \
     '[ "$(stat -f %Su /dev/console)" = admin ]'
-check "rustup, git, jq, the command line tools, a Python of 3.11 or later" "$again" \
-    'command -v rustup && command -v git && command -v jq && xcrun --find clang &&
-        python3 -c "import sys, venv; sys.exit(sys.version_info < (3, 11))"'
+# The jobs' PATH, as the runner's listener sets it from its .env, and what the jobs find on it
+jp=$(sed -n 's/^PATH=//p' "$R/.env" 2>/dev/null | tail -n 1)
+case :$jp: in
+    *":$HOME/.cargo/bin:"*) ok "the jobs' PATH, from the runner's .env: $jp" ;;
+    *) no "the jobs' PATH, from the runner's .env, is ${jp:-not there}, without $HOME/.cargo/bin: $again" ;;
+esac
+check "rustup, cargo, git, jq, the command line tools, a Python of 3.11 or later, on the jobs' PATH" "$again" \
+    "PATH='$jp'; command -v rustup && command -v cargo && command -v git && command -v jq && xcrun --find clang &&
+        python3 -c 'import sys, venv; sys.exit(sys.version_info < (3, 11))'"
+# What the projects' jobs need, when the host says it's what the golden VM was given (NEEDS): each
+# project's toolchain, as its toolchain file names it, installed (rustup installs nothing here), and
+# each of its crates, as cargo lists what it installed
+needs_again="mac/runner.sh gives the golden VM what the projects' jobs need again once its record of them, ~/.build-mojo/mac/needs on the Mac, is deleted"
+if [ -n "$NEEDS" ]; then
+    nd=$(mktemp -d)
+    needs_text "$nd"
+    for d in "$nd"/*; do
+        [ -d "$d" ] || continue
+        for t in rust-toolchain.toml rust-toolchain; do
+            [ -f "$d/$t" ] || continue
+            check "${d##*/}'s toolchain, as its $t names it" "$needs_again" \
+                "cd '$d' && PATH='$jp' RUSTUP_AUTO_INSTALL=0 rustc --version < /dev/null"
+        done
+        [ -f "$d/cargo-install" ] || continue
+        while read -r c v; do
+            [ -n "$c" ] || continue
+            check "${d##*/}'s $c $v, installed by cargo" "$needs_again" \
+                "cd '$d' && PATH='$jp' RUSTUP_AUTO_INSTALL=0 cargo install --list < /dev/null | grep -qxF '$c v$v:'"
+        done < "$d/cargo-install"
+    done
+    rm -rf "$nd"
+fi
 check "GitHub's runner, with none registered" "$again" "[ -x '$R/config.sh' ] && [ ! -e '$R/.runner' ]"
 check "the guard, the runner's job-started hook, with the routing rule and the projects files" "$again" \
     "[ -x '$R/build-mojo-guard.sh' ] && [ -f '$R/build-mojo-route.sh' ] && ls '$R'/build-mojo-projects/*.json &&
@@ -3218,6 +3498,16 @@ probe() {
     else
         report WARN "no projects file lists this Mac, $MAC_NAME (projects/*.json, their macs): setting it up stops"
     fi
+    # what their jobs need, from each one's repository, which setting it up gives the golden VM
+    if [ -n "$GH_PROBLEM" ]; then
+        report WARN "what the projects' jobs need: not read, as gh can't (above), so a golden VM set up now gets none of it"
+    elif needs_get "$STATE/needs.x"; then
+        NEEDS_DIR=$STATE/needs.x
+        report ok "what the projects' jobs need ($NEEDS_FILE in each one's repository): $(needs_said "$NEEDS_DIR")"
+    else
+        report FAIL "$NEEDS_PROBLEM: setting it up stops on it"
+        fails=$((fails + 1))
+    fi
     if [ "$BACKEND" = tart ]; then
         install_tart
         install_softnet
@@ -3236,6 +3526,7 @@ probe() {
         report ok "the golden VM $VM: ready, from before (mac/runner.sh sets it up again)"
         c=$(projects_changed)
         if [ -n "$c" ]; then report WARN "the golden VM's projects files differ from projects/ ($c): its guard has the old ones until mac/runner.sh sets it up again"; fi
+        if [ -n "$NEEDS_DIR" ] && ! needs_baked "$NEEDS_DIR"; then report WARN "$(needs_stale "$NEEDS_DIR")"; fi
     else
         # alone while it's set up: every slot, then all but the one for the clone given back
         mine=$SLOT
@@ -3274,7 +3565,9 @@ probe() {
         report FAIL "admin's session in the clone: not up within 10 minutes (auto-login, as the golden VM's start shows?)"
         fails=$((fails + 1))
     fi
-    guest_checks | guest_run || fails=$((fails + 1))
+    # what the projects' jobs need checked in it too, when it's what the golden VM was given
+    if [ -n "$NEEDS_DIR" ] && needs_baked "$NEEDS_DIR"; then want=1; else want=; fi
+    { needs_payload "$want"; guest_checks; } | guest_run || fails=$((fails + 1))
     if key_only; then
         report ok "in the clone: SSH by the script's key alone, no password login"
     else
@@ -3297,6 +3590,7 @@ probe() {
     trap - EXIT INT TERM HUP
     slot_release "$SLOT"
     report ok "the clone stopped and deleted"
+    if [ -n "$NEEDS_DIR" ]; then rm -rf "${NEEDS_DIR:?}"; fi
     if [ "$fails" -gt 0 ]; then
         report FAIL "the probe: what failed is above, with what to do"
         exit 1
@@ -3332,6 +3626,17 @@ status() {
         elif [ "$BACKEND" = fusion ] && ! vmx_on_net "$(vmx "$VM")"; then g="not on build-mojo's network in Fusion, ${VNET:-not made yet}, as the script makes it (mac/runner.sh says what to do)"
         else g="not set up (mac/runner.sh)"; fi
         echo "golden VM $VM: $g, $(vm_running "$VM" && echo running || echo "shut down")"
+        # what the projects' jobs need, from each one's repository, against what the golden VM has
+        if [ -n "$PROJECTS" ]; then
+            if ! needs_get "$STATE/needs.x"; then
+                echo "what the projects' jobs need: $NEEDS_PROBLEM (setting it up stops on it)"
+            elif needs_baked "$STATE/needs.x"; then
+                echo "what the projects' jobs need, as the golden VM has it: $(needs_said "$STATE/needs.x")"
+            else
+                needs_stale "$STATE/needs.x"
+            fi
+            rm -rf "${STATE:?}/needs.x"
+        fi
     fi
     if [ "$BACKEND" = fusion ]; then
         if [ -z "$VNET" ]; then echo "build-mojo's network in Fusion: none yet (mac/runner.sh makes it)"
