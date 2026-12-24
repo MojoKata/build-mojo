@@ -89,8 +89,9 @@
 # up, naming the project and the file, before anything changes. It grants no trust, which is the
 # projects files' alone. Step 5 copies each toolchain file into a folder of its own in the VM, where
 # `rustup toolchain install` reads it itself (its channel, components and profile), then builds each
-# crate with that toolchain (cargo install --locked CRATE --version VERSION) into ~/.cargo/bin, on
-# the jobs' PATH. It's recorded (~/.build-mojo/mac/needs: each project's needs file and toolchain
+# crate with that toolchain (cargo install --locked CRATE --version VERSION) as a user of the VM's
+# own without sudo or admin (its build scripts can't change the golden VM), and copies only the
+# binaries into ~/.cargo/bin, on the jobs' PATH, refusing one that shadows a command already there. It's recorded (~/.build-mojo/mac/needs: each project's needs file and toolchain
 # file by their SHA-256), and given again only when that changes, or to a golden VM made anew: else
 # nothing new is installed. --status and --probe read them again and say when they differ from what
 # the golden VM has, which mac/runner.sh then gives it; meanwhile those jobs still work, installing
@@ -312,6 +313,11 @@ RUNNER_SHA256_x64=f959dbe3ace5e5a606cddbdd3ea71f0fedaffcb9b65e1d1e12732a4282287c
 RUSTUP_VERSION=1.29.4
 RUSTUP_SHA256_arm64=217d1f3386b158fa54c14e234bf59b060abfb955d511e2603e94ace0467796f8
 RUSTUP_SHA256_x64=f97e49b1b02ec47930267463c8f1167971e1cef8b664ef98eabb891cdd420d40
+# The golden VM's user for the projects' crates, without sudo (the job needs, above): its name, its
+# home, and the system's folders its builds see (the C compiler and linker, in /usr/bin)
+BUILD_USER=_buildmojo
+BUILD_HOME=/private/var/build-mojo-build
+BUILD_PATH=/usr/bin:/bin:/usr/sbin:/sbin
 # python.org's macOS installer (universal2), for a VM with no Python of 3.11 or later (step 5)
 PYTHON_VERSION=3.14.11
 PYTHON_SHA256=ce89b7aaf6567e80fb08ff2e99626c5779ebf40cba81bcae477060a4b7eefbf9
@@ -2667,38 +2673,165 @@ for t in jq git python3; do command -v "$t" >/dev/null || die "no $t in the imag
 python3 -c 'import sys, venv; sys.exit(sys.version_info < (3, 11))' ||
     die "$(command -v python3) is $(python3 --version 2>&1): the packaging needs 3.11 or later"
 
-# rustup, with no toolchain of its own: the projects' are below, and a job whose rust-toolchain.toml
-# names another installs that one itself
-if ! command -v rustup >/dev/null; then
+# rustup-init, the pinned release checked by its SHA-256, fetched once for whoever installs rustup
+rustup_init() {
+    [ -x "$TMP/rustup-init" ] && return
     fetch "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/$RUSTUP_TRIPLE/rustup-init" \
         "$TMP/rustup-init" "$RUSTUP_SHA256"
     chmod +x "$TMP/rustup-init"
+}
+
+# rustup, with no toolchain of its own: the projects' are below, and a job whose rust-toolchain.toml
+# names another installs that one itself
+if ! command -v rustup >/dev/null; then
+    rustup_init
     "$TMP/rustup-init" -y --no-modify-path --default-toolchain none --profile minimal >/dev/null
 fi
 
+# The projects' crates are built as BUILD_USER, a user of the VM's own with no sudo and in no admin
+# group, hidden, with no password and no shell (/usr/bin/false: sudo runs its builds directly),
+# made by dscl, which needs nothing but admin's sudo, over SSH, headless (sysadminctl -addUser wants
+# a password and may ask for a secure token's). Its home, BUILD_HOME, holds its own rustup, its own
+# copy of each project's toolchain, and what cargo builds; it can write nothing of admin's (checked)
+# or the system's, so a crate's build scripts change nothing that the jobs or the guard use. Only the binaries it built are copied out, by admin.
+# as_build COMMAND...: COMMAND as the build user, in its home (so no tool of its finds a folder it
+# can't read as its own), with nothing of admin's environment
+as_build() {
+    (cd "$BUILD_HOME" && sudo -u "$BUILD_USER" -H /usr/bin/env -i HOME="$BUILD_HOME" TMPDIR="$BUILD_HOME/tmp" \
+        PATH="$BUILD_HOME/.cargo/bin:$BUILD_PATH" "$@")
+}
+# as_build_can SHELL-COMMAND ARG...: whether the build user can do it (the checks below)
+as_build_can() { c=$1; shift; as_build /bin/sh -c "$c" build-mojo-check "$@" < /dev/null > /dev/null 2>&1; }
+build_user() {
+    [ -z "$BUILT_USER" ] || return 0
+    if ! id "$BUILD_USER" >/dev/null 2>&1; then
+        # a UID and GID free for both, under 500 (hidden, as macOS's own service users are)
+        u=451
+        while dscl . -list /Users UniqueID | awk '{ print $2 }' | grep -qx "$u" ||
+            dscl . -list /Groups PrimaryGroupID | awk '{ print $2 }' | grep -qx "$u"; do
+            u=$((u + 1))
+            [ "$u" -lt 500 ] || die "no UID and GID free from 451 to 499 for the build user $BUILD_USER"
+        done
+        say "the build user $BUILD_USER (UID $u, no sudo, no admin), for the projects' crates"
+        sudo dscl . -create "/Groups/$BUILD_USER"
+        sudo dscl . -create "/Groups/$BUILD_USER" PrimaryGroupID "$u"
+        sudo dscl . -create "/Groups/$BUILD_USER" Password '*'
+        sudo dscl . -create "/Users/$BUILD_USER"
+        sudo dscl . -create "/Users/$BUILD_USER" UniqueID "$u"
+        sudo dscl . -create "/Users/$BUILD_USER" PrimaryGroupID "$u"
+        sudo dscl . -create "/Users/$BUILD_USER" UserShell /usr/bin/false
+        sudo dscl . -create "/Users/$BUILD_USER" NFSHomeDirectory "$BUILD_HOME"
+        sudo dscl . -create "/Users/$BUILD_USER" RealName "build-mojo's crate builds"
+        sudo dscl . -create "/Users/$BUILD_USER" Password '*'
+        sudo dscl . -create "/Users/$BUILD_USER" IsHidden 1
+        changed build-user
+    fi
+    # its home, its own, readable by admin (who copies the binaries out)
+    sudo mkdir -p "$BUILD_HOME"
+    sudo chown "$BUILD_USER:$BUILD_USER" "$BUILD_HOME"
+    sudo chmod 755 "$BUILD_HOME"
+    # never an admin, never with sudo, and writing nothing of admin's
+    ! dseditgroup -o checkmember -m "$BUILD_USER" admin >/dev/null 2>&1 ||
+        die "the build user $BUILD_USER is in the admin group: it mustn't be (sudo dseditgroup -o edit -d $BUILD_USER -t user admin)"
+    ! as_build_can 'sudo -n true' || die "the build user $BUILD_USER has sudo: it mustn't (sudoers)"
+    for w in "$HOME" "$HOME/.cargo" "$HOME/.cargo/bin" "$HOME/.rustup"; do
+        ! as_build_can '[ -w "$1" ]' "$w" || die "the build user $BUILD_USER can write $w, admin's: it mustn't"
+    done
+    as_build mkdir -p "$BUILD_HOME/tmp" "$BUILD_HOME/needs" "$BUILD_HOME/root"
+    # its own rustup, from the same pinned rustup-init
+    if ! as_build_can 'command -v rustup'; then
+        rustup_init
+        as_build /bin/sh -c 'cat > "$1" && chmod 755 "$1"' sh "$BUILD_HOME/rustup-init" < "$TMP/rustup-init"
+        as_build "$BUILD_HOME/rustup-init" -y --no-modify-path --default-toolchain none --profile minimal >/dev/null
+        as_build rm -f "$BUILD_HOME/rustup-init"
+    fi
+    BUILT_USER=1
+}
+BUILT_USER=
+
+# The crates' binaries copied into ~/.cargo/bin, each recorded (CRATES: "BINARY CRATE VERSION"), so
+# a later setting up knows its own copies. shadows BINARY CRATE: the command of that name already on
+# the jobs' PATH (this PATH), other than a copy of the same crate's, or a failure when there's none
+CRATES=$HOME/.build-mojo-crates
+shadows() {
+    s_ifs=$IFS
+    IFS=:
+    for s_dir in $PATH; do
+        IFS=$s_ifs
+        [ -e "$s_dir/$1" ] || continue
+        if [ "$s_dir" = "$HOME/.cargo/bin" ] &&
+            awk -v b="$1" -v c="$2" '$1 == b && $2 == c { f = 1 } END { exit !f }' "$CRATES" 2>/dev/null; then
+            continue
+        fi
+        echo "$s_dir/$1"
+        return 0
+    done
+    IFS=$s_ifs
+    return 1
+}
+
 # What the projects' jobs need (their .build-mojo/project.json, which the host read), when the host
 # says the golden VM doesn't have it yet (NEEDS): for each project, its toolchain file in a folder of
-# its own, where rustup reads it itself (its channel, components and profile) and installs that
-# toolchain, kept at the pinned rustup (--no-self-update); then each crate it lists, built by that
-# toolchain into ~/.cargo/bin, on the jobs' PATH (below)
+# its own, where admin's rustup reads it itself (its channel, components and profile) and installs
+# that toolchain for the jobs, kept at the pinned rustup (--no-self-update); then each crate it
+# lists, built by the build user's rustup from the same file (cargo install --locked, into a root of
+# its own), and only its binaries copied into admin's ~/.cargo/bin, on the jobs' PATH (below), once
+# none shadows a command already there
 if [ -n "$NEEDS" ]; then
     mkdir "$TMP/needs"
     needs_text "$TMP/needs"
     for d in "$TMP/needs"/*; do
         [ -d "$d" ] || continue
         p=${d##*/}
+        tf=
         for t in rust-toolchain.toml rust-toolchain; do
             [ -f "$d/$t" ] || continue
+            tf=$t
             say "$p's toolchain, as its $t names it (rustup toolchain install)"
             (cd "$d" && rustup toolchain install --no-self-update) < /dev/null >&2 ||
                 die "rustup toolchain install, by $p's $t, failed (above)"
         done
         [ -f "$d/cargo-install" ] || continue
+        build_user
+        bd=$BUILD_HOME/needs/$p
+        as_build rm -rf "$bd"
+        as_build mkdir -p "$bd"
+        as_build /bin/sh -c 'cat > "$1"' sh "$bd/$tf" < "$d/$tf"
+        say "$p's toolchain for its crates, as the build user $BUILD_USER"
+        as_build /bin/sh -c 'cd "$1" && rustup toolchain install --no-self-update' sh "$bd" < /dev/null >&2 ||
+            die "rustup toolchain install, as the build user $BUILD_USER, by $p's $tf, failed (above)"
         while read -r c v; do
             [ -n "$c" ] || continue
-            say "$p's $c $v (cargo install --locked)"
-            (cd "$d" && cargo install --locked "$c" --version "$v") < /dev/null >&2 ||
-                die "cargo install --locked $c --version $v, for $p, failed (above)"
+            r=$BUILD_HOME/root/$c
+            say "$p's $c $v (cargo install --locked, as the build user $BUILD_USER)"
+            as_build rm -rf "$r"
+            as_build /bin/sh -c 'cd "$1" && shift && exec "$@"' sh "$bd" \
+                cargo install --locked "$c" --version "$v" --root "$r" < /dev/null >&2 ||
+                die "cargo install --locked $c --version $v, for $p, as the build user $BUILD_USER, failed (above)"
+            bins=
+            for f in "$r"/bin/*; do
+                [ -e "$f" ] || [ -L "$f" ] || continue
+                b=${f##*/}
+                case $b in
+                    '' | .* | *[!A-Za-z0-9._+-]*) die "$p's crate $c $v has a binary '$b', which isn't a command's name" ;;
+                esac
+                [ -f "$f" ] && [ ! -L "$f" ] || die "$p's crate $c $v has a binary $b that isn't a file of its own (a link?)"
+                if s=$(shadows "$b" "$c"); then
+                    die "$p's crate $c $v has a binary $b, which would shadow $s on the jobs' PATH: the setting up stops (rename it, or take the crate out of $p's .build-mojo/project.json)"
+                fi
+                bins="$bins $b"
+            done
+            [ -n "$bins" ] || die "$p's crate $c $v installed no binary ($r/bin)"
+            mkdir -p "$HOME/.cargo/bin"
+            for b in $bins; do
+                cp "$r/bin/$b" "$HOME/.cargo/bin/.$b.build-mojo"
+                chmod 755 "$HOME/.cargo/bin/.$b.build-mojo"
+                mv -f "$HOME/.cargo/bin/.$b.build-mojo" "$HOME/.cargo/bin/$b"
+            done
+            { awk -v c="$c" '$2 != c' "$CRATES" 2>/dev/null || true
+              for b in $bins; do echo "$b $c $v"; done; } > "$TMP/crates"
+            cp "$TMP/crates" "$CRATES"
+            say "$p's $c $v: in ~/.cargo/bin,$bins"
         done < "$d/cargo-install"
     done
     changed needs
@@ -2925,6 +3058,7 @@ guest_run() {
         printf "ARCH='%s' DISPLAY_SIZE='%s' GW='%s'\n" "$ARCH" "$DISPLAY_SIZE" "$GUEST_GW"
         printf "RUNNER_VERSION='%s' RUNNER_ARCH='%s' RUNNER_SHA256='%s'\n" "$RUNNER_VERSION" "$RUNNER_ARCH" "$RUNNER_SHA256"
         printf "RUSTUP_VERSION='%s' RUSTUP_TRIPLE='%s' RUSTUP_SHA256='%s'\n" "$RUSTUP_VERSION" "$RUSTUP_TRIPLE" "$RUSTUP_SHA256"
+        printf "BUILD_USER='%s' BUILD_HOME='%s' BUILD_PATH='%s'\n" "$BUILD_USER" "$BUILD_HOME" "$BUILD_PATH"
         printf "PYTHON_VERSION='%s' PYTHON_SHA256='%s'\n" "$PYTHON_VERSION" "$PYTHON_SHA256"
         cat
         echo '# build-mojo-provision: the end'
@@ -3382,6 +3516,15 @@ esac
 check "rustup, cargo, git, jq, the command line tools, a Python of 3.11 or later, on the jobs' PATH" "$again" \
     "PATH='$jp'; command -v rustup && command -v cargo && command -v git && command -v jq && xcrun --find clang &&
         python3 -c 'import sys, venv; sys.exit(sys.version_info < (3, 11))'"
+# crate_ok CRATE VERSION: its binaries, as the setting up recorded them, each in ~/.cargo/bin and the
+# one the jobs' PATH finds
+crate_ok() {
+    bins=$(awk -v c="$1" -v v="$2" '$2 == c && $3 == v { print $1 }' "$HOME/.build-mojo-crates" 2>/dev/null)
+    [ -n "$bins" ] || return 1
+    for b in $bins; do
+        [ "$(PATH=$jp; command -v "$b")" = "$HOME/.cargo/bin/$b" ] || return 1
+    done
+}
 # What the projects' jobs need, when the host says it's what the golden VM was given (NEEDS): each
 # project's toolchain, as its toolchain file names it, installed (rustup installs nothing here), and
 # each of its crates, as cargo lists what it installed
@@ -3399,8 +3542,11 @@ if [ -n "$NEEDS" ]; then
         [ -f "$d/cargo-install" ] || continue
         while read -r c v; do
             [ -n "$c" ] || continue
-            check "${d##*/}'s $c $v, installed by cargo" "$needs_again" \
-                "cd '$d' && PATH='$jp' RUSTUP_AUTO_INSTALL=0 cargo install --list < /dev/null | grep -qxF '$c v$v:'"
+            if crate_ok "$c" "$v"; then
+                ok "${d##*/}'s $c $v: its binaries in ~/.cargo/bin, as the jobs' PATH finds them"
+            else
+                no "${d##*/}'s $c $v: not in ~/.cargo/bin as the jobs' PATH finds it (~/.build-mojo-crates): $needs_again"
+            fi
         done < "$d/cargo-install"
     done
     rm -rf "$nd"

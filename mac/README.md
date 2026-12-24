@@ -266,17 +266,35 @@ names from the same branch. A file it can't use stops it, naming the project and
 anything on the Mac changes.
 
 In the golden VM, after rustup (pinned, its `rustup-init` checked by its SHA-256): each project's
-toolchain file copied into a folder of its own, where `rustup toolchain install` reads it itself
-(its channel, components and profile; `--no-self-update`, so rustup stays at its pin), then each
-crate it lists, built there by that toolchain, `cargo install --locked CRATE --version VERSION`,
-into `~/.cargo/bin`. The same on Tart and on Fusion: it's part of step 5's provisioning, over SSH.
+toolchain file copied into a folder of its own, where admin's `rustup toolchain install` reads it
+itself (its channel, components and profile; `--no-self-update`, so rustup stays at its pin), for
+the jobs. A toolchain is rustup's signed download, with no build script to run. The same on Tart
+and on Fusion: it's part of step 5's provisioning, over SSH.
+
+**The crates are built by a user without sudo.** A crate's build scripts are code of the crate's
+and its dependencies', so they run as `_buildmojo`, a user the provisioning makes once in the
+golden VM with `dscl` (which needs only admin's sudo over SSH, headless, where `sysadminctl
+-addUser` wants a password and may ask for a secure token): hidden (a UID under 500), no password,
+no shell (`/usr/bin/false`: sudo runs its builds directly), in no admin group and with no sudo, which
+the provisioning checks, along with its not being able to write admin's home, `~/.cargo`,
+`~/.cargo/bin` or `~/.rustup`. Its home, `/private/var/build-mojo-build`, holds its own rustup (from
+the same pinned `rustup-init`) and its own copy of each project's toolchain, installed from the
+same file, rather than read access to admin's: so the builds never need admin's home opened to
+them. Each crate is built as it, `sudo -u _buildmojo -H env -i ... cargo install --locked CRATE
+--version VERSION --root <its own folder>`, with a clean environment and the system's folders for
+the compiler and linker. Then admin copies only the binaries into its own `~/.cargo/bin`, which the
+build user can't write, each recorded in `~/.build-mojo-crates` (the binary, its crate and
+version). A binary whose name is already a command on the jobs' `PATH`, rustup's own `cargo` or the
+system's `cat`, say, other than an earlier copy of the same crate's, stops the setting up, naming
+the project, the crate and the binary, before anything is copied.
 
 **The jobs' `PATH`.** The runner's `.env` gives every job the provisioning's `PATH`,
 `~/.cargo/bin` first, then Homebrew's and the system's. A clone's just-in-time runner starts by
 `run.sh`, which reads no `.path` (only the runner's service does), but its listener sets each line
 of `.env` in its environment, which every step inherits. `--probe` checks, in its clone, that
 `PATH` and what's on it: rustup, cargo, git, jq, the compiler, Python, each project's toolchain
-(installed, so rustup installs nothing) and each of its crates.
+(installed, so rustup installs nothing) and each of its crates' binaries, as recorded, the ones the
+jobs' `PATH` finds.
 
 **When the needs change.** What the golden VM was given is recorded (`~/.build-mojo/mac/needs`: for
 each project, its needs file and its toolchain file by their SHA-256, or `none`). Setting it up

@@ -88,17 +88,20 @@ on its `branch` (its projects file's). HudKata's:
   `rust-toolchain`), so the version is written once. The golden VM gets that toolchain as rustup
   reads the file itself: its channel, components and profile.
 - `cargo-install`: crates as `CRATE@VERSION`, an exact version, each built by that toolchain
-  (`cargo install --locked CRATE --version VERSION`) into `~/.cargo/bin`, on the jobs' `PATH`. It
-  needs `rust.toolchain-file`.
+  (`cargo install --locked CRATE --version VERSION`), and its binaries put in `~/.cargo/bin`, on the
+  jobs' `PATH`. It needs `rust.toolchain-file`.
 
 Every key is optional (`{}` needs nothing), and no file at all (a 404) needs nothing too.
 `mac/runner.sh` reads each file through GitHub's API with the Mac's token (which reads public
 repositories), only for the projects that list that Mac, and checks it strictly: a key it doesn't
 know, or an entry not of its shape, stops the Mac's setting up, naming the project and the file,
 before anything on the Mac changes. A needs file grants no trust: who may use the Macs is this
-repository's projects files' alone. What it lists is built in the golden VM as it's set up (a
-crate's build scripts run there), so the project's `branch` is trusted with that as its trusted
-logins are with the Macs.
+repository's projects files' alone. A toolchain comes from rustup's own signed downloads, with no
+build script. A crate's build scripts do run in the golden VM as it's set up, but as a user of its
+own with no sudo and in no admin group, which can write nothing of the jobs' user's or the
+system's, so they can't change the golden VM. What's shared with the jobs is only the
+binaries they built, copied out into `~/.cargo/bin`; one whose name is already a command on the
+jobs' `PATH` (other than an earlier copy of the same crate's) stops the setting up instead.
 
 A change to a project's needs needs `mac/runner.sh` run again on the Macs that list it, as a
 projects file's does; `--status` and `--probe` say when a Mac's golden VM has other needs than the

@@ -7,8 +7,9 @@ while they aren't), the organization it serves (BUILD_MOJO_ORG: its runner group
 projects files' repositories, just-in-time runners there with the labels of the projects that list
 the Mac, the guard and the projects files given to the golden VM, and no repository's variable
 written), the job needs (each project's .build-mojo/project.json, read for the projects that list
-the Mac, checked strictly, given to the golden VM by rustup and cargo only when they change, on the
-jobs' PATH from the runner's .env, and said by --status and --probe), and the loop's slots (BUILD_MOJO_RUNNER_COUNT: one or
+the Mac, checked strictly, given to the golden VM by rustup and, as a build user without sudo, cargo
+only when they change, the crates' binaries copied out unless one shadows a command, on the jobs'
+PATH from the runner's .env, and said by --status and --probe), and the loop's slots (BUILD_MOJO_RUNNER_COUNT: one or
 two clones at once, each its own, and --probe's beside them), against stand-ins for macOS's, gh's
 (fake_gh.py, GitHub's API as a state file), ssh's, pf's and Fusion's commands that log how they're
 called. $TEST_SH names the shell that `sh` is for the script (bash or dash; the system's sh when not
@@ -1680,34 +1681,47 @@ class MacRunner(unittest.TestCase):
         self.assertIn("NEEDS='1'\n", checks)
         self.assertIn("mkdir -p \"$1/hudkata\"", checks)
         self.assertEqual(subprocess.run(["sh", "-n", "-c", checks]).returncode, 0)
-        # those checks, run on the jobs' PATH with stand-ins for rustc and cargo: ok while the
-        # toolchain is there (rustup installs nothing) and cargo lists the crate, else FAIL
+        # those checks, run on the jobs' PATH with a stand-in for rustc: ok while the toolchain is
+        # there (rustup installs nothing) and the crate's binaries, as recorded, are the jobs' own
+        # in ~/.cargo/bin, else FAIL
+        clone = os.path.join(self.tmp.name, "clone-home")
         jobs = os.path.join(self.tmp.name, "jobs-bin")
+        os.makedirs(os.path.join(clone, ".cargo", "bin"))
         os.makedirs(jobs)
-        for name, body in (("rustc", '[ "$RUSTUP_AUTO_INSTALL" = 0 ] && [ -f rust-toolchain.toml ] && [ -z "$NO_TOOLCHAIN" ]'),
-                           ("cargo", '[ "$*" = "install --list" ] && echo "cargo-llvm-cov v${CRATE_V:-0.9.4}:" '
-                                     '&& echo "    cargo-llvm-cov"')):
-            self.write(os.path.join(jobs, name), "#!/bin/sh\n" + body + "\n")
-            os.chmod(os.path.join(jobs, name), 0o755)
+        self.write(os.path.join(jobs, "rustc"), '#!/bin/sh\n[ "$RUSTUP_AUTO_INSTALL" = 0 ] && [ -f rust-toolchain.toml ] '
+                                                '&& [ -z "$NO_TOOLCHAIN" ]\n')
+        os.chmod(os.path.join(jobs, "rustc"), 0o755)
+        llvm_cov = os.path.join(clone, ".cargo", "bin", "cargo-llvm-cov")
+        self.write(llvm_cov, "#!/bin/sh\n")
+        os.chmod(llvm_cov, 0o755)
+        self.write(os.path.join(clone, ".build-mojo-crates"), "cargo-llvm-cov cargo-llvm-cov 0.9.4\n")
         lines = checks.splitlines(True)
         helpers = "".join(l for l in lines if l.startswith(("ok() {", "no() {", "check() {")))
-        part = self.guest_part(checks, "# What the projects' jobs need, when the host says",
-                               "check \"GitHub's runner, with none registered\"")
+        part = self.guest_part(checks, "# crate_ok CRATE VERSION:", "check \"GitHub's runner, with none registered\"")
         prefix = checks[:checks.index("\nset -u\nrm -f \"$0\"")]
 
         def needs_checks(**env):
             tools = self.vm_tools()
-            script = prefix + "\nset -u\nfails=0\n" + helpers + f"jp='{jobs}:{tools}'\n" + part + 'echo "fails $fails"\n'
-            return subprocess.run([os.path.join(tools, "sh"), "-c", script], env=dict({"PATH": tools}, **env),
+            script = (prefix + "\nset -u\nfails=0\n" + helpers + f"jp='{clone}/.cargo/bin:{jobs}:{tools}'\n" + part +
+                      'echo "fails $fails"\n')
+            return subprocess.run([os.path.join(tools, "sh"), "-c", script],
+                                  env=dict({"PATH": tools, "HOME": clone}, **env),
                                   capture_output=True, text=True, timeout=30).stdout
         self.assertEqual(needs_checks(), "ok    in the clone: hudkata's toolchain, as its rust-toolchain.toml names it\n"
-                                         "ok    in the clone: hudkata's cargo-llvm-cov 0.9.4, installed by cargo\nfails 0\n")
-        out = needs_checks(NO_TOOLCHAIN="1", CRATE_V="0.9.3")
+                                         "ok    in the clone: hudkata's cargo-llvm-cov 0.9.4: its binaries in ~/.cargo/bin, "
+                                         "as the jobs' PATH finds them\nfails 0\n")
+        os.remove(llvm_cov)
+        out = needs_checks(NO_TOOLCHAIN="1")
         self.assertIn("FAIL  in the clone: hudkata's toolchain, as its rust-toolchain.toml names it: mac/runner.sh gives "
                       "the golden VM what the projects' jobs need again once its record of them, ~/.build-mojo/mac/needs "
                       "on the Mac, is deleted", out)
-        self.assertIn("FAIL  in the clone: hudkata's cargo-llvm-cov 0.9.4, installed by cargo", out)
+        self.assertIn("FAIL  in the clone: hudkata's cargo-llvm-cov 0.9.4: not in ~/.cargo/bin as the jobs' PATH finds it", out)
         self.assertIn("fails 2", out)
+        # another version recorded: not this one
+        self.write(llvm_cov, "#!/bin/sh\n")
+        os.chmod(llvm_cov, 0o755)
+        self.write(os.path.join(clone, ".build-mojo-crates"), "cargo-llvm-cov cargo-llvm-cov 0.9.3\n")
+        self.assertIn("fails 1", needs_checks())
         # changed on the project's branch since
         self.set_needs(NEEDS.replace("0.9.4", "0.9.5"), TOOLCHAIN)
         stale = ("what the projects' jobs need (.build-mojo/project.json in each one's repository) differs from what "
@@ -1727,7 +1741,7 @@ class MacRunner(unittest.TestCase):
     # What the VM's own scripts, run here, may find on PATH beyond their stand-ins: never a real
     # rustup, cargo, rustc, curl or gh (GitHub's ubuntu image has rustup's in ~/.cargo/bin)
     VM_TOOLS = ("sh", "mktemp", "rm", "cat", "cp", "mkdir", "chmod", "sed", "cut", "grep", "tr", "head",
-                "tail", "ls", "cmp", "python3")
+                "tail", "ls", "cmp", "python3", "awk", "mv", "touch")
     NEVER = ("rustup", "cargo", "rustc", "curl", "gh")
 
     def vm_tools(self):
@@ -1765,77 +1779,176 @@ class MacRunner(unittest.TestCase):
         i = sent.index("\n" + start) + 1
         return sent[i:sent.index("\n" + end, i) + 1]
 
-    def test_the_golden_vm_gets_rustup_by_its_pin_then_each_toolchain_and_crate(self):
-        decoys = self.decoys()
+    def vm_rust(self):
+        """The provisioning's rust, from rustup to the crates' binaries, to run here with stand-ins
+        (each logging what it's asked, where, and as whose HOME, to VM_LOG): curl serves a rustup-init
+        that installs rustup's and cargo's stand-ins in the HOME it runs as; sudo runs as you, but
+        answers for the build user what as_build_can asks (VM_BUILD_SUDO, VM_BUILD_WRITES: 0 when it
+        could); dscl, id and dseditgroup keep the VM's users (UID 451 taken: VM_STATE). Returns
+        provision(sha=None, needs=True, **env), and the folders: the VM's HOME, the build user's,
+        and the log."""
         self.pf_installed()
         self.set_needs(NEEDS, TOOLCHAIN)
         self.assertEqual(self.run_script("intel").returncode, 0)
         sent = self.guest_script(having="vmware-resolutionSet")
-        # the Intel release, by its pin
-        self.assertIn("RUSTUP_VERSION='1.29.4' RUSTUP_TRIPLE='x86_64-apple-darwin' RUSTUP_SHA256="
-                      "'f97e49b1b02ec47930267463c8f1167971e1cef8b664ef98eabb891cdd420d40'\n", sent)
-        # the provisioning's rust, run with stand-ins: curl serves a rustup-init that installs rustup's
-        # and cargo's, each logging what it's asked and where
-        vm = os.path.join(self.tmp.name, "vm")
-        stubs = os.path.join(self.tmp.name, "vm-stubs")
-        os.makedirs(stubs)
-        log = os.path.join(self.tmp.name, "vm.log")
-        init = ('#!/bin/sh\necho "rustup-init $*" >> "$VM_LOG"\nmkdir -p "$HOME/.cargo/bin"\n'
-                'cp "$VM_STUBS/rustup" "$VM_STUBS/cargo" "$HOME/.cargo/bin/"\n')
-        os.makedirs(os.path.join(stubs, "bin"))
+        top = self.tmp.name
+        vm, build, stubs = (os.path.join(top, d) for d in ("vm", "build-home", "vm-stubs"))
+        log, state = os.path.join(top, "vm.log"), os.path.join(top, "vm-state")
+        for d in (vm, os.path.join(stubs, "bin"), state):
+            os.makedirs(d)
+        # what cargo builds: a binary of each name in vm-bins
+        self.write(os.path.join(top, "vm-bins"), "cargo-llvm-cov\n")
+        init = ('#!/bin/sh\n'
+                f'echo "rustup-init $* as $HOME" >> "{log}"\n'
+                'mkdir -p "$HOME/.cargo/bin"\n'
+                f'cp "{stubs}/rustup" "{stubs}/cargo" "$HOME/.cargo/bin/"\n')
         for name, body in (
             ("bin/curl", 'for a do last=$a; done\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && o=$2; shift; done\n'
-                         'echo "curl $last" >> "$VM_LOG"\ncp "$VM_STUBS/rustup-init" "$o"\nprintf %s "$last"'),
+                         f'echo "curl $last" >> "{log}"\ncp "{stubs}/rustup-init" "$o"\nprintf %s "$last"'),
             ("rustup-init", init[len("#!/bin/sh\n"):-1]),
-            ("rustup", 'echo "rustup $* in $PWD" >> "$VM_LOG"\ncat rust-toolchain.toml > "$VM_LOG.toolchain"'),
-            ("cargo", 'echo "cargo $* in $PWD" >> "$VM_LOG"'),
+            ("rustup", f'echo "rustup $* in $PWD as $HOME" >> "{log}"\n'
+                       f'cat rust-toolchain.toml > "{log}.toolchain.${{HOME##*/}}"'),
+            ("cargo", f'echo "cargo $* in $PWD as $HOME" >> "{log}"\n'
+                      'while [ $# -gt 0 ]; do [ "$1" = --root ] && r=$2; shift; done\n'
+                      'mkdir -p "$r/bin"\n'
+                      f'for b in $(cat "{top}/vm-bins"); do printf "#!/bin/sh\\necho %s, built\\n" "$b" > "$r/bin/$b"; '
+                      'chmod 755 "$r/bin/$b"; done'),
+            ("bin/sudo", f'echo "sudo $*" >> "{log}"\n'
+                         'if [ "$1" = -u ]; then\n'
+                         '    shift 3\n'
+                         '    case " $* " in\n'
+                         '        *" build-mojo-check "*"sudo -n true"* | *"sudo -n true"*" build-mojo-check "*) exit "${VM_BUILD_SUDO:-1}" ;;\n'
+                         '        *" build-mojo-check "*"-w"* | *"-w"*" build-mojo-check "*) exit "${VM_BUILD_WRITES:-1}" ;;\n'
+                         '    esac\n'
+                         'fi\n'
+                         'exec "$@"'),
+            ("bin/chown", f'echo "chown $*" >> "{log}"'),
+            ("bin/dscl", f'echo "dscl $*" >> "{log}"\n'
+                         'case $* in\n'
+                         '    ". -list /Users UniqueID") printf "%s\\n" "root 0" "_other 451" ;;\n'
+                         '    ". -list /Groups PrimaryGroupID") printf "%s\\n" "wheel 0" ;;\n'
+                         f'    ". -create /Users/_buildmojo UniqueID "*) touch "{state}/user" ;;\n'
+                         'esac'),
+            ("bin/id", f'[ "$1" = _buildmojo ] && [ -f "{state}/user" ]'),
+            ("bin/dseditgroup", 'exit "${VM_BUILD_ADMIN:-1}"'),
         ):
             self.write(os.path.join(stubs, name), "#!/bin/sh\n" + body + "\n")
             os.chmod(os.path.join(stubs, name), 0o755)
+        init_sha = hashlib.sha256(read(os.path.join(stubs, "rustup-init")).encode()).hexdigest()
         prefix = sent[:sent.index("\nset -eu\nrm -f \"$0\"")]
+        self.assertIn("\nNEEDS='1'\n", prefix)
+        self.assertIn("BUILD_USER='_buildmojo' BUILD_HOME='/private/var/build-mojo-build' "
+                      "BUILD_PATH='/usr/bin:/bin:/usr/sbin:/sbin'\n", prefix)
         helpers = self.guest_part(sent, "say() {", "PATH=$HOME/.cargo/bin:")
-        rust = self.guest_part(sent, "# rustup, with no toolchain of its own", "# GitHub's runner, with no runner")
+        rust = self.guest_part(sent, "# rustup-init, the pinned release", "# GitHub's runner, with no runner")
+        tools = self.vm_tools()
 
-        def provision(sha=None, needs=True):
-            pin = f"RUSTUP_SHA256='{sha or hashlib.sha256(init.encode()).hexdigest()}'\n"
-            script = ((prefix if needs else prefix.replace("\nNEEDS='1'\n", "\nNEEDS=''\n")) + "\n" + pin + "set -eu\n" + helpers + 'TMP=$(mktemp -d)\nCHANGED=\n'
-                      'changed() { CHANGED="$CHANGED $*"; }\n' + rust + 'echo "changed:$CHANGED"\n')
-            tools = self.vm_tools()
-            env = {"PATH": f"{vm}/.cargo/bin:{stubs}/bin:{tools}", "HOME": vm,
-                   "VM_LOG": log, "VM_STUBS": stubs, "STUB_LOG": self.log, "STUB_DIR": self.stub_dir}
+        def provision(sha=None, needs=True, **more):
+            pin = (f"RUSTUP_SHA256='{sha or init_sha}'\n"
+                   f"BUILD_HOME='{build}' BUILD_PATH='{stubs}/bin:{tools}'\n")
+            script = ((prefix if needs else prefix.replace("\nNEEDS='1'\n", "\nNEEDS=''\n")) + "\n" + pin +
+                      "set -eu\n" + helpers + 'TMP=$(mktemp -d)\nCHANGED=\nchanged() { CHANGED="$CHANGED $*"; }\n' +
+                      rust + 'echo "changed:$CHANGED"\n')
+            env = dict({"PATH": f"{vm}/.cargo/bin:{stubs}/bin:{tools}", "HOME": vm,
+                        "STUB_LOG": self.log, "STUB_DIR": self.stub_dir}, **more)
             return subprocess.run([os.path.join(tools, "sh"), "-c", script], env=env, capture_output=True, text=True,
                                   timeout=30)
-        os.makedirs(vm)
+        return provision, vm, build, log, init_sha
+
+    def test_the_golden_vm_gets_rustup_by_its_pin_then_each_toolchain_and_crate(self):
+        decoys = self.decoys()
+        provision, vm, build, log, init_sha = self.vm_rust()
+        # the Intel release, by its pin
+        self.assertIn("RUSTUP_VERSION='1.29.4' RUSTUP_TRIPLE='x86_64-apple-darwin' RUSTUP_SHA256="
+                      "'f97e49b1b02ec47930267463c8f1167971e1cef8b664ef98eabb891cdd420d40'\n",
+                      self.guest_script(having="vmware-resolutionSet"))
         # a rustup-init whose SHA-256 isn't the pin: stopped before it runs
         out = provision(sha="0" * 64)
         self.assertEqual(out.returncode, 1)
-        self.assertIn(f"SHA-256 {hashlib.sha256(init.encode()).hexdigest()}, not the pinned {'0' * 64}", out.stderr)
+        self.assertIn(f"SHA-256 {init_sha}, not the pinned {'0' * 64}", out.stderr)
         self.assertFalse(os.path.exists(os.path.join(vm, ".cargo")))
         os.remove(log)
         out = provision()
         self.assertEqual(out.returncode, 0, out.stderr)
         lines = read(log).splitlines()
-        self.assertEqual(lines[:2], [
-            "curl https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-apple-darwin/rustup-init",
-            "rustup-init -y --no-modify-path --default-toolchain none --profile minimal"])
-        self.assertRegex(lines[2], r"^rustup toolchain install --no-self-update in .*/needs/hudkata$")
-        self.assertRegex(lines[3], r"^cargo install --locked cargo-llvm-cov --version 0\.9\.4 in .*/needs/hudkata$")
-        self.assertEqual(len(lines), 4, lines)
-        # rustup read the project's own file, as it is
-        self.assertEqual(read(log + ".toolchain"), TOOLCHAIN)
-        self.assertIn("changed: needs", out.stdout)
-        # rustup there: not fetched again; the needs not wanted: nothing installed
+        # rustup for admin, fetched once by its pin; the toolchain for the jobs by admin's rustup
+        self.assertEqual(lines[0], "curl https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-apple-darwin/rustup-init")
+        self.assertEqual(lines.count(lines[0]), 1)
+        self.assertEqual(lines[1], f"rustup-init -y --no-modify-path --default-toolchain none --profile minimal as {vm}")
+        self.assertRegex(lines[2], rf"^rustup toolchain install --no-self-update in .*/needs/hudkata as {re.escape(vm)}$")
+        # the build user made once, by dscl, UID 452 (451 taken), hidden, no shell, no password
+        dscl = [l for l in lines if l.startswith("dscl ") and " -create " in l]
+        for want in ("/Groups/_buildmojo PrimaryGroupID 452", "/Users/_buildmojo UniqueID 452",
+                     "/Users/_buildmojo PrimaryGroupID 452", "/Users/_buildmojo UserShell /usr/bin/false",
+                     f"/Users/_buildmojo NFSHomeDirectory {build}", "/Users/_buildmojo IsHidden 1",
+                     "/Users/_buildmojo Password *"):
+            self.assertIn(f"dscl . -create {want}", dscl)
+        self.assertIn(f"chown _buildmojo:_buildmojo {build}", lines)
+        # its own rustup, from the same rustup-init, and its own copy of the project's toolchain
+        self.assertIn(f"rustup-init -y --no-modify-path --default-toolchain none --profile minimal as {build}", lines)
+        self.assertIn(f"rustup toolchain install --no-self-update in {build}/needs/hudkata as {build}", lines)
+        self.assertEqual(read(f"{log}.toolchain.vm"), TOOLCHAIN)
+        self.assertEqual(read(f"{log}.toolchain.build-home"), TOOLCHAIN)
+        # the crate built by it alone, into its own root, by sudo -u, never by admin's cargo
+        cargo = [l for l in lines if l.startswith("cargo ")]
+        self.assertEqual(cargo, [f"cargo install --locked cargo-llvm-cov --version 0.9.4 --root "
+                                 f"{build}/root/cargo-llvm-cov in {build}/needs/hudkata as {build}"])
+        self.assertTrue(any(l.startswith("sudo -u _buildmojo -H /usr/bin/env -i ") and " cargo install " in l
+                            for l in lines), lines)
+        # and only its binary copied into admin's ~/.cargo/bin, recorded as its
+        copy = os.path.join(vm, ".cargo", "bin", "cargo-llvm-cov")
+        self.assertEqual(read(copy), "#!/bin/sh\necho cargo-llvm-cov, built\n")
+        self.assertEqual(os.stat(copy).st_mode & 0o777, 0o755)
+        self.assertEqual(read(os.path.join(vm, ".build-mojo-crates")), "cargo-llvm-cov cargo-llvm-cov 0.9.4\n")
+        self.assertEqual(sorted(os.listdir(os.path.join(vm, ".cargo", "bin"))), ["cargo", "cargo-llvm-cov", "rustup"])
+        self.assertIn("changed: build-user needs", out.stdout)
+        # again: rustup and the user there, not fetched or made again; its own copy of the crate's
+        # binary isn't a shadow
         os.remove(log)
         out = provision()
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertNotIn("curl", read(log))
+        again = read(log)
+        self.assertNotIn("curl", again)
+        self.assertNotIn("-create", again)
+        self.assertIn("cargo install --locked cargo-llvm-cov", again)
+        self.assertIn("changed: needs", out.stdout)
+        # the needs not wanted: nothing installed
         os.remove(log)
-        self.assertIn("\nNEEDS='1'\n", prefix)
         out = provision(needs=False)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertFalse(os.path.exists(log))
         self.assertIn("changed:\n", out.stdout)
         # and nothing here ran a real rustup, cargo, rustc, curl or gh
+        self.assertFalse(os.path.exists(decoys), read(decoys) if os.path.exists(decoys) else "")
+
+    def test_the_crates_build_user_has_no_power_and_its_binaries_shadow_nothing(self):
+        decoys = self.decoys()
+        provision, vm, build, log, _ = self.vm_rust()
+        for env, why in (({"VM_BUILD_ADMIN": "0"}, "the build user _buildmojo is in the admin group: it mustn't be"),
+                         ({"VM_BUILD_SUDO": "0"}, "the build user _buildmojo has sudo: it mustn't"),
+                         ({"VM_BUILD_WRITES": "0"}, f"the build user _buildmojo can write {vm}, admin's: it mustn't")):
+            out = provision(**env)
+            self.assertEqual(out.returncode, 1, env)
+            self.assertIn(why, out.stderr, env)
+            self.assertNotIn("cargo install", read(log), env)
+            os.remove(log)
+        # a binary named as a command on the jobs' PATH (the system's cat, rustup's own cargo): the
+        # setting up stops, naming the project, the crate and the binary, and copies nothing
+        tools = self.vm_tools()
+        self.assertEqual(provision().returncode, 0)
+        for name, there in (("cat", os.path.join(tools, "cat")), ("cargo", os.path.join(vm, ".cargo", "bin", "cargo"))):
+            self.write(os.path.join(self.tmp.name, "vm-bins"), f"cargo-llvm-cov\n{name}\n")
+            before = read(os.path.join(vm, ".build-mojo-crates"))
+            out = provision()
+            self.assertEqual(out.returncode, 1, name)
+            self.assertIn(f"hudkata's crate cargo-llvm-cov 0.9.4 has a binary {name}, which would shadow {there} on "
+                          "the jobs' PATH: the setting up stops", out.stderr)
+            self.assertEqual(read(os.path.join(vm, ".build-mojo-crates")), before)
+        self.assertFalse(os.path.exists(os.path.join(vm, ".cargo", "bin", ".cat.build-mojo")))
+        self.assertEqual(read(os.path.join(vm, ".cargo", "bin", "cargo")), read(os.path.join(self.tmp.name, "vm-stubs", "cargo")))
+        # a name no command has
+        self.write(os.path.join(self.tmp.name, "vm-bins"), "cargo-llvm-cov\n")
+        self.assertEqual(provision().returncode, 0)
         self.assertFalse(os.path.exists(decoys), read(decoys) if os.path.exists(decoys) else "")
 
     def test_the_jobs_path_has_cargos_bin_from_the_runners_env(self):
