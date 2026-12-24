@@ -59,8 +59,10 @@ its jobs go to which Mac. [`projects/hudkata.json`](projects/hudkata.json):
 The trust, the same in the routing action and in the Macs' guard: a run in the project's repository,
 from its workflow file, that is a push to its branch; a run by hand (`workflow_dispatch`) started and
 run by trusted logins; or a pull request by a trusted login whose head is in the project's
-repository or in a trusted login's (a fork of his). Logins and repositories compare without case.
-Nothing else is trusted: another login's pull request, a fork's own runs, another event.
+repository or in a trusted login's (a fork of his), its run's actor and triggering actor trusted too
+(who opened it or pushed to it, and who re-ran it). Logins and repositories compare without case.
+Nothing else is trusted: another login's pull request, another login's push to a trusted login's
+pull request or re-run of its run, a fork's own runs, another event.
 
 CI checks every file strictly (`.github/actions/mac-runner/route.sh check --strict projects/*.json`:
 the fields there and of their shapes, no other, the Macs by their names, each one's labels with

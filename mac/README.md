@@ -143,7 +143,8 @@ to a Mac only when the run is trusted, and the runner's own job-started hook, th
 golden VM, which no job can change and which fails any job that isn't of a project that lists this
 Mac, from its repository and its workflow file, one of its `jobs`, and on a push to its branch, a
 run by hand by trusted logins, or a pull request by a trusted login whose head is the project's
-repository or a trusted login's. While the runners are in the organization's Default group
+repository or a trusted login's, its run's actor and triggering actor trusted too (who pushed to it,
+and who re-ran it). While the runners are in the organization's Default group
 (GitHub's Free plan, below), any repository there can ask for their labels, and the guard is the
 only barrier. An organization's member or a collaborator is not enough. An
 admin's approval before a fork's pull request runs is no barrier to count on: GitHub's default asks

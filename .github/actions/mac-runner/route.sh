@@ -14,8 +14,10 @@
 #   - a run by hand (workflow_dispatch) started and run by trusted logins (`trusted`: its actor and
 #     its triggering actor, who differ on a re-run);
 #   - a pull request by a trusted login whose head is in the project's repository itself or in a
-#     repository of a trusted login's (his fork);
-# and nothing else is (another event, a fork's own runs, a pull request's head repository deleted).
+#     repository of a trusted login's (his fork), its actor and its triggering actor trusted too
+#     (who opened it or pushed to it, and who re-ran it, say);
+# and nothing else is (another event, a fork's own runs, a pull request's head repository deleted,
+# another login's push to a trusted login's pull request or re-run of its run).
 # Logins and repositories compare without case, as GitHub's do; the workflow's path with it.
 #
 # route: projects/$PROJECT.json read from build-mojo's master at run time, through GitHub's API with
@@ -204,6 +206,12 @@ trust() {
             owner=$(event .pull_request.head.repo.owner.login)
             if ! trusted "$user"; then
                 WHY="a pull request by ${user:-?}, not a trusted login"
+                return 1
+            elif ! trusted "${GITHUB_ACTOR:-}"; then
+                WHY="a pull request by $user, its run's actor ${GITHUB_ACTOR:-?} (who opened it or pushed to it, say), not a trusted login"
+                return 1
+            elif ! trusted "${GITHUB_TRIGGERING_ACTOR:-}"; then
+                WHY="a pull request by $user, its run started by ${GITHUB_TRIGGERING_ACTOR:-?} (a re-run, say), not a trusted login"
                 return 1
             elif [ -n "$head" ] && [ "$(lower "$head")" = "$repo" ]; then
                 WHY="a pull request by $user from $P_REPO itself"

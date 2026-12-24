@@ -157,6 +157,34 @@ class Route(unittest.TestCase):
             self.assertIn(why, o["why"], (event, kw))
             self.assertIn("as the run isn't trusted", said)
 
+    def test_a_pull_request_needs_its_actors_trusted(self):
+        # a trusted login's pull request, from his fork
+        pr = ("donclaudio777", "donclaudio777/HudKata")
+        refused = (
+            # another login's push to it (its run's actor, and so its triggering actor)
+            ({"actor": "stranger"}, "a pull request by donclaudio777, its run's actor stranger (who opened it or "
+                                    "pushed to it, say), not a trusted login"),
+            # a re-run of its run by another login
+            ({"actor": "donclaudio777", "triggering": "stranger"},
+             "a pull request by donclaudio777, its run started by stranger (a re-run, say), not a trusted login"),
+        )
+        for kw, why in refused:
+            o, said = self.routed("pull_request", pr=pr, **kw)
+            self.assertEqual((o["trusted"], o["intel"]), ("false", '"macos-26-intel"'), kw)
+            self.assertIn(why, o["why"], kw)
+            self.assertIn("as the run isn't trusted", said)
+            # and the guard, by the same rule
+            out = self.guarded("pull_request", pr=pr, **kw)
+            self.assertEqual(out.returncode, 1, kw)
+            self.assertIn(why, out.stderr, kw)
+        # both trusted, if not the author: admitted
+        for kw in ({"actor": "donclaudio777"}, {"actor": "dongryphon", "triggering": "DonClaudio777"}):
+            o, _ = self.routed("pull_request", pr=pr, **kw)
+            self.assertEqual((o["trusted"], o["intel"]), ("true", INTEL), kw)
+            self.assertIn("a pull request by donclaudio777 from donclaudio777/HudKata, a trusted login's", o["why"])
+            out = self.guarded("pull_request", pr=pr, **kw)
+            self.assertEqual(out.returncode, 0, (kw, out.stderr))
+
     def test_a_mac_the_project_lists(self):
         project = json.loads(read(HUDKATA))
         project["macs"] = ["apple-silicon", "intel"]

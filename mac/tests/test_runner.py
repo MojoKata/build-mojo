@@ -1232,18 +1232,26 @@ class MacRunner(unittest.TestCase):
         # and the guard, run as the runner runs it at a job's start
         event = os.path.join(self.tmp.name, "event.json")
 
-        def guard(event_name, job="unit", repo="MojoKata/HudKata", pr=None):
+        def guard(event_name, job="unit", repo="MojoKata/HudKata", pr=None, actor="donclaudio777", triggering=None):
             self.write(event, json.dumps({"pull_request": {"user": {"login": pr[0]}, "head": {
                 "repo": {"full_name": pr[1], "owner": {"login": pr[1].split("/")[0]}}}}} if pr else {}))
             env = {"PATH": os.environ["PATH"] if not os.environ.get("TEST_SH") else f"{self.bin}:{os.environ['PATH']}",
                    "MAC_NAME": "intel", "PROJECTS": os.path.join(vm, "build-mojo-projects"),
                    "GITHUB_REPOSITORY": repo, "GITHUB_WORKFLOW_REF": f"{repo}/.github/workflows/ci.yml@refs/pull/9/merge",
                    "GITHUB_EVENT_NAME": event_name, "GITHUB_REF": "refs/pull/9/merge", "GITHUB_JOB": job,
-                   "GITHUB_ACTOR": "x", "GITHUB_TRIGGERING_ACTOR": "x", "GITHUB_EVENT_PATH": event}
+                   "GITHUB_ACTOR": actor, "GITHUB_TRIGGERING_ACTOR": triggering or actor, "GITHUB_EVENT_PATH": event}
             return subprocess.run(["sh", os.path.join(vm, "build-mojo-route.sh"), "guard"], env=env,
                                   capture_output=True, text=True)
         self.assertEqual(guard("pull_request", pr=("donclaudio777", "donclaudio777/HudKata")).returncode, 0)
+        # its run's actor and triggering actor trusted too, whoever they are
+        self.assertEqual(guard("pull_request", pr=("donclaudio777", "donclaudio777/HudKata"), actor="dongryphon",
+                               triggering="donclaudio777").returncode, 0)
         for kw, why in (({"pr": ("stranger", "stranger/HudKata")}, "not a trusted login"),
+                        # another login's push to a trusted login's pull request, and a re-run by one
+                        ({"pr": ("donclaudio777", "donclaudio777/HudKata"), "actor": "stranger"},
+                         "a pull request by donclaudio777, its run's actor stranger"),
+                        ({"pr": ("donclaudio777", "donclaudio777/HudKata"), "triggering": "stranger"},
+                         "a pull request by donclaudio777, its run started by stranger (a re-run, say)"),
                         ({"pr": ("donclaudio777", "donclaudio777/HudKata"), "job": "linux"}, "the job linux"),
                         # a project's that doesn't list this Mac
                         ({"pr": ("donclaudio777", "donclaudio777/Other"), "repo": "MojoKata/Other"},

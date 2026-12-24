@@ -211,8 +211,9 @@
 # (GITHUB_REPOSITORY), from the project's workflow file, its job one of the project's `jobs`, and on
 # a push to the project's branch, a run by hand by its trusted logins, or a pull request by a
 # trusted login whose head is in the project's repository or a trusted login's (the owner's pull
-# requests to MojoKata/HudKata come from the fork donclaudio777/HudKata, his agent's); any other
-# fails at its start. It's the routing action's own rule (route.sh guard), so the guard admits what
+# requests to MojoKata/HudKata come from the fork donclaudio777/HudKata, his agent's), its run's
+# actor and triggering actor trusted too (who pushed to it, and who re-ran it); any other fails at
+# its start. It's the routing action's own rule (route.sh guard), so the guard admits what
 # the routing sends, and lives in the golden VM with the projects files it was set up with, so
 # neither a pull request nor a job can change it.
 #
