@@ -1,43 +1,99 @@
 #!/bin/sh
-# mac/runner.sh [--status | --stop | --remove [--force] | --probe]: a repository's Apple silicon Mac
-# CI jobs (MojoKata/HudKata's `unit` and `macos` on macos-26) on a Mac of your own, each in a fresh
-# macOS 26 virtual machine made for it and deleted after it, when GitHub's own Apple silicon runners
-# are short (README.md). Run it in Terminal on an Apple silicon Mac on macOS 26, logged in (Tart
-# needs the login session and its keychain), with gh logged in as an admin of the repository it
-# serves (the repository, below). It needs nothing else: macOS's own curl, shasum, ssh and jq, and
-# your password for sudo once (step 2). On an Intel Mac it runs the VMs with VMware Fusion instead
-# (Intel, below).
+# mac/runner.sh [--status | --stop | --remove [--force] | --probe]: the Mac CI jobs of the MojoKata
+# organization's projects (build-mojo's projects/*.json: MojoKata/HudKata's `unit` and `macos`) on a
+# Mac of your own, each in a fresh macOS 26 virtual machine made for it and deleted after it, when
+# GitHub's own Mac runners are short (README.md). Run it in Terminal, in a clone of build-mojo, on an
+# Apple silicon Mac on macOS 26, logged in (Tart needs the login session and its keychain), with gh
+# logged in by the organization's token (the organization, below). It needs nothing else: macOS's
+# own curl, shasum, ssh and jq, and your password for sudo once (step 2). On an Intel Mac it runs
+# the VMs with VMware Fusion instead (Intel, below).
 #
-#     mac/runner.sh            set it up, or again after a change: each step below checks first
-#     mac/runner.sh --status   the golden VM, the loop, its clone and runner, and the switch
-#     mac/runner.sh --stop     the switch off (the jobs back on GitHub's Macs), then the loop stopped
-#                              and its clone deleted
-#     mac/runner.sh --remove   the same, then the golden VM and the image (if the script made the one
-#                              and pulled the other), Softnet, its key and the script's Tart deleted
-#                              (on Intel, the pf anchor, its NAT and its LaunchDaemon in Softnet's
-#                              place, and the route and DNS in Fusion's DHCP)
+#     mac/runner.sh            set it up, or again after a change (the projects files' too): each
+#                              step below checks first
+#     mac/runner.sh --status   the golden VM, its projects, the loop, its clones and runners, and
+#                              each runner's health: its slot's process running, and its runner
+#                              online on GitHub in the last 10 minutes
+#     mac/runner.sh --stop     the loop stopped, its clones and their runners deleted (the jobs that
+#                              the routing sends to this Mac wait for it meanwhile)
+#     mac/runner.sh --remove   the same, then this Mac's runners in the organization, the golden VM
+#                              and the image (if the script made the one and pulled the other),
+#                              Softnet, its key and the script's Tart deleted (on Intel, the pf
+#                              anchor, its NAT and its LaunchDaemon in Softnet's place, and
+#                              build-mojo's network in Fusion); the runner group stays, as others'
+#                              use it, and so does build-mojo's gh login (~/.build-mojo/gh)
 #     mac/runner.sh --probe    the golden VM set up (steps 3 to 6), or the one there if it's ready,
 #                              then a clone of it started headless and checked, each step ok or FAIL
 #                              with what to do, and deleted: its IP, its SSH, what step 5 put in it,
 #                              the grants as the jobs' shell sees them, and the network
 #     mac/runner.sh --loop     the loop (step 7: its LaunchAgent runs it)
-#     mac/runner.sh --watchdog the watchdog's check, once (step 8: its LaunchAgent runs it)
+#     mac/runner.sh --slot=K   one of the loop's slots, 1 or 2 (two runners at once: the loop runs it)
+#     mac/runner.sh --fix-legacy   TEMPORARY, once, on an Intel Mac set up before build-mojo#15 (the
+#                              owner's): what it has from then made as setting it up now expects
+#                              (--fix-legacy, near the end); then mac/runner.sh, then --probe
 #
-# Setting it up, --stop and --remove each turn the switch (step 8) off first, so no job lands while
-# they work, then refuse while a clone's runner is running a job, unless --force, leaving it as it was.
+# Setting it up, --stop and --remove each delete the loop's idle runners on GitHub first, so no job
+# lands on one while they work, then refuse while a clone's runner is running a job (GitHub won't
+# delete that one), unless --force, leaving the loop as it was.
 #
 # Each job runs in a clone of one prepared VM, the golden VM, made for that job and deleted after it:
 # nothing a job does reaches a later one, as the guard (below), the grants and all the rest come
 # from the golden VM each time, and no job runs in that.
 #
-# The repository: BUILD_MOJO_REPO, as OWNER/NAME (MojoKata/HudKata by default), is the one the
-# clones' runners register with and gh must be an admin of, whose variables the script sets (the
-# switch, HUDKATA_MAC_RUNNER or HUDKATA_MAC_RUNNER_INTEL, and HUDKATA_MAC_TRUSTED, by those names
-# whatever the repository) and whose jobs alone the guard lets run; its ci.yml reads them as
-# MojoKata/HudKata's does. A Mac serves one repository at a time: setting it up and --probe record it
-# (~/.build-mojo/mac/repo; a Mac set up before the record served MojoKata/HudKata), and the loop
-# and the watchdog get it from their LaunchAgents. A run naming another stops, saying which it
-# serves, so its switch, runners and guard aren't left behind: --remove first, then the other.
+# The organization: BUILD_MOJO_ORG (MojoKata by default), whose projects the Mac serves. Its runners
+# are registered there, in its runner group build-mojo, which setting it up makes (or finds) for
+# selected repositories alone, every projects file's (whichever Macs it lists), public ones allowed
+# (HudKata is public: safe here, as the routing and the guard admit no job but a trusted login's),
+# and keeps in step with the projects files. GitHub's Free plan allows no group but the organization's
+# Default one: when GitHub says the organization is on it (its plan, where the token sees it), or
+# refuses the group with a 403 or 422 naming the plan (that alone, not any other failure, which
+# stops it), the runners go in the Default group instead (found by GitHub's default: true), made to
+# allow public repositories (when GitHub refuses that too, it stops, saying what to check in the
+# organization's Settings > Actions > Runner groups > Default). With the Default group, every
+# repository in the organization can target the runners' labels, so the guard in the VM is the only
+# barrier: a job from a repository that isn't a project's, or from an untrusted login, is refused by
+# its job-started hook before any of its steps run, which costs that job's clone and nothing more
+# (--probe checks, in a clone, that it refuses a repository that isn't a project's). Setting it up,
+# --status and --probe say which group it is (~/.build-mojo/mac/group), and it tries its own group
+# first each time, so a plan that allows it moves the runners there. gh signs in with a fine-grained token for the
+# organization whose only permission is the organization's "Self-hosted runners: Read and write"
+# (mac/README.md, "The token"), in a gh config folder of build-mojo's own, ~/.build-mojo/gh, which
+# every gh call of the script's uses, whatever GH_CONFIG_DIR says, and the loop too: the token in its
+# hosts.yml (gh auth login --insecure-storage), so neither your own gh login nor its keychain entry,
+# for the same account, is replaced. Setting it up checks it lists the runner groups and makes a
+# just-in-time runner (one for the check, deleted at once). The script writes nothing to GitHub but
+# its runners and that group, and no repository's variable. A Mac serves one organization: setting
+# it up and --probe record it (~/.build-mojo/mac/org), with this Mac's ID (~/.build-mojo/mac/mac-id:
+# its name, below, and a random part), which its runners' names start with, so no two Macs' clash
+# and --remove deletes its own alone; a run naming another organization stops.
+#
+# The projects: build-mojo's projects/*.json, each a project's repository, its trusted logins, the
+# Macs that take its jobs (`macs`: apple-silicon, intel; this Mac's name by its chip), each Mac's
+# labels, and what the guard admits (its workflow file, its jobs, its branch; README.md, "The
+# projects"). Setting it up checks them as build-mojo's CI does (the routing action's rule,
+# .github/actions/mac-runner/route.sh, check --strict), stops if none lists this Mac, and sets the
+# golden VM up with them (step 5, the guard) and records them as its (~/.build-mojo/mac/projects),
+# which the loop reads: a clone's runner's labels are the union of the labels for this Mac of every
+# project that lists it. So a project added or changed needs mac/runner.sh run again (it says so, as
+# do --status and --probe, when the files differ from the golden VM's). Who's routed to a Mac is the
+# routing action's: it reads master's files at each run, so a Mac is taken out of service at once by
+# a commit to build-mojo that takes it out of `macs`, and while a Mac is down (asleep, stopped) the
+# jobs routed to it wait (GitHub fails them after a day). There's no switch.
+#
+# Two runners at once: BUILD_MOJO_RUNNER_COUNT, 1 (the default) or 2, is how many clones the loop
+# keeps at once, each with its own just-in-time runner, so two jobs run at once (two runners online
+# with the same labels take two jobs; nothing in a project changes). Setting it up writes it
+# into the loop's LaunchAgent, as it does BUILD_MOJO_ORG, where it stays until
+# setting it up again names another (BUILD_MOJO_RUNNER_COUNT=1 mac/runner.sh goes back to one);
+# --status shows it. Any other count is refused: macOS's licence lets a Mac run two macOS VMs at
+# once, and the golden VM counts while it runs. So each VM the script runs holds one of two slots
+# while it's there (the slots, in the code below): each of the loop's clones, --probe's, and the
+# golden VM, which holds both while it's set up, so it never runs beside a clone. The loop runs a
+# process for each of its slots, each doing step 7, with files of its own: slot K's end in -K, as do
+# its clones' names. --probe takes the slot the loop doesn't use,
+# or, with two, waits for the first a slot gives up between jobs (at once, if its runner has no
+# job). Each clone has BUILD_MOJO_VM_CPUS and BUILD_MOJO_VM_MEMORY: with two, setting it up warns
+# when the Mac's memory is under twice that and 8 GB for itself, or its physical cores under twice
+# the CPUs.
 #
 # Setting it up:
 #   1. Tart (Cirrus Labs, now OpenAI; Apple's Virtualization framework), the version below: the one
@@ -52,9 +108,8 @@
 #      tools, and SIP off, as their image templates make it (github.com/cirruslabs/macos-image-templates).
 #      Its size is set from the variables below; its disk only ever grows. The script records the VM
 #      it clones (~/.build-mojo/mac/vm) and configures, resizes, stops or deletes no other: a VM
-#      of that name it didn't make stops it. A VM it made before per-job clones, which ran every job in
-#      turn, is deleted and cloned again from the image, as those jobs could have left anything in it.
-#      --remove deletes the image from Tart's cache only if the script's clone pulled it.
+#      of that name it didn't make stops it. --remove deletes the image from Tart's cache only if the
+#      script's clone pulled it.
 #   4. The golden VM started headless (`tart run --no-graphics`, on Softnet), its IP (`tart ip`), then
 #      SSH as the image's documented user, admin (password admin): once with the password, to put a
 #      key of the script's own in, then with that key; step 5 then turns off the VM's password and
@@ -73,17 +128,22 @@
 #      posting events for /bin/bash, the runner's own programs and osascript, and Apple Events from
 #      them to System Events, Finder and TextEdit.
 #   6. The golden VM shut down from inside (so what step 5 wrote is on its disk) and recorded as
-#      ready, which the loop waits for: it runs only while this sets it up, so it and a clone never
-#      run at once (macOS lets a Mac run two macOS VMs at a time, and Tart counts only running ones).
+#      ready, which the loop waits for: it runs only while this sets it up, holding both slots once
+#      the loop is stopped and a --probe's clone gone, so it and a clone never run at once (macOS
+#      lets a Mac run two macOS VMs at a time, and Tart counts only running ones).
 #   7. The loop, a LaunchAgent of yours, com.mojokata.build-mojo.mac.runner, a copy of this script in
-#      ~/.build-mojo/mac run from your login on and again whenever it stops, over and over:
-#      a. `tart clone` of the golden VM to a throwaway name, $BUILD_MOJO_VM-job-<time>;
+#      ~/.build-mojo/mac run from your login on and again whenever it stops: a process for each of
+#      its slots, $BUILD_MOJO_RUNNER_COUNT (two runners at once, above), each over and over, holding
+#      its slot from before a. to after f.:
+#      a. `tart clone` of the golden VM to a throwaway name, $BUILD_MOJO_VM-job-<time>-K (its slot,
+#         K);
 #      b. the clone started headless, on Softnet (the network, below);
 #      c. its IP and its SSH (by the golden VM's host key), each within 5 minutes, else it didn't boot;
 #      d. a just-in-time runner for one job from GitHub (REST, "Create configuration for a just-in-time
-#         runner for a repository": named as the clone, labelled self-hosted, macOS, ARM64 and
-#         hudkata-mac, in the default group), its configuration put in the clone over SSH, where the
-#         LaunchAgent of step 5 starts the runner with it in admin's GUI session;
+#         runner for an organization": named for this Mac's ID and the clone, labelled self-hosted,
+#         macOS and ARM64, and with the projects' labels for this Mac, in the runner group
+#         build-mojo), its configuration put in the clone over SSH, where the LaunchAgent of step 5
+#         starts the runner with it in admin's GUI session;
 #      e. waiting for that runner's one job, which GitHub deregisters it after; it ends too when the
 #         runner is online with no job for $BUILD_MOJO_JIT_IDLE minutes (60: a fresh clone then), its
 #         job passes $BUILD_MOJO_JOB_LIMIT minutes (60), it never comes online within 10 minutes, or it
@@ -91,16 +151,10 @@
 #      f. the runner deleted on GitHub if it's still there, so no job lands on it, then the clone
 #         stopped and deleted, and again from a. A failure waits a minute more each time, up to 10.
 #      The Mac is kept from sleeping when idle while the loop runs (caffeinate -i; BUILD_MOJO_VM_AWAKE=0
-#      not; a closed laptop lid still sleeps it). Its log is ~/.build-mojo/mac/loop.log, and the
-#      clones' Tart's clone.log.
-#   8. The watchdog, a LaunchAgent of yours, com.mojokata.build-mojo.mac.watchdog: every minute
-#      (and on waking), the copy of this script deletes the repository's variable HUDKATA_MAC_RUNNER
-#      while the loop isn't running or hasn't seen its runner online on GitHub in 10 minutes, so the
-#      jobs go to GitHub's Macs rather than wait a day for it, and sets it to `self-hosted` again once
-#      both are, which sends the Apple silicon Mac jobs to the clones (the repository's
-#      .github/workflows/ci.yml); its log is ~/.build-mojo/mac/watchdog.log. --stop and --remove
-#      stop it first; it can't run while the Mac sleeps, so a job started then waits for the Mac to
-#      wake.
+#      not; a closed laptop lid still sleeps it). Its log is ~/.build-mojo/mac/loop.log, each slot's
+#      loop-K.log, and its clones' Tart's clone-K.log. launchd starts it again
+#      whenever it stops (its KeepAlive), and nothing else does; while it's down, the jobs routed to
+#      this Mac wait for it.
 #
 # The network: each clone, and the golden VM while it's set up, runs on Softnet, a packet filter
 # between the VM and the Mac's network that, by default, lets the VM send only to globally routable
@@ -118,11 +172,18 @@
 # vmnet-natd, root's, is the VMs' gateway (the subnet's .2, not the Mac's .1), takes their frames
 # off the bridge itself and opens its own connections from the Mac, so pf sees only the Mac's own
 # traffic, and the owner's clones reached his router through it (Dec 24). The VMs are on a host-only
-# network instead, $BUILD_MOJO_FUSION_VNET (vmnet1, Fusion's "Private to my Mac", by default), which
-# has no vmnet-natd: its subnet from Fusion's networking file ($BUILD_MOJO_FUSION_NETWORKING,
-# /Library/Preferences/VMware Fusion/networking), the Mac's side of it the subnet's first address,
-# and its interface the one with that address in ifconfig (vmnet's bridge, named on each Mac as
-# vmnet makes it). Each packet of a VM's then enters the Mac's kernel on that bridge and is routed
+# network instead, which has no vmnet-natd: build-mojo's own, which setting it up makes in Fusion's
+# networking file ($BUILD_MOJO_FUSION_NETWORKING, /Library/Preferences/VMware Fusion/networking), as
+# Fusion writes a host-only network's lines (DHCP on, a /24, a UUID of its own, a virtual adapter),
+# with sudo: the first number free from vmnet77 (no line of that number in the file), and the lowest
+# /24 from 172.22.0.0 to 172.31.255.0 that no network in the file, no address of the Mac's and no
+# route of its has; then Fusion's vmnet-cli --configure (which writes its DHCP's file) and its
+# networking restarted. If Fusion refuses it, it stops with Fusion's message, the file as it was.
+# Its lines are recorded (~/.build-mojo/mac/network), and every run after uses that network alone,
+# and stops (the loop runs no job) when its lines aren't as recorded, as it never takes over a
+# network someone else changed; Fusion's own networks (vmnet1, vmnet8) it leaves alone. The Mac's
+# side of it is the subnet's first address, and its interface the one with that address in ifconfig
+# (vmnet's bridge, named on each Mac as vmnet makes it). Each packet of a VM's then enters the Mac's kernel on that bridge and is routed
 # by it: IP forwarding on, and pf's anchor com.apple/build-mojo, under the nat-anchor, rdr-anchor
 # and anchor "com.apple/*" that macOS's /etc/pf.conf already names (so that file isn't edited),
 # NATs it out of the interface of the Mac's default route (Wi-Fi, Ethernet, as it moves) and filters
@@ -160,25 +221,27 @@
 # show the rules as pf has them, `sysctl net.inet.ip.forwarding` the forwarding, and --probe checks
 # them from a clone.
 #
-# The guard: the runner runs a job only from ci.yml's `unit` and `macos` jobs of the repository, on
-# a push to master, a run by hand by one of the trusted logins below, or a pull request by the
-# repository's owner (author association OWNER) or by a trusted login from a trusted login's
-# repository (the owner's pull requests to MojoKata/HudKata come from the fork donclaudio777/HudKata,
-# his agent's); any other fails at its start. It lives in the golden VM, so neither a pull request
-# nor a job can change it. The same list goes to the repository's variable HUDKATA_MAC_TRUSTED, by
-# which ci.yml chooses the runner.
+# The guard: the runner runs a job only of a project that lists this Mac, its repository the job's
+# (GITHUB_REPOSITORY), from the project's workflow file, its job one of the project's `jobs`, and on
+# a push to the project's branch, a run by hand by its trusted logins, or a pull request by a
+# trusted login whose head is in the project's repository or a trusted login's (the owner's pull
+# requests to MojoKata/HudKata come from the fork donclaudio777/HudKata, his agent's), its run's
+# actor and triggering actor trusted too (who pushed to it, and who re-ran it); any other fails at
+# its start. It's the routing action's own rule (route.sh guard), so the guard admits what
+# the routing sends, and lives in the golden VM with the projects files it was set up with, so
+# neither a pull request nor a job can change it.
 #
 # Intel: the script picks the tool by the Mac's chip (sysctl hw.optional.arm64, which Rosetta
 # doesn't hide): Tart on Apple silicon, as above, and VMware Fusion on an Intel Mac, as Apple's
 # Virtualization framework runs macOS guests only on Apple silicon, and Fusion only on Intel. Fusion
 # is free (Broadcom's; its vmrun, in $BUILD_MOJO_FUSION_APP, /Applications/VMware Fusion.app), and
 # yours to install: the script stops without it, saying where it's from. All but the tool is the
-# same, from step 4 on: the runner, the guard, the grants, the loop and the watchdog, for the Intel
-# Mac's jobs (macos-26-intel), its runners labelled X64 and hudkata-mac-intel and its switch
-# HUDKATA_MAC_RUNNER_INTEL, which ci.yml doesn't read yet. Its steps differ in these:
+# same, from step 4 on: the runner, the guard, the grants and the loop, for the Intel
+# Mac's jobs (macos-26-intel), its name in the projects files intel and its runners labelled X64
+# (and with the projects' labels for intel). Its steps differ in these:
 #   1, 2. VMware Fusion, opened once (it asks for your password for its helpers); in Softnet's place,
-#      the pf anchor's LaunchDaemon and the route and DNS in Fusion's DHCP (the network, above), sudo
-#      asking for your password once.
+#      build-mojo's network in Fusion, the pf anchor's LaunchDaemon and the route and DNS in that
+#      network's DHCP (the network, above), sudo asking for your password once.
 #   3. The golden VM, made from Apple's installer, /Applications/Install macOS Tahoe.app (or
 #      $BUILD_MOJO_MACOS_INSTALLER; softwareupdate --fetch-full-installer --full-installer-version 26.x
 #      downloads it), as there's no pinned Intel image like Cirrus Labs': an install image from it
@@ -188,9 +251,9 @@
 #      what Cirrus Labs' image templates did for Tart, which the script prints (and README.md says):
 #      SIP off at the installer (csrutil disable), macOS installed, the account admin with the
 #      password admin, and Remote Login on; it waits up to 3 hours for the VM's SSH.
-#   3, 4. The golden VM's adapter on the host-only network (the network, above), moved there while
-#      it's off if it was on Fusion's NAT, and its snapshot taken again; in it, over SSH, its route
-#      checked to be the Mac's side, from Fusion's DHCP. The VM's IP from VMware Tools in it (`vmrun
+#   3, 4. The golden VM's adapter on build-mojo's network (the network, above), as it's made (one
+#      found on another stops it, which moves no VM); in it, over SSH, its route checked to be the
+#      Mac's side, from Fusion's DHCP. The VM's IP from VMware Tools in it (`vmrun
 #      getGuestIPAddress`), else from Fusion's DHCP lease for its MAC (that network's leases), and the
 #      golden VM started headless (`vmrun start ... nogui`) once it's been set up.
 #   6. Once it's shut down, the install image detached and deleted, and a snapshot of it taken,
@@ -201,15 +264,16 @@
 # Fusion has no Softnet: its clones are on a host-only network, NATed by the Mac and kept off its
 # local network and its own services by the pf anchor (the network, above). While that can't be
 # shown, setting it up stops once the golden VM is ready, the loop runs no job, and --probe and
-# --status say why; the guard would still refuse any job not of the repository's trusted logins.
+# --status say why; the guard would still refuse any job not of the projects' trusted logins.
 #
 # A failed download stops it, naming the host that refused it.
 set -eu
 
 # --- what it pins and makes ---------------------------------------------------------------------
-# The repository it serves (the repository, above), and the one a Mac set up before the record served
-REPO=${BUILD_MOJO_REPO:-MojoKata/HudKata}
-REPO_BEFORE=MojoKata/HudKata
+# The organization whose projects it serves (the organization, above), and the runner group its
+# runners are in there
+ORG=${BUILD_MOJO_ORG:-MojoKata}
+GROUP_NAME=build-mojo
 TART_VERSION=2.43.0
 TART_URL=https://github.com/openai/tart/releases/download/$TART_VERSION/tart.tar.gz
 TART_SHA256=5816bc7d7c292bea1255a0f6a394d3765b07fe776ed899cf8e8de4459a2c1411
@@ -254,17 +318,15 @@ backend() {
     fi
 }
 BACKEND=$(backend)
-# What differs by the chip: the Mac, GitHub's runner the jobs go to otherwise, the runner's and
-# rustup's releases, a clone's runner's labels, the switch, and the VM's memory by default (Fusion's
-# 16 GB: two fit in 64 GB)
+# What differs by the chip: the Mac, its name in the projects files (`macs`, `labels`), the runner's
+# and rustup's releases, a clone's runner's labels of its own, and the VM's memory by default
+# (Fusion's 16 GB: two fit in 64 GB)
 if [ "$BACKEND" = fusion ]; then
-    CHIP=Intel GITHUB_MAC=macos-26-intel ARCH=x86_64 ARCH_LABEL=X64 LABEL=hudkata-mac-intel
-    SWITCH=HUDKATA_MAC_RUNNER_INTEL MEMORY_MB=16384
+    CHIP=Intel MAC_NAME=intel ARCH=x86_64 ARCH_LABEL=X64 MEMORY_MB=16384
     RUNNER_ARCH=x64 RUNNER_SHA256=$RUNNER_SHA256_x64
     RUSTUP_TRIPLE=x86_64-apple-darwin RUSTUP_SHA256=$RUSTUP_SHA256_x64
 else
-    CHIP="Apple silicon" GITHUB_MAC=macos-26 ARCH=arm64 ARCH_LABEL=ARM64 LABEL=hudkata-mac
-    SWITCH=HUDKATA_MAC_RUNNER MEMORY_MB=8192
+    CHIP="Apple silicon" MAC_NAME=apple-silicon ARCH=arm64 ARCH_LABEL=ARM64 MEMORY_MB=8192
     RUNNER_ARCH=arm64 RUNNER_SHA256=$RUNNER_SHA256_arm64
     RUSTUP_TRIPLE=aarch64-apple-darwin RUSTUP_SHA256=$RUSTUP_SHA256_arm64
 fi
@@ -289,35 +351,53 @@ VM=${BUILD_MOJO_VM:-build-mojo-mac}
 # The loop's limits, in minutes: a clone's runner online with no job, and its job
 IDLE=${BUILD_MOJO_JIT_IDLE:-60}
 JOB_LIMIT=${BUILD_MOJO_JOB_LIMIT:-60}
-# The logins trusted with the runner (the guard, above): the owner and his agent's account, which
-# owns the fork his pull requests come from. The one list, for the VM's guard and for ci.yml (the
-# repository's variable HUDKATA_MAC_TRUSTED, by the name ci.yml reads)
-TRUSTED=$(printf '%s' "${BUILD_MOJO_MAC_TRUSTED:-dongryphon donclaudio777}" | tr '[:upper:]' '[:lower:]')
-TRUSTED_VAR=HUDKATA_MAC_TRUSTED
-# The one runner the script registered before per-job clones, on Apple silicon: setup and --remove
-# deregister it
-OLD_RUNNER=hudkata-mac
-# Each clone's runner's labels: the ones config.sh gives a Mac's runner, and ci.yml's
-LABELS="self-hosted macOS $ARCH_LABEL $LABEL"
-RUNNER_GROUP=1 # the repository's Default group
+# The slots: the two macOS VMs macOS's licence lets a Mac run at once (two runners at once, above)
+SLOTS=2
+# Each clone's runner's labels: the ones config.sh gives a Mac's runner, then the projects' for this
+# Mac (the projects, above)
+BASE_LABELS="self-hosted macOS $ARCH_LABEL"
 STATE=$HOME/.build-mojo/mac
+# gh's config folder, build-mojo's own (the organization, above), for every gh call, the loop's too
+# (its LaunchAgent has it); outside $STATE, so --remove leaves its login
+GH_CONFIG_DIR=$HOME/.build-mojo/gh
+export GH_CONFIG_DIR
+SIGN_IN='GH_CONFIG_DIR=~/.build-mojo/gh gh auth login --with-token --insecure-storage < token.txt && rm token.txt'
+# The projects (above): the checkout's projects files and the routing action's rule, route.sh, which
+# checks them and is the guard; or, in the script's copy the loop runs, none (it reads what the
+# golden VM was set up with, $SET_UP). BUILD_MOJO_PROJECTS is the tests' stand-in for
+# the checkout's projects/, and nothing else's.
+HERE=$(cd "$(dirname "$0")" && pwd)
+if [ -f "$HERE/../.github/actions/mac-runner/route.sh" ]; then
+    PROJECTS=${BUILD_MOJO_PROJECTS:-$(cd "$HERE/.." && pwd)/projects}
+    ROUTE=$(cd "$HERE/.." && pwd)/.github/actions/mac-runner/route.sh
+else
+    PROJECTS='' ROUTE=''
+fi
+SET_UP=$STATE/projects
 # Fusion's VMs, each in its own folder: the golden VM, its clones and the install image
 FUSION_VMS=$STATE/fusion
 ISO=$FUSION_VMS/install-macos.iso
-# The loop's LaunchAgent and the watchdog's, by their labels
+# The loop's LaunchAgent, by its label
 AGENT=com.mojokata.build-mojo.mac.runner
 AGENT_PLIST=$HOME/Library/LaunchAgents/$AGENT.plist
-WATCHDOG=com.mojokata.build-mojo.mac.watchdog
-WATCHDOG_PLIST=$HOME/Library/LaunchAgents/$WATCHDOG.plist
+# How many clones the loop keeps at once, each with its runner (two runners at once, above):
+# BUILD_MOJO_RUNNER_COUNT, else what the loop's LaunchAgent has (setting it up writes it there),
+# else 1
+agent_count() {
+    sed -n 's|^ *<key>BUILD_MOJO_RUNNER_COUNT</key><string>\(.*\)</string>$|\1|p' "$AGENT_PLIST" 2>/dev/null | head -n 1
+}
+RUNNER_COUNT=${BUILD_MOJO_RUNNER_COUNT:-}
+COUNT_FROM=BUILD_MOJO_RUNNER_COUNT
+if [ -z "$RUNNER_COUNT" ]; then RUNNER_COUNT=$(agent_count) COUNT_FROM="the loop's LaunchAgent, $AGENT_PLIST,"; fi
+if [ -z "$RUNNER_COUNT" ]; then RUNNER_COUNT=1 COUNT_FROM=default; fi
 # The network (above), as Softnet's rules (its `softnet --help`): what the VM may and may not reach
 NET_ALLOW='in proto tcp @host port 22,out proto udp @host port 53,out proto tcp @host port 53'
 NET_BLOCK='out @host,out 10.0.0.0/8,out 172.16.0.0/12,out 192.168.0.0/16,out 169.254.0.0/16,out 100.64.0.0/10,out 224.0.0.0/4'
 # Fusion's stand-in for Softnet (Intel, below): the pf anchor, the LaunchDaemon that keeps it loaded,
 # its program (a root's copy of pf_program, below), the hold on pf it keeps, the record that it
-# turned the Mac's IP forwarding on, its status and its log; Fusion's networking file, the host-only
-# network the VMs are on (vmnet1, "Private to my Mac", by default), whose DHCP's dhcpd.conf is beside
-# that file in the vmnet's folder, and the public DNS server the VMs' DNS goes to. BUILD_MOJO_PF_ROOT
-# is the tests' stand-in for /, and nothing else's.
+# turned the Mac's IP forwarding on, its status and its log; Fusion's networking file, and the public
+# DNS server the VMs' DNS goes to. BUILD_MOJO_PF_ROOT is the tests' stand-in for /, and nothing
+# else's.
 PF_ANCHOR=com.apple/build-mojo
 PF_LABEL=com.mojokata.build-mojo.mac.pf
 PF_ROOT=${BUILD_MOJO_PF_ROOT:-}
@@ -329,9 +409,14 @@ PF_PLIST=$PF_ROOT/Library/LaunchDaemons/$PF_LABEL.plist
 PF_STATUS=$PF_ROOT/var/run/build-mojo-pf.status
 PF_LOG=$PF_ROOT/var/log/build-mojo-pf.log
 NETWORKING=${BUILD_MOJO_FUSION_NETWORKING:-/Library/Preferences/VMware Fusion/networking}
-VNET=${BUILD_MOJO_FUSION_VNET:-vmnet1}
-DHCPD_CONF=$(dirname "$NETWORKING")/$VNET/dhcpd.conf
 VMNET_CLI=$FUSION_APP/Contents/Library/vmnet-cli
+# build-mojo's own host-only network in Fusion (the network, below), which setting it up makes: the
+# first number free from NET_FIRST, and the first /24 free in NET_FROM to NET_TO; recorded as its
+# lines in Fusion's networking file, as they were written ($NET_RECORD), which every run reads (net_vars)
+NET_RECORD=$STATE/network
+NET_FIRST=77
+NET_FROM=172.22.0.0
+NET_TO=172.31.255.0
 DNS=${BUILD_MOJO_FUSION_DNS:-1.1.1.1}
 # ------------------------------------------------------------------------------------------------
 
@@ -344,24 +429,19 @@ usage() { sed -n '2,/^set -eu/p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'; exit 2;
 now() { date +%s; }
 log() { say "$(date '+%F %T'): $*"; }
 
-case $TRUSTED in
-    *[!a-z0-9\ -]* | '' | ' ') die "BUILD_MOJO_MAC_TRUSTED: GitHub logins, space separated, not '$TRUSTED'" ;;
-esac
-case $REPO in
-    */*/* | *[!A-Za-z0-9._/-]*) die "BUILD_MOJO_REPO: a repository as OWNER/NAME, not '$REPO'" ;;
-    ?*/?*) ;;
-    *) die "BUILD_MOJO_REPO: a repository as OWNER/NAME, not '$REPO'" ;;
+case $ORG in
+    '' | -* | *[!A-Za-z0-9-]*) die "BUILD_MOJO_ORG: a GitHub organization's login, as MojoKata, not '$ORG'" ;;
 esac
 case $IDLE$JOB_LIMIT in
     *[!0-9]*) die "BUILD_MOJO_JIT_IDLE, BUILD_MOJO_JOB_LIMIT: minutes, not '$IDLE' and '$JOB_LIMIT'" ;;
 esac
+case $RUNNER_COUNT in
+    1 | 2) ;;
+    *) die "BUILD_MOJO_RUNNER_COUNT ($COUNT_FROM): 1 or 2 clones at once, not '$RUNNER_COUNT': macOS's licence lets a Mac run two macOS VMs at once, and the golden VM counts while it runs, so setting it up and the loop never run more than two together" ;;
+esac
 # (pf_program writes them into its program, in single quotes)
 case $PF_ROOT$NETWORKING$FUSION_APP in
     *[!A-Za-z0-9\ ._/-]*) die "BUILD_MOJO_FUSION_NETWORKING, BUILD_MOJO_FUSION_APP: paths of letters, digits, spaces and ._/-, not '$NETWORKING' and '$FUSION_APP'" ;;
-esac
-case $VNET in
-    vmnet[0-9] | vmnet[1-9][0-9] | vmnet[1-9][0-9][0-9]) ;;
-    *) die "BUILD_MOJO_FUSION_VNET: one of Fusion's networks, as vmnet1 (its host-only network), not '$VNET'" ;;
 esac
 # An IPv4 address, as four numbers of 0 to 255
 dotted_ok() {
@@ -373,16 +453,36 @@ dotted_ok() {
     done
 }
 dotted_ok "$DNS" || die "BUILD_MOJO_FUSION_DNS: a public DNS server's IPv4 address, as 1.1.1.1, not '$DNS'"
+# build-mojo's network, from its record: VNET (vmnet77, say), NET_SUBNET (its /24's address), its
+# DHCP's file beside Fusion's networking file (DHCPD_CONF) and its leases (LEASES); none before it's
+# made
+net_vars() {
+    VNET='' NET_SUBNET='' DHCPD_CONF=''
+    if [ -f "$NET_RECORD" ]; then
+        nv_n=$(sed -n 's/^answer VNET_\([0-9]*\)_HOSTONLY_SUBNET .*$/\1/p' "$NET_RECORD")
+        NET_SUBNET=$(sed -n 's/^answer VNET_[0-9]*_HOSTONLY_SUBNET \(.*\)$/\1/p' "$NET_RECORD")
+        case $nv_n in
+            [1-9] | [1-9][0-9] | [1-9][0-9][0-9]) ;;
+            *) die "$NET_RECORD, build-mojo's network as setting it up recorded it, has no one network's HOSTONLY_SUBNET line: is it the script's?" ;;
+        esac
+        dotted_ok "$NET_SUBNET" || die "$NET_RECORD: its subnet, '$NET_SUBNET', isn't an IPv4 address"
+        VNET=vmnet$nv_n DHCPD_CONF=$(dirname "$NETWORKING")/vmnet$nv_n/dhcpd.conf
+    fi
+    # Fusion's DHCP leases for it, where a VM without VMware Tools is found by its MAC
+    LEASES=${BUILD_MOJO_FUSION_LEASES:-/var/db/vmware/vmnet-dhcpd-$VNET.leases}
+}
+net_vars
 
-ACTION=setup FORCE=
+ACTION=setup FORCE='' SLOT_ARG=''
 for arg in "$@"; do
     case $arg in
         --status) ACTION=status ;;
         --stop) ACTION=stop ;;
         --remove) ACTION=remove ;;
         --loop) ACTION=loop ;;
-        --watchdog) ACTION=watchdog ;;
+        --slot=1 | --slot=2) ACTION=slot SLOT_ARG=${arg#--slot=} ;;
         --probe) ACTION=probe ;;
+        --fix-legacy) ACTION=fix-legacy ;; # (TEMPORARY: --fix-legacy, below)
         --force) FORCE=1 ;;
         *) usage ;;
     esac
@@ -415,17 +515,27 @@ on_this_mac() {
     [ "${1:-}" = no-gh ] || gh_ok || die "$GH_PROBLEM"
 }
 
-# gh, logged in as an admin of the repository by its own login, or GH_PROBLEM says what's wrong
+# How to make the token gh signs in with, for what says it's missing
+TOKEN_HOW="the token is a fine-grained one for $ORG with the organization permission Self-hosted runners: Read and write and nothing else, signed in to build-mojo's own gh folder with   $SIGN_IN   (mac/README.md, \"The token\")"
+
+# gh, logged in by its own login with a token that reads the organization's runner groups, or
+# GH_PROBLEM says what's wrong (setting it up then checks it makes a just-in-time runner, jit_check)
 gh_ok() {
     GH_PROBLEM=
     if ! command -v gh >/dev/null; then
         GH_PROBLEM="gh isn't installed (https://cli.github.com)"
-    elif [ "$(gh api "repos/$REPO" --jq .permissions.admin 2>/dev/null)" != true ]; then
-        GH_PROBLEM="gh isn't logged in as an admin of $REPO (gh auth login)"
-    # the loop and the watchdog read gh's stored login, not a GH_TOKEN of this shell's
-    elif [ "$(env -i HOME="$HOME" PATH="$PATH" GH_CONFIG_DIR="${GH_CONFIG_DIR:-}" \
-        gh api "repos/$REPO" --jq .permissions.admin 2>/dev/null)" != true ]; then
-        GH_PROBLEM="gh works here only by this shell's environment (GH_TOKEN?): the loop needs gh's own login (gh auth login)"
+    elif [ ! -s "$GH_CONFIG_DIR/hosts.yml" ]; then
+        GH_PROBLEM="gh has no login in build-mojo's own gh folder, $GH_CONFIG_DIR (your own gh login is left alone): sign in there with the token,   $SIGN_IN   ($TOKEN_HOW)"
+    # signed in without --insecure-storage: the token went to the keychain, whose entry is gh's for
+    # that account in every folder, so your own gh login may now be this token
+    elif ! grep -q '^ *oauth_token:' "$GH_CONFIG_DIR/hosts.yml"; then
+        GH_PROBLEM="the login in build-mojo's own gh folder, $GH_CONFIG_DIR, keeps its token in the keychain, not in the folder (signed in without --insecure-storage), and gh's keychain entry for an account is the same in every folder, so your own gh login for that account may now be this token: rm -rf $GH_CONFIG_DIR, sign in again with   $SIGN_IN   , then your own gh login again (gh auth login)"
+    elif ! gh api "orgs/$ORG/actions/runner-groups" --jq .total_count >/dev/null 2>&1; then
+        GH_PROBLEM="gh can't list $ORG's runner groups: $TOKEN_HOW"
+    # the loop reads gh's stored login, not a GH_TOKEN of this shell's
+    elif ! env -i HOME="$HOME" PATH="$PATH" GH_CONFIG_DIR="$GH_CONFIG_DIR" \
+        gh api "orgs/$ORG/actions/runner-groups" --jq .total_count >/dev/null 2>&1; then
+        GH_PROBLEM="gh works here only by this shell's environment (GH_TOKEN?): the loop needs the login in build-mojo's own gh folder, $GH_CONFIG_DIR,   $SIGN_IN   (mac/README.md, \"The token\")"
     fi
     [ -z "$GH_PROBLEM" ]
 }
@@ -503,13 +613,15 @@ tart_run() {
 # the VMs' route and DNS, and the status written; "expect", what that status should say now (anyone
 # may run it); "rules", the rules; "dhcp-ok", whether Fusion's DHCP has the route and DNS (anyone);
 # "dhcp", run by sudo from the script, the route and DNS written into Fusion's DHCP, which is then
-# restarted; "remove", forwarding off again if it turned it on, the anchor emptied, the hold given
-# back and Fusion's DHCP as it was. The script checks the installed copy against this text by its
+# restarted; "net-make UUID" and "net-remove", run by sudo from the script, build-mojo's network made
+# in Fusion's networking file and taken out of it; "remove", forwarding off again if it turned it
+# on, the anchor emptied and the hold given back. The script checks the installed copy against this text by its
 # SHA-256, so no job, and no change to the script not installed again, changes it.
 pf_program() {
     sed -e "s|@ANCHOR@|$PF_ANCHOR|g" -e "s|@NETWORKING@|$NETWORKING|g" -e "s|@STATUS@|$PF_STATUS|g" \
         -e "s|@TOKEN@|$PF_TOKEN|g" -e "s|@LABEL@|$PF_LABEL|g" -e "s|@VNET@|$VNET|g" \
         -e "s|@DHCPD@|$DHCPD_CONF|g" -e "s|@VMNET_CLI@|$VMNET_CLI|g" -e "s|@DNS@|$DNS|g" \
+        -e "s|@SUBNET@|$NET_SUBNET|g" \
         -e "s|@FORWARDING@|$PF_FORWARDING|g" <<'PF_EOF'
 #!/bin/sh
 # Written by mac/runner.sh (github.com/MojoKata/build-mojo), run as root by its LaunchDaemon
@@ -520,6 +632,7 @@ set -u
 ANCHOR='@ANCHOR@'
 NETWORKING='@NETWORKING@'
 VNET='@VNET@'
+SUBNET='@SUBNET@'
 DHCPD='@DHCPD@'
 VMNET_CLI='@VMNET_CLI@'
 DNS='@DNS@'
@@ -539,12 +652,14 @@ NUM='function num(s,   a, i, v) {
 }'
 log() { echo "$(date '+%F %T'): $*"; }
 
-# Fusion's host-only network VNET, from its networking file: NET (SUBNET/BITS), MAC (its first
-# address, the Mac's side of it) and MASK; fails, WHY saying why. Not a NAT network: there VMware's
-# vmnet-natd, not the Mac's kernel, carries the VMs' traffic, which pf then never sees.
+# build-mojo's host-only network VNET, from Fusion's networking file: NET (SUBNET/BITS), MAC (its
+# first address, the Mac's side of it) and MASK; fails, WHY saying why. Its subnet SUBNET, as
+# mac/runner.sh made it; not a NAT network: there VMware's vmnet-natd, not the Mac's kernel, carries
+# the VMs' traffic, which pf then never sees.
 host_net() {
+    if [ -z "$VNET" ]; then WHY="build-mojo has no network of its own in Fusion yet: mac/runner.sh makes it"; return 1; fi
     if [ ! -r "$NETWORKING" ]; then WHY="no Fusion networking file, $NETWORKING: open VMware Fusion once"; return 1; fi
-    if n=$(awk -v p="VNET_${VNET#vmnet}_" "$NUM"'
+    if n=$(awk -v p="VNET_${VNET#vmnet}_" -v want="$SUBNET" "$NUM"'
         function dot(v) { return sprintf("%d.%d.%d.%d", int(v / 16777216), int(v / 65536) % 256, int(v / 256) % 256, v % 256) }
         NF >= 2 && $(NF - 1) == p "NAT" { nat = $NF }
         NF >= 2 && $(NF - 1) == p "DHCP" { dhcp = $NF }
@@ -552,6 +667,7 @@ host_net() {
         NF >= 2 && $(NF - 1) == p "HOSTONLY_NETMASK" { mask = $NF }
         END {
             if (nat == "yes") { print "nat"; exit 1 }
+            if (net != want) { print "moved"; exit 1 }
             n = num(net); m = num(mask)
             if (n < 0 || m < 0) { print "none"; exit 1 }
             if (dhcp != "yes") { print "dhcp"; exit 1 }
@@ -565,7 +681,8 @@ host_net() {
         return 0
     fi
     case $n in
-        nat) WHY="$VNET is a NAT network in Fusion's networking file, $NETWORKING: VMware's vmnet-natd carries its VMs' traffic, which pf can't filter (BUILD_MOJO_FUSION_VNET names a host-only one)" ;;
+        nat) WHY="$VNET is a NAT network in Fusion's networking file, $NETWORKING: VMware's vmnet-natd carries its VMs' traffic, which pf can't filter (mac/runner.sh made it host-only)" ;;
+        moved) WHY="$VNET's subnet in Fusion's networking file, $NETWORKING, isn't $SUBNET, as mac/runner.sh made it" ;;
         dhcp) WHY="$VNET has no DHCP in Fusion's networking file, $NETWORKING, which the VMs get their addresses from: Fusion's Settings > Network, its DHCP on" ;;
         *) WHY="no host-only network $VNET (VNET_${VNET#vmnet}_HOSTONLY_SUBNET and _NETMASK) in Fusion's networking file, $NETWORKING" ;;
     esac
@@ -716,7 +833,54 @@ dhcp_in() { dhcp_text | cmp -s - "$DHCPD"; }
 vmnet_restart() {
     [ -x "$VMNET_CLI" ] || { echo "no $VMNET_CLI, Fusion's" >&2; return 1; }
     "$VMNET_CLI" --stop >/dev/null 2>&1
-    "$VMNET_CLI" --start >/dev/null 2>&1 || { echo "$VMNET_CLI --start failed" >&2; return 1; }
+    if ! o=$("$VMNET_CLI" --start 2>&1); then echo "$VMNET_CLI --start failed: $o" >&2; return 1; fi
+}
+# build-mojo's network made in Fusion's networking file, its UUID UUID: VNET's lines, as Fusion
+# writes a host-only network's (Fusion adds its DHCP's hash), then Fusion's vmnet-cli --configure,
+# which writes its DHCP's file, and its networking restarted. Refused while the file has any line of
+# VNET's number (another's network); if Fusion refuses it, the file and the folders as they were,
+# Fusion's networking restarted on them, and Fusion's message said
+net_make() {
+    n=${VNET#vmnet}
+    [ -n "$n" ] && [ -n "$SUBNET" ] || { echo "no network to make" >&2; return 1; }
+    [ -r "$NETWORKING" ] || { echo "no Fusion networking file, $NETWORKING: open VMware Fusion once" >&2; return 1; }
+    if grep -q "^answer VNET_${n}_" "$NETWORKING"; then echo "$VNET is in Fusion's networking file, $NETWORKING, already: not the script's to make" >&2; return 1; fi
+    d=$(dirname "$NETWORKING")/$VNET
+    had=
+    if [ -e "$d" ]; then had=1; fi
+    umask 022
+    cp -p "$NETWORKING" "$NETWORKING.build-mojo" || return 1
+    printf 'answer VNET_%s_%s\n' "$n" "DHCP yes" "$n" "HOSTONLY_NETMASK 255.255.255.0" "$n" "HOSTONLY_SUBNET $SUBNET" \
+        "$n" "HOSTONLY_UUID $1" "$n" "VIRTUAL_ADAPTER yes" >> "$NETWORKING" || { cat "$NETWORKING.build-mojo" > "$NETWORKING"; rm -f "$NETWORKING.build-mojo"; return 1; }
+    why=
+    if ! o=$("$VMNET_CLI" --configure 2>&1); then why="$VMNET_CLI --configure refused it: $o"
+    elif [ ! -f "$d/dhcpd.conf" ]; then why="$VMNET_CLI --configure wrote no $d/dhcpd.conf for it${o:+: $o}"
+    elif ! o=$(vmnet_restart 2>&1); then why=$o
+    fi
+    if [ -n "$why" ]; then
+        cat "$NETWORKING.build-mojo" > "$NETWORKING"
+        if [ -z "$had" ]; then rm -rf "${d:?}"; fi
+        "$VMNET_CLI" --configure >/dev/null 2>&1
+        vmnet_restart >/dev/null 2>&1
+        rm -f "$NETWORKING.build-mojo"
+        echo "Fusion didn't take build-mojo's network $VNET, $SUBNET/24: $why" >&2
+        return 1
+    fi
+    rm -f "$NETWORKING.build-mojo"
+}
+# build-mojo's network taken out of Fusion: VNET's lines, its folder, and Fusion's networking
+# configured and restarted without it
+net_remove() {
+    n=${VNET#vmnet}
+    [ -n "$n" ] || return 0
+    if [ -f "$NETWORKING" ] && grep -q "^answer VNET_${n}_" "$NETWORKING"; then
+        umask 022
+        grep -v "^answer VNET_${n}_" "$NETWORKING" > "$NETWORKING.build-mojo" &&
+            cat "$NETWORKING.build-mojo" > "$NETWORKING" && rm -f "$NETWORKING.build-mojo" || return 1
+    fi
+    rm -rf "$(dirname "$NETWORKING")/${VNET:?}"
+    "$VMNET_CLI" --configure >/dev/null 2>&1 || true
+    vmnet_restart
 }
 
 # The status, from KEY VALUE lines on stdin, written whole
@@ -784,6 +948,8 @@ case ${1:-} in
         printf 'interface %s\nsubnet %s\ngateway %s\nnat %s\nrules %s\n' "$IFACE" "$NET" "$MAC" "$EXT" "$(rules | sha)" ;;
     rules) now_net || { echo "$WHY" >&2; exit 1; }; rules ;;
     dhcp-ok) host_net && dhcp_fusion_ok && dhcp_in ;;
+    net-make) net_make "${2:?}" ;;
+    net-remove) net_remove ;;
     dhcp)
         host_net || { echo "$WHY" >&2; exit 1; }
         dhcp_fusion_ok || { echo "$WHY" >&2; exit 1; }
@@ -796,12 +962,8 @@ case ${1:-} in
         if [ -f "$FORWARDING" ]; then sysctl -w net.inet.ip.forwarding=0 >/dev/null 2>&1; fi
         pfctl -a "$ANCHOR" -F all 2>/dev/null
         if [ -s "$TOKEN" ]; then pfctl -X "$(cat "$TOKEN")" 2>/dev/null; fi
-        if [ -f "$DHCPD" ] && grep -q "^$DHCP_BEGIN" "$DHCPD"; then
-            { dhcp_without > "$DHCPD.build-mojo" && mv "$DHCPD.build-mojo" "$DHCPD"; } || rm -f "$DHCPD.build-mojo"
-            vmnet_restart
-        fi
         rm -f "$TOKEN" "$FORWARDING" "$STATUS" "$STATUS.new" ;;
-    *) echo "$0: [expect | rules | dhcp-ok | dhcp | remove]" >&2; exit 2 ;;
+    *) echo "$0: [expect | rules | dhcp-ok | dhcp | net-make UUID | net-remove | remove]" >&2; exit 2 ;;
 esac
 PF_EOF
 }
@@ -854,6 +1016,7 @@ kv() { printf '%s\n' "$2" | sed -n "s/^$1 //p"; }
 PF_PROBLEM='' PF_SOON='' PF_IF='' PF_NET='' PF_GW='' PF_EXT='' PF_AT=''
 pf_isolated() {
     PF_PROBLEM='' PF_SOON='' PF_IF='' PF_NET='' PF_GW='' PF_EXT='' PF_AT=''
+    if ! net_ok; then PF_PROBLEM=$WHY; return 1; fi
     if ! pf_installed; then
         PF_PROBLEM="its pf LaunchDaemon, $PF_LABEL, isn't installed as this script installs it ($PF_PLIST, $PF_PROGRAM, root's, in folders only root can change): mac/runner.sh installs it (sudo, once)"
         return 1
@@ -931,6 +1094,138 @@ pf_first_status() {
     done
 }
 
+# --- build-mojo's own network in Fusion (the network, above) -------------------------------------
+# Its lines in Fusion's networking file now, but the hash of its DHCP's file, which Fusion writes
+net_now() {
+    grep "^answer VNET_${VNET#vmnet}_" "$NETWORKING" 2>/dev/null | grep -v '^answer VNET_[0-9]*_DHCP_CFG_HASH ' | sort
+}
+# Whether its lines are the ones setting it up wrote (its record), else WHY says how not: it's never
+# taken over, or written again, once someone else changed it
+net_ok() {
+    if [ -z "$VNET" ]; then WHY="build-mojo has no network of its own in Fusion yet: mac/runner.sh makes it"; return 1; fi
+    if [ ! -r "$NETWORKING" ]; then WHY="no Fusion networking file, $NETWORKING: open VMware Fusion once"; return 1; fi
+    no_now=$(net_now)
+    [ "$no_now" != "$(sort "$NET_RECORD")" ] || return 0
+    if [ -z "$no_now" ]; then
+        WHY="build-mojo's network $VNET is gone from Fusion's networking file, $NETWORKING (by Fusion's Settings > Network?)$(net_folder_left "${VNET#vmnet}"): mac/runner.sh --remove, then mac/runner.sh, makes another"
+    else
+        WHY="build-mojo's network $VNET isn't in Fusion's networking file as setting it up wrote it ($NET_RECORD): changed by hand, or by Fusion's Settings > Network, and the script won't take it over or write it again. $(net_cleanup "${VNET#vmnet}") Then mac/runner.sh --remove, and mac/runner.sh makes another"
+    fi
+    return 1
+}
+# What's left of vmnet N in Fusion's networking file that the script won't touch, as a cleanup by
+# hand: its lines named, the command that deletes them and its folder, then Fusion's networking
+# configured and restarted as the script does it (vmnet-cli --configure, --stop, --start)
+net_cleanup() {
+    nc_l=$(grep "^answer VNET_${1}_" "$NETWORKING" 2>/dev/null | awk 'NR > 1 { printf " | " } { printf "%s", $0 }')
+    echo "Fusion's networking file, $NETWORKING, needs a cleanup: delete vmnet$1's lines there ($nc_l), and its folder, with   sudo sed -i '' '/^answer VNET_$1_/d' '$NETWORKING' && sudo rm -rf '$(dirname "$NETWORKING")/vmnet$1'   , then restart Fusion's networking with   sudo '$VMNET_CLI' --configure; sudo '$VMNET_CLI' --stop; sudo '$VMNET_CLI' --start  ."
+}
+# vmnet N's folder beside Fusion's networking file, if it's left with its lines gone: how to delete it
+net_folder_left() {
+    nf_d=$(dirname "$NETWORKING")/vmnet$1
+    if [ -e "$nf_d" ]; then echo "; its folder is left, $nf_d, a cleanup by hand: sudo rm -rf '$nf_d'"; fi
+}
+# The numbers of lines in Fusion's networking file that look like a network of build-mojo's that no
+# run recorded (one stopped between Fusion's taking it and its record): vmnet NET_FIRST or later,
+# its subnet in 172.16.0.0/12, and not the recorded one. They're never touched, nor taken over: the
+# next number free is build-mojo's
+net_strays() {
+    [ -r "$NETWORKING" ] || return 0
+    awk -v mine="${VNET#vmnet}" -v first="$NET_FIRST" '$1 == "answer" && $2 ~ /^VNET_[0-9]+_HOSTONLY_SUBNET$/ {
+        split($2, p, "_"); n = p[2] + 0; split($3, a, ".")
+        if (n >= first && n "" != mine && a[1] == 172 && a[2] >= 16 && a[2] <= 31) print n }' "$NETWORKING"
+}
+# Each, said as a cleanup: a warning, as nothing of the script's is on it
+net_stray_said() {
+    echo "vmnet$1 in Fusion's networking file looks like a network of build-mojo's that no run recorded (one stopped before it did?), which the script leaves as it is and doesn't use. $(net_cleanup "$1")"
+}
+# The lowest /24 from NET_FROM to NET_TO that no network in Fusion's networking file, no address of
+# the Mac's and no route of its (of a /12 or narrower: a VPN's catch-all isn't a network here) has
+net_free() {
+    {
+        awk '$1 == "answer" && $2 ~ /^VNET_[0-9]+_HOSTONLY_(SUBNET|NETMASK)$/ {
+                split($2, p, "_"); if ($2 ~ /SUBNET$/) s[p[2]] = $3; else m[p[2]] = $3 }
+            END { for (k in s) print "net", s[k], (k in m ? m[k] : "255.255.255.0") }' "$NETWORKING"
+        ifconfig | awk '$1 == "inet" { print "net", $2, "255.255.255.255" }'
+        netstat -rn -f inet 2>/dev/null | awk '$1 ~ /^[0-9]/ { print "route", $1 }'
+    } | awk -v from="$NET_FROM" -v to="$NET_TO" '
+        function num(s,   a, i, n, v) {
+            n = split(s, a, ".")
+            if (n < 1 || n > 4) return -1
+            v = 0
+            for (i = 1; i <= 4; i++) {
+                if (i > n) { v = v * 256; continue }
+                if (a[i] !~ /^[0-9]+$/ || a[i] + 0 > 255) return -1
+                v = v * 256 + a[i]
+            }
+            return v
+        }
+        function bits(m,   v, b) { v = num(m); for (b = 0; b < 32 && v >= 2 ^ (31 - b); b++) v -= 2 ^ (31 - b); return b }
+        function dot(v) { return sprintf("%d.%d.%d.%d", int(v / 16777216), int(v / 65536) % 256, int(v / 256) % 256, v % 256) }
+        function add(v, b) { if (v >= 0) { k++; base[k] = v; len[k] = b } }
+        $1 == "net" { add(num($2), bits($3)) }
+        $1 == "route" {
+            r = $2; b = -1
+            if (index(r, "/")) { b = substr(r, index(r, "/") + 1) + 0; r = substr(r, 1, index(r, "/") - 1) }
+            if (b < 0) b = 8 * split(r, x, ".")
+            if (b >= 12) add(num(r), b)
+        }
+        END {
+            for (c = num(from); c <= num(to); c += 256) {
+                free = 1
+                for (i = 1; i <= k; i++) {
+                    p = len[i] < 24 ? len[i] : 24
+                    if (int(c / 2 ^ (32 - p)) == int(base[i] / 2 ^ (32 - p))) { free = 0; break }
+                }
+                if (free) { print dot(c); exit 0 }
+            }
+            exit 1
+        }'
+}
+# build-mojo's network: made, once, if there's none (the first number from NET_FIRST with no line in
+# Fusion's networking file, and net_free's /24), by the program's net-make, with sudo, and recorded;
+# Fusion's refusal stops it, saying Fusion's message, with its networking file as it was. Then, made
+# now or before, its lines as recorded, else it stops (net_ok)
+fusion_net() {
+    for fn_x in $(net_strays); do
+        if [ -n "$PROBING" ]; then report WARN "$(net_stray_said "$fn_x")"; else say "warning: $(net_stray_said "$fn_x")"; fi
+    done
+    if [ -z "$VNET" ]; then
+        [ -r "$NETWORKING" ] || die "no Fusion networking file, $NETWORKING: open VMware Fusion once"
+        fn_n=$NET_FIRST
+        while grep -q "^answer VNET_${fn_n}_" "$NETWORKING"; do
+            fn_n=$((fn_n + 1))
+            [ "$fn_n" -le 999 ] || die "no number free for build-mojo's network in Fusion's networking file, $NETWORKING, from vmnet$NET_FIRST to vmnet999"
+        done
+        fn_s=$(net_free) ||
+            die "no /24 free for build-mojo's network from $NET_FROM to $NET_TO: each is a network's in Fusion's networking file ($NETWORKING), or an address or a route of the Mac's (ifconfig, netstat -rn)"
+        fn_u=$(uuidgen) || die "uuidgen didn't make the network's UUID"
+        VNET=vmnet$fn_n NET_SUBNET=$fn_s
+        say "build-mojo's own host-only network in Fusion, $VNET, $NET_SUBNET/24, in Fusion's networking file ($NETWORKING), then Fusion's networking restarted: sudo asks for your password"
+        if ! pf_program | sudo sh -s net-make "$fn_u"; then
+            die "build-mojo's network isn't made (above): Fusion's networking file is as it was"
+        fi
+        mkdir -p "$STATE"
+        net_now > "$NET_RECORD.new" && mv "$NET_RECORD.new" "$NET_RECORD"
+        net_vars
+    fi
+    net_ok || die "$WHY"
+}
+# --remove's: build-mojo's network taken out of Fusion if its lines are as setting it up wrote them,
+# else left, saying so; then its record deleted
+fusion_net_off() {
+    [ -n "$VNET" ] || return 0
+    if net_ok; then
+        say "build-mojo's network $VNET, from Fusion's networking file, then Fusion's networking restarted: sudo asks for your password"
+        pf_program | sudo sh -s net-remove || die "build-mojo's network $VNET isn't taken out of Fusion's networking file (above)"
+    elif [ -z "$(net_now)" ]; then
+        say "build-mojo's network $VNET was gone from Fusion's networking file already"
+    else
+        say "build-mojo's network $VNET isn't in Fusion's networking file as setting it up wrote it, so the script leaves it as it is. $(net_cleanup "${VNET#vmnet}")"
+    fi
+    rm -f "$NET_RECORD"
+}
+
 # The VMs' route and DNS in Fusion's DHCP for the network (the program's "dhcp"), by sudo, from the
 # root's copy of the program: Fusion's networking restarted for its DHCP to read them
 pf_dhcp() {
@@ -969,9 +1264,9 @@ install_pf() {
     pf_first_status
 }
 
-# --remove's: the LaunchDaemon unloaded; IP forwarding off if it turned it on, the anchor emptied,
-# pf's hold given back and Fusion's DHCP as it was (by this script's copy of the program); then its
-# program, plist, status and log deleted
+# --remove's: the LaunchDaemon unloaded; IP forwarding off if it turned it on, the anchor emptied and
+# pf's hold given back (by this script's copy of the program); then its program, plist, status and
+# log deleted (build-mojo's network, with its DHCP's file, goes next: fusion_net_off)
 remove_pf() {
     [ -e "$PF_PLIST" ] || [ -e "$PF_DIR" ] || [ -e "$PF_STATUS" ] || return 0
     say "the pf anchor $PF_ANCHOR, the VMs' NAT and its LaunchDaemon $PF_LABEL: sudo asks for your password"
@@ -1067,21 +1362,13 @@ vmx_set() {
 vmx_get() {
     awk -v k="$2 =" 'tolower(substr($0, 1, length(k))) == tolower(k) { v = substr($0, length(k) + 1); sub(/^[ \t]*"/, "", v); sub(/"[ \t]*$/, "", v) } END { print v }' "$1" 2>/dev/null
 }
-# The VM's network adapter on Fusion's host-only network VNET (the network, above), as Fusion's own
-# settings write it: "hostonly" for vmnet1 ("Private to my Mac"), "custom" and the vmnet for another
+# The VM's network adapter on build-mojo's network VNET (the network, above), as Fusion's own
+# settings write a network that isn't one of its three: "custom", and the vmnet
 vmx_net() {
-    if [ "$VNET" = vmnet1 ]; then
-        vmx_unset "$1" ethernet0.vnet && vmx_set "$1" ethernet0.connectionType hostonly
-    else
-        vmx_set "$1" ethernet0.connectionType custom && vmx_set "$1" ethernet0.vnet "$VNET"
-    fi
+    vmx_set "$1" ethernet0.connectionType custom && vmx_set "$1" ethernet0.vnet "$VNET"
 }
 vmx_on_net() {
-    if [ "$VNET" = vmnet1 ]; then
-        [ "$(vmx_get "$1" ethernet0.connectionType)" = hostonly ] && [ -z "$(vmx_get "$1" ethernet0.vnet)" ]
-    else
-        [ "$(vmx_get "$1" ethernet0.connectionType)" = custom ] && [ "$(vmx_get "$1" ethernet0.vnet)" = "$VNET" ]
-    fi
+    [ -n "$VNET" ] && [ "$(vmx_get "$1" ethernet0.connectionType)" = custom ] && [ "$(vmx_get "$1" ethernet0.vnet)" = "$VNET" ]
 }
 # The VM's size (above) in its .vmx, which Fusion reads as it starts it
 vmx_size() {
@@ -1105,9 +1392,6 @@ vm_running() {
 vm_alive() {
     if [ "$BACKEND" = fusion ]; then vm_running "$1"; else [ -z "${2:-}" ] || kill -0 "$2" 2>/dev/null; fi
 }
-# Fusion's DHCP leases for its host-only network (the network, above), where a VM without VMware
-# Tools is found by its MAC
-LEASES=${BUILD_MOJO_FUSION_LEASES:-/var/db/vmware/vmnet-dhcpd-$VNET.leases}
 # The IP of the newest lease Fusion's DHCP gave the MAC address of the .vmx VMX, if any
 fusion_lease_ip() {
     mac=$(sed -n 's/^ethernet0\.generatedAddress = "\(.*\)"$/\1/p' "$1" 2>/dev/null | tr 'A-F' 'a-f')
@@ -1186,21 +1470,21 @@ nap() {
 }
 
 # The golden VM this script made, recorded in its state folder as it clones it: it configures,
-# resizes, stops and deletes no other, as a VM of the same name may be someone else's. GOLDEN records
-# one made for per-job clones, which no job ran in; READY, that its setup finished and it shut down
-# cleanly, so the loop clones it.
+# resizes, stops and deletes no other, as a VM of the same name may be someone else's. READY records
+# that its setup finished and it shut down cleanly, so the loop clones it.
 OWNED=$STATE/vm
-GOLDEN=$STATE/golden
 READY=$STATE/ready
 # On Fusion, BY_HAND records that what you do once in the golden VM's window (step 3) is done, as
 # its SSH took the image's password.
 BY_HAND=$STATE/by-hand
-# The repository it serves (the repository, above), recorded as setup or --probe claims the VM
-SERVES=$STATE/repo
+# The organization it serves (the organization, above), recorded as setup or --probe claims the VM;
+# and this Mac's ID, which its runners' names start with, so no two Macs' clash in the organization
+# and --remove deletes its own alone
+ORG_RECORD=$STATE/org
+MAC_ID_FILE=$STATE/mac-id
 ours() { [ -f "$OWNED" ] && [ "$(cat "$OWNED")" = "$VM" ]; }
 by_hand_done() { [ "$(cat "$BY_HAND" 2>/dev/null)" = "$VM" ]; }
-golden_made() { ours && [ "$(cat "$GOLDEN" 2>/dev/null)" = "$VM" ]; }
-golden_ok() { golden_made && [ "$(cat "$READY" 2>/dev/null)" = "$VM" ] && { [ "$BACKEND" = tart ] || { snapshot_ok && vmx_on_net "$(vmx "$VM")"; }; }; }
+golden_ok() { ours && [ "$(cat "$READY" 2>/dev/null)" = "$VM" ] && { [ "$BACKEND" = tart ] || { snapshot_ok && vmx_on_net "$(vmx "$VM")"; }; }; }
 # Fusion's golden VM's snapshot, which its clones link to (step 6)
 snapshot_ok() { [ -x "$VMRUN" ] && fusion listSnapshots "$(vmx "$VM")" 2>/dev/null | grep -qxF "$SNAPSHOT"; }
 # The golden VM stopped from outside: Tart's by tart, Fusion's asked to shut down by VMware Tools first
@@ -1216,80 +1500,252 @@ same_vm() {
         die "this script's VM is $(cat "$OWNED"), not $VM: run it with BUILD_MOJO_VM=$(cat "$OWNED")"
     fi
 }
-# The repository this Mac's runner serves: the record, else (set up before it) REPO_BEFORE, else none
-served() {
-    if [ -f "$SERVES" ]; then cat "$SERVES"; elif [ -f "$OWNED" ]; then echo "$REPO_BEFORE"; fi
-}
-same_repo() {
-    s=$(served)
-    if [ -n "$s" ] && [ "$s" != "$REPO" ]; then
-        die "this Mac's runner serves $s, not $REPO: run it with BUILD_MOJO_REPO=$s (its --remove first, to serve $REPO)"
+same_org() {
+    if [ -f "$ORG_RECORD" ] && [ "$(cat "$ORG_RECORD")" != "$ORG" ]; then
+        die "this Mac's runners serve the organization $(cat "$ORG_RECORD"), not $ORG: run it with BUILD_MOJO_ORG=$(cat "$ORG_RECORD") (its --remove first, to serve $ORG)"
     fi
+}
+# This Mac's ID: its name in the projects files and a random part, made once
+mac_id() {
+    if [ ! -s "$MAC_ID_FILE" ]; then
+        mkdir -p "$STATE"
+        echo "$MAC_NAME-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" > "$MAC_ID_FILE"
+    fi
+    cat "$MAC_ID_FILE"
 }
 claim() {
     same_vm
-    same_repo
+    same_org
     if vm_exists "$VM" && ! ours; then
-        # made by this script before it kept the record: its LaunchAgent runs it, and its key reached it
-        if [ -f "$KEY" ] && [ -f "$STATE/known_hosts" ] && [ -f "$AGENT_PLIST" ] &&
-            grep -qF "<string>$VM</string>" "$AGENT_PLIST"; then
-            echo "$VM" > "$OWNED"
-        else
-            die "a VM $VM is there that this script didn't make, which it won't configure: set BUILD_MOJO_VM to another name"
-        fi
+        die "a VM $VM is there that this script didn't make, which it won't configure: set BUILD_MOJO_VM to another name"
     fi
     mkdir -p "$STATE"
-    echo "$REPO" > "$SERVES"
+    echo "$ORG" > "$ORG_RECORD"
+    mac_id > /dev/null
 }
 
-# The switch's value, or nothing
-switch() { if v=$(gh api "repos/$REPO/actions/variables/$SWITCH" --jq .value 2>/dev/null); then echo "$v"; fi; }
-# The same, failing when GitHub doesn't answer
-switch_strict() {
-    if out=$(gh api "repos/$REPO/actions/variables/$SWITCH" --jq .value 2>&1); then
-        echo "$out"
-    else
-        case $out in *"HTTP 404"*) ;; *) return 1 ;; esac
+# --- the projects (above) ------------------------------------------------------------------------
+# The checkout's projects files, each as build-mojo's CI checks them (route.sh check --strict), and
+# at least one
+projects_ok() {
+    [ -n "$PROJECTS" ] || die "run it from a clone of build-mojo, whose projects/ and .github/actions/mac-runner/route.sh it reads, not from its copy in $STATE"
+    set -- "$PROJECTS"/*.json
+    [ -f "$1" ] || die "no projects file in $PROJECTS: each project the Macs serve has its own (README.md, \"The projects\")"
+    if ! out=$(sh "$ROUTE" check --strict "$@" 2>&1); then
+        die "the projects files aren't as build-mojo's CI checks them: $(printf '%s\n' "$out" | sed -n 's/^FAIL *//p' | tr '\n' ' ')"
     fi
 }
-
-switch_off() {
-    if [ -n "$(switch)" ]; then
-        gh api -X DELETE "repos/$REPO/actions/variables/$SWITCH"
-        say "$SWITCH deleted: the $CHIP Mac jobs run on GitHub's $GITHUB_MAC again"
-    fi
+# mac_labels DIR: the labels for this Mac of the projects in DIR that list it (`macs`), their union,
+# a line each; nothing when none lists it
+mac_labels() {
+    for f in "$1"/*.json; do
+        [ -f "$f" ] || continue
+        jq -r --arg m "$MAC_NAME" 'select(.macs | index($m)) | .labels[$m][]' "$f"
+    done | awk '!seen[tolower($0)]++'
 }
-
-# The trusted logins as ci.yml reads them, a JSON array
-trusted_json() {
+# mac_repos DIR: the repositories of the projects in DIR that list this Mac, space separated
+mac_repos() {
+    for f in "$1"/*.json; do
+        [ -f "$f" ] || continue
+        jq -r --arg m "$MAC_NAME" 'select(.macs | index($m)) | .repo' "$f"
+    done | tr '\n' ' ' | sed 's/ $//'
+}
+# A clone's runner's labels: config.sh's own for a Mac, then the projects' (from what the golden VM
+# was set up with), each once
+runner_labels() {
     # shellcheck disable=SC2086 # its words
-    printf '%s\n' $TRUSTED | jq -R . | jq -sc .
+    { printf '%s\n' $BASE_LABELS; mac_labels "$SET_UP"; } | awk '!seen[tolower($0)]++' | tr '\n' ' ' | sed 's/ $//'
+}
+# The projects files that differ between the checkout's and what the golden VM was set up with, by
+# name, space separated
+projects_changed() {
+    for f in "$PROJECTS"/*.json "$SET_UP"/*.json; do
+        [ -f "$f" ] || continue
+        n=${f##*/}
+        cmp -s "$PROJECTS/$n" "$SET_UP/$n" || echo "$n"
+    done | sort -u | tr '\n' ' ' | sed 's/ $//'
+}
+# The checkout's projects files recorded as the golden VM's, once it's set up with them
+projects_record() {
+    rm -rf "${SET_UP:?}.new"
+    mkdir -p "$SET_UP.new"
+    cp "$PROJECTS"/*.json "$SET_UP.new/"
+    rm -rf "${SET_UP:?}"
+    mv "$SET_UP.new" "$SET_UP"
 }
 
-# The switch on, and the trusted logins beside it
-switch_on() {
-    gh variable set "$TRUSTED_VAR" -R "$REPO" --body "$(trusted_json)"
-    gh variable set "$SWITCH" -R "$REPO" --body self-hosted
+# --- the organization's runner group and runners (the organization, above) ----------------------
+# Where the runners are, for GitHub's API: the organization's
+RUNNERS_AT=orgs/$ORG/actions
+# The group the runners are in, as setting it up last found it (GROUP_RECORD): build-mojo, the
+# script's own for the projects' repositories alone, or default, the organization's Default group,
+# where GitHub's Free plan, which allows no other, leaves them; build-mojo before it's set up
+GROUP_RECORD=$STATE/group
+group_kind() { if [ "$(cat "$GROUP_RECORD" 2>/dev/null)" = default ]; then echo default; else echo build-mojo; fi; }
+# What the Default group means, said by setting it up, --status, the header and mac/README.md
+DEFAULT_ONLY="with the Default group, every repository in $ORG can target the runners' labels, so the guard in the VM is the only barrier: a job from a repository that isn't a project's, or from an untrusted login, is refused by its job-started hook before any of its steps run, which costs that job's clone and nothing more (on GitHub's Team plan, setting it up makes the group $GROUP_NAME, for the projects' repositories alone, in its place)"
+# The group, for what the script says: "its runner group build-mojo", or the Default one's
+group_said() {
+    if [ "$(group_kind)" = default ]; then
+        echo "its Default runner group (GitHub's Free plan: every repository in $ORG can target the runners' labels, and the guard in the VM is the only barrier)"
+    else
+        echo "its runner group $GROUP_NAME"
+    fi
+}
+# group_get [KIND]: the group of KIND (build-mojo, by its name; default, by GitHub's default: true,
+# whatever its name), "ID VISIBILITY ALLOWS-PUBLIC NAME", or nothing when there's none; fails when
+# GitHub doesn't answer
+group_get() {
+    if [ "${1:-$(group_kind)}" = default ]; then sel='.default == true'; else sel=".name == \"$GROUP_NAME\""; fi
+    gg=$(gh api --paginate "orgs/$ORG/actions/runner-groups" \
+        --jq ".runner_groups[] | select($sel) | \"\\(.id) \\(.visibility) \\(.allows_public_repositories) \\(.name)\"") || return 1
+    printf '%s\n' "$gg" | sed -n 1p
+}
+# The ID of the group the runners go in (group_kind); fails when there's none or GitHub doesn't answer
+group_id() {
+    g=$(group_get) || return 1
+    [ -n "$g" ] || return 1
+    echo "${g%% *}"
+}
+
+# The projects' repositories' IDs, sorted, space separated (WANT), and their -F arguments for
+# GitHub's API (WANT_ARGS: set -- $WANT_ARGS is unsafe, so group_repos rebuilds them)
+projects_repo_ids() {
+    want=
+    for repo in $(jq -r .repo "$PROJECTS"/*.json | sort -u); do
+        id=$(gh api "repos/$repo" --jq .id 2>/dev/null) ||
+            die "gh can't read the repository $repo (a projects file's repo): a private one needs the token's access to it (its Repository access, Metadata: read)"
+        want="$want $id"
+    done
+    # shellcheck disable=SC2086 # its words
+    WANT=$(printf '%s\n' $want | sort -n | tr '\n' ' ')
+}
+# group_repos ID NAME: the group's repositories, as the projects files have them
+group_repos() {
+    gr_id=$1 gr_name=$2
+    have=$(gh api --paginate "orgs/$ORG/actions/runner-groups/$gr_id/repositories" --jq '.repositories[].id') ||
+        die "gh can't list the runner group $gr_name's repositories (above)"
+    # shellcheck disable=SC2086 # its words
+    have=$(printf '%s\n' $have | sort -n | tr '\n' ' ')
+    [ "$have" != "$WANT" ] || return 0
+    set --
+    for id in $WANT; do set -- "$@" -F "selected_repository_ids[]=$id"; done
+    gh api -X PUT "orgs/$ORG/actions/runner-groups/$gr_id/repositories" "$@" > /dev/null ||
+        die "GitHub didn't set the runner group $gr_name's repositories (gh, above)"
+    say "the runner group $gr_name's repositories, as the projects files have them: $(jq -r .repo "$PROJECTS"/*.json | sort -u | tr '\n' ' ' | sed 's/ $//')"
+}
+
+# The runner group made, or found, and kept as the projects files say: build-mojo, for selected
+# repositories alone, every projects file's (whichever Macs it lists: each Mac's runners take only
+# the jobs for its labels, and its guard only its projects'), public ones allowed, as a public
+# project's are (HudKata's), which is safe here as no job but a trusted login's gets past the routing
+# and the guard. When GitHub refuses that group for the organization's plan (its Free plan allows
+# only the Default group), and only then, the Default group in its place (default_group). GROUP_ID,
+# its ID; GROUP_RECORD, which.
+group_sync() {
+    projects_repo_ids
+    g=$(group_get build-mojo) || die "gh can't list $ORG's runner groups (above): $TOKEN_HOW"
+    if [ -z "$g" ]; then
+        free=
+        if [ "$(gh api "orgs/$ORG" --jq '.plan.name // ""' 2>/dev/null)" = free ]; then
+            free="GitHub says $ORG is on its Free plan, which allows no runner group but the Default one"
+        else
+            set --
+            for id in $WANT; do set -- "$@" -F "selected_repository_ids[]=$id"; done
+            if ! out=$(gh api -X POST "orgs/$ORG/actions/runner-groups" -f name="$GROUP_NAME" -f visibility=selected \
+                -F allows_public_repositories=true "$@" \
+                --jq '"\(.id) \(.visibility) \(.allows_public_repositories) \(.name)"' 2>&1); then
+                out=$(printf '%s' "$out" | tr '\n' ' ' | sed 's/ *$//')
+                # a refusal for the plan, precisely: GitHub's 403 or 422 naming the plan, not the
+                # token's permission (which is the token's to fix) nor any other failure
+                low=$(printf '%s' "$out" | tr '[:upper:]' '[:lower:]')
+                case $low in
+                    *"http 403"* | *"http 422"*) ;;
+                    *) die "GitHub didn't make the runner group $GROUP_NAME in $ORG ($out): $TOKEN_HOW" ;;
+                esac
+                case $low in
+                    *"not accessible by"* | *"must have admin"* | *"permission"*)
+                        die "GitHub didn't make the runner group $GROUP_NAME in $ORG ($out): $TOKEN_HOW" ;;
+                    *plan* | *upgrade*) free="GitHub refused the runner group $GROUP_NAME for $ORG's plan ($out)" ;;
+                    *) die "GitHub didn't make the runner group $GROUP_NAME in $ORG ($out): that isn't a refusal for the organization's plan, so the script doesn't fall back to its Default group" ;;
+                esac
+            else
+                g=$out
+                say "the runner group $GROUP_NAME, made in $ORG, for the projects' repositories alone"
+            fi
+        fi
+        if [ -n "$free" ]; then
+            default_group "$free"
+            return
+        fi
+    fi
+    GROUP_ID=${g%% *}
+    case $GROUP_ID in '' | *[!0-9]*) die "GitHub's runner group $GROUP_NAME in $ORG has no ID ('$g')" ;; esac
+    # shellcheck disable=SC2086 # its words
+    set -- $g
+    if [ "$2 $3" != "selected true" ]; then
+        gh api -X PATCH "orgs/$ORG/actions/runner-groups/$GROUP_ID" -f name="$GROUP_NAME" -f visibility=selected \
+            -F allows_public_repositories=true > /dev/null ||
+            die "GitHub didn't set the runner group $GROUP_NAME for selected repositories, public ones allowed (gh, above)"
+        say "the runner group $GROUP_NAME: for selected repositories, public ones allowed (it was: $2 $3)"
+    fi
+    group_repos "$GROUP_ID" "$GROUP_NAME"
+    mkdir -p "$STATE"
+    echo build-mojo > "$GROUP_RECORD"
+}
+
+# default_group WHY: the organization's Default group (GitHub's default: true, whatever its name) as
+# the runners' group, public repositories allowed (a public project's jobs need it); its repositories
+# the projects' when it's for selected ones. What that means is said ($DEFAULT_ONLY).
+default_group() {
+    d=$(group_get default) || die "gh can't list $ORG's runner groups (above): $TOKEN_HOW"
+    [ -n "$d" ] || die "$1; but $ORG's runner groups have no Default group (default: true): gh api orgs/$ORG/actions/runner-groups"
+    GROUP_ID=${d%% *}
+    case $GROUP_ID in '' | *[!0-9]*) die "GitHub's Default runner group in $ORG has no ID ('$d')" ;; esac
+    rest=${d#* }
+    vis=${rest%% *}
+    rest=${rest#* }
+    pub=${rest%% *}
+    dname=${rest#* }
+    if [ "$pub" != true ]; then
+        gh api -X PATCH "orgs/$ORG/actions/runner-groups/$GROUP_ID" -f name="$dname" -F allows_public_repositories=true > /dev/null ||
+            die "$1, and GitHub didn't let its Default runner group allow public repositories (gh, above), which a public project's jobs need (HudKata's): in $ORG's Settings > Actions > Runner groups > Default, check Allow public repositories, then run mac/runner.sh again"
+        say "$ORG's Default runner group ($dname): public repositories allowed"
+    fi
+    if [ "$vis" = selected ]; then group_repos "$GROUP_ID" "$dname"; fi
+    mkdir -p "$STATE"
+    echo default > "$GROUP_RECORD"
+    say "$1: the runners go in $ORG's Default runner group ($dname, ID $GROUP_ID). Note: $DEFAULT_ONLY"
+}
+
+# The token makes a just-in-time runner in the group, as the loop does for each clone: one named for
+# the check, with a label no job asks for, deleted at once; it never runs
+jit_check() {
+    n="$(mac_id)-token-check-$(date +%s)"
+    r=$(gh api -X POST "orgs/$ORG/actions/runners/generate-jitconfig" -f name="$n" -F runner_group_id="$GROUP_ID" \
+        -f work_folder=_work -f 'labels[]=build-mojo-token-check' --jq .runner.id) ||
+        die "gh can't make a just-in-time runner in $ORG's runner group $(group_get | cut -d' ' -f4-) (above): $TOKEN_HOW"
+    gh api -X DELETE "orgs/$ORG/actions/runners/$r" > /dev/null 2>&1 ||
+        say "the token check's runner $n isn't deleted on GitHub: it never runs, and GitHub deletes it within a day"
 }
 
 # A runner by its ID as GitHub sees it, "STATUS BUSY", or "gone"; fails when GitHub doesn't answer
 runner_state() {
-    if out=$(gh api "repos/$REPO/actions/runners/$1" --jq '"\(.status) \(.busy)"' 2>&1); then
+    if out=$(gh api "$RUNNERS_AT/runners/$1" --jq '"\(.status) \(.busy)"' 2>&1); then
         echo "$out"
     else
         case $out in *"HTTP 404"*) echo gone ;; *) return 1 ;; esac
     fi
 }
 
-# The just-in-time runners the loop got from GitHub, an ID a line, each deleted with its clone (one
-# GitHub didn't delete stays, to be tried again)
-RUNNERS=$STATE/runners
+# The just-in-time runners a slot of the loop got from GitHub ($RUNNERS, the slot's, below), an ID
+# a line, each deleted with its clone (one GitHub didn't delete stays, to be tried again)
 runners_forget() {
     [ -s "$RUNNERS" ] || { rm -f "$RUNNERS"; return 0; }
     left=
     ids=$(cat "$RUNNERS")
     for id in $ids; do
-        if ! out=$(gh api -X DELETE "repos/$REPO/actions/runners/$id" 2>&1); then
+        if ! out=$(gh api -X DELETE "$RUNNERS_AT/runners/$id" 2>&1); then
             case $out in
                 *"HTTP 404"*) ;;
                 *) left="$left $id"; say "the runner $id isn't deleted on GitHub, tried again later: $out" ;;
@@ -1300,51 +1756,184 @@ runners_forget() {
     if [ -n "$left" ]; then printf '%s\n' $left > "$RUNNERS"; else rm -f "$RUNNERS"; fi
 }
 
-# The runner the script registered before per-job clones, "ID BUSY", or nothing
-old_runner() {
-    gh api --paginate "repos/$REPO/actions/runners" \
-        --jq ".runners[] | select(.name == \"$OLD_RUNNER\") | \"\(.id) \(.busy)\""
-}
-old_runner_off() {
-    [ "$BACKEND" = tart ] || return 0
-    r=$(old_runner)
-    [ -n "$r" ] || return 0
-    gh api -X DELETE "repos/$REPO/actions/runners/${r%% *}"
-    say "the runner $OLD_RUNNER, from before per-job clones, is deregistered"
-}
-
-# Whether a runner of the script's is running a job
-busy() {
-    ids=$(cat "$RUNNERS" 2>/dev/null || true)
-    for id in $ids; do
-        case $(runner_state "$id" 2>/dev/null) in *" true") return 0 ;; esac
-    done
-    if [ "$BACKEND" = tart ]; then case $(old_runner) in *" true") return 0 ;; esac; fi
-    return 1
-}
-
-# The jobs held off the runner while this changes it: the watchdog stopped and the switch off first,
-# so no job lands between the busy check and what stops the loop (which follows at once). If a
-# runner is running a job (and no --force), it's left as it was (the watchdog, or a switch set by
-# hand) and this stops; a setup that fails after it leaves the switch off, the jobs on GitHub's Macs.
-hold() {
-    if watchdog_loaded; then held=watchdog; else held=$(switch); fi
-    watchdog_off
-    switch_off
-    if busy; then
-        [ -n "$FORCE" ] && return
-        case $held in
-            watchdog) launchctl bootstrap "gui/$(id -u)" "$WATCHDOG_PLIST" ;;
-            self-hosted) switch_on ;;
-        esac
-        die "a runner of this script's is running a job (its run fails if it stops): again once it's done, or with --force"
+# --remove's: every runner in the organization named for this Mac (its ID, then -), the loop's and
+# the token check's, deleted; the runner group stays, as other Macs' runners are in it
+org_runners_off() {
+    if [ -s "$MAC_ID_FILE" ]; then
+        p="$(cat "$MAC_ID_FILE")-"
+        if rs=$(gh api --paginate "orgs/$ORG/actions/runners" \
+            --jq ".runners[] | select(.name | startswith(\"$p\")) | .id" 2>&1); then
+            for id in $rs; do
+                gh api -X DELETE "orgs/$ORG/actions/runners/$id" > /dev/null 2>&1 ||
+                    say "the runner $id isn't deleted on GitHub: GitHub deletes a just-in-time runner offline for a day by itself"
+            done
+            say "this Mac's runners in $ORG ($p...) are deleted"
+        else
+            say "GitHub didn't list $ORG's runners ($rs): any of this Mac's left there ($p...) go by themselves, as GitHub deletes a just-in-time runner offline for a day"
+        fi
+    fi
+    if [ "$(group_kind)" = default ]; then
+        say "$ORG's Default runner group stays, as it's the organization's own"
+    else
+        say "the runner group $GROUP_NAME stays in $ORG, as other Macs' runners are in it: its Settings > Actions > Runner groups deletes it once no Mac is left"
     fi
 }
 
+# Whether a runner of the script's, any slot's, is running a job. Each is deleted on GitHub first,
+# which GitHub refuses while it runs one, so no job lands on it while this stops the loop (no switch
+# keeps jobs away: they wait for a runner with their labels); one that isn't deleted for another
+# reason counts too, as whether it runs a job can't be told.
+busy() {
+    k=1 busy_ids=
+    while [ "$k" -le "$SLOTS" ]; do
+        ids=$(cat "$STATE/runners$(slot_suffix "$k")" 2>/dev/null || true)
+        for id in $ids; do
+            out=$(gh api -X DELETE "$RUNNERS_AT/runners/$id" 2>&1) && continue
+            case $out in *"HTTP 404"*) continue ;; esac
+            busy_ids="$busy_ids $id"
+            say "the runner $id isn't deleted on GitHub: $out"
+        done
+        k=$((k + 1))
+    done
+    [ -n "$busy_ids" ]
+}
+
+# The jobs held off the runner while this changes it: each idle runner deleted (busy, above). If a
+# runner is running a job, or can't be deleted (and no --force), this stops, leaving the loop as it
+# was.
+hold() {
+    if busy; then
+        [ -n "$FORCE" ] && return
+        die "a runner of this script's is running a job (its job fails if its clone stops), or GitHub didn't let it be deleted (above): again once it's done, or with --force"
+    fi
+}
+
+# --- the slots (two runners at once, above) -----------------------------------------------------
+# Each macOS VM the script runs holds a slot, 1 or 2, while it's there: a clone (the loop's, or
+# --probe's) from before it's made until it's deleted, and the golden VM, while it's set up, both.
+# So no more than two run at once, and none is cloned while the golden VM changes. A slot is held
+# by a symbolic link, $STATE/slot-K.lock, naming the PID that holds it: made whole or not at all (ln
+# fails when it's there), so two can't take one, and taken from a PID that has gone.
+#
+# A slot's own files, slot K's ending in -K: the clone it made, by name, until it's deleted ($CLONE);
+# its runners ($RUNNERS, above); what it's doing, for --status ($PHASE); touched whenever it sees
+# its runner online on GitHub ($HEALTHY); its log, and its clones' Tart's or vmrun's ($LOOP_LOG,
+# $CLONE_LOG); and its clones' names, $BUILD_MOJO_VM-job-<time>-K. The
+# loop's process for slot K, while it runs, records its PID ($SLOT_PIDF, slot-K.pid), for --status.
+slot_suffix() { echo "-$1"; }
+slot_files() {
+    SLOT=$1
+    SLOT_SUFFIX=$(slot_suffix "$1")
+    CLONE=$STATE/clone$SLOT_SUFFIX
+    RUNNERS=$STATE/runners$SLOT_SUFFIX
+    PHASE=$STATE/phase$SLOT_SUFFIX
+    HEALTHY=$STATE/healthy$SLOT_SUFFIX
+    LOOP_LOG=$STATE/loop$SLOT_SUFFIX.log
+    CLONE_LOG=$STATE/clone$SLOT_SUFFIX.log
+    SLOT_PIDF=$STATE/slot-$1.pid
+}
+slot_files 1
+clone_name() { echo "$VM-job-$(date +%Y%m%d-%H%M%S)$SLOT_SUFFIX"; }
+
+# The PID holding slot K, if it still runs
+slot_holder() {
+    sh_p=$(readlink "$STATE/slot-$1.lock" 2>/dev/null) || return 0
+    case $sh_p in '' | *[!0-9]*) return 0 ;; esac
+    if kill -0 "$sh_p" 2>/dev/null; then echo "$sh_p"; fi
+}
+slot_mine() { [ "$(readlink "$STATE/slot-$1.lock" 2>/dev/null)" = "$$" ]; }
+# slot_take K: slot K for this process, unless one that still runs has it
+slot_take() {
+    st_l=$STATE/slot-$1.lock
+    mkdir -p "$STATE"
+    ln -sn "$$" "$st_l" 2>/dev/null && return 0
+    st_p=$(readlink "$st_l" 2>/dev/null) || return 1
+    [ "$st_p" != "$$" ] || return 0
+    [ -z "$(slot_holder "$1")" ] || return 1
+    # its holder has gone (a loop killed past launchd's ExitTimeOut, say): set aside, then deleted
+    # only if it's still that one's, else put back
+    mv "$st_l" "$st_l.$$" 2>/dev/null || return 1
+    if [ "$(readlink "$st_l.$$")" != "$st_p" ]; then
+        ln -sn "$(readlink "$st_l.$$")" "$st_l" 2>/dev/null || true
+        rm -f "$st_l.$$"
+        return 1
+    fi
+    rm -f "$st_l.$$"
+    ln -sn "$$" "$st_l" 2>/dev/null
+}
+slot_release() { if slot_mine "$1"; then rm -f "$STATE/slot-$1.lock"; fi; }
+slots_release() {
+    k=1
+    while [ "$k" -le "$SLOTS" ]; do slot_release "$k"; k=$((k + 1)); done
+}
+
+# A process waiting for a slot (--probe, or setting it up for the golden VM) says so by a file,
+# $STATE/waits-PID, so the loop's slots give theirs up between jobs, and an idle runner's clone
+# goes, rather than take it again at once. Whether another does
+waiting() {
+    for w in "$STATE"/waits-*; do
+        [ -e "$w" ] || continue
+        wp=${w##*-}
+        [ "$wp" != "$$" ] || continue
+        if kill -0 "$wp" 2>/dev/null; then return 0; fi
+        rm -f "$w"
+    done
+    return 1
+}
+
+# slots_take one|all SECONDS: a slot (the last free one, so --probe beside a loop of one takes the
+# slot the loop doesn't use), or every slot, for this process, within SECONDS, each slot's clone
+# left from before deleted; SLOT, and its files, the one taken (one) or the last (all). Fails when
+# they aren't free in time, or a slot's clone can't be deleted, holding none it took.
+slots_take() {
+    mkdir -p "$STATE"
+    deadline=$(($(now) + $2)) said=
+    while :; do
+        got=0 k=$SLOTS
+        while [ "$k" -ge 1 ]; do
+            if slot_take "$k"; then
+                slot_files "$k"
+                if clone_down; then
+                    got=$((got + 1)) last=$k
+                    [ "$1" = all ] || break
+                else
+                    say "slot $k's clone $(cat "$CLONE" 2>/dev/null) couldn't be deleted (above)"
+                    slot_release "$k"
+                fi
+            fi
+            k=$((k - 1))
+        done
+        if { [ "$1" = one ] && [ "$got" -ge 1 ]; } || [ "$got" = "$SLOTS" ]; then
+            rm -f "$STATE/waits-$$"
+            slot_files "$last"
+            return 0
+        fi
+        if [ "$(now)" -ge "$deadline" ]; then
+            rm -f "$STATE/waits-$$"
+            [ "$1" = one ] || slots_release
+            return 1
+        fi
+        : > "$STATE/waits-$$"
+        if [ -z "$said" ]; then
+            said=1
+            m="$([ "$1" = one ] && echo "a free slot" || echo "every slot, for the golden VM"): $(slots_held), each until its clone is deleted (up to $(($2 / 60)) min)"
+            if [ -n "$PROBING" ]; then report wait "$m"; else say "waiting for $m"; fi
+        fi
+        sleep 5
+    done
+}
+# Who else holds the slots, for what's said while waiting for one
+slots_held() {
+    k=1 sh_out=
+    while [ "$k" -le "$SLOTS" ]; do
+        h=$(slot_holder "$k")
+        if [ -n "$h" ] && [ "$h" != "$$" ]; then sh_out="$sh_out${sh_out:+, }slot $k held by PID $h"; fi
+        k=$((k + 1))
+    done
+    echo "${sh_out:-none held}"
+}
+
 # --- the loop (step 7) --------------------------------------------------------------------------
-CLONE=$STATE/clone       # the clone the loop made, by name, until it's deleted
-HEALTHY=$STATE/healthy   # touched whenever the loop sees its runner online on GitHub
-PHASE=$STATE/phase       # what the loop is doing, for --status
 LOOP_PID=$STATE/loop.pid
 TART_PID=
 
@@ -1401,15 +1990,16 @@ session_up() {
     done
 }
 
-# One clone, for one job (step 7, a to e): fails when it didn't get as far as a runner online
+# One clone, for one job (step 7, a to e), in the slot this process holds: fails when it didn't get
+# as far as a runner online
 one_job() {
-    name=$VM-job-$(date +%Y%m%d-%H%M%S)
+    name=$(clone_name)
     echo "$name" > "$CLONE"
     phase "$name: cloned from $VM"
     vm_clone "$VM" "$name" || { log "$name: the clone failed (above)"; return 1; }
-    vm_start "$name" "$STATE/clone.log" || { log "$name: it didn't start ($STATE/clone.log)"; return 1; }
+    vm_start "$name" "$CLONE_LOG" || { log "$name: it didn't start ($CLONE_LOG)"; return 1; }
     phase "$name: booting"
-    IP=$(ip_wait "$name" 300 "$TART_PID") || { log "$name: no IP within 5 minutes: it didn't boot ($STATE/clone.log)"; return 1; }
+    IP=$(ip_wait "$name" 300 "$TART_PID") || { log "$name: no IP within 5 minutes: it didn't boot ($CLONE_LOG)"; return 1; }
     ssh_up "$name" 300 || { log "$name: no SSH at $IP within 5 minutes: it didn't boot"; return 1; }
     # On Fusion, before any runner: pf's rules for the network as the clone has it, and the clone
     # unable to reach the Mac or the local network, from inside it (the network, above)
@@ -1420,10 +2010,13 @@ one_job() {
             return 1
         fi
     fi
+    # at the organization, in its runner group, named for this Mac and the clone, with the labels of
+    # the projects that list this Mac (as the golden VM was set up with them)
+    gid=$(group_id) || { log "$name: no runner group for it in $ORG ($(group_kind)), or GitHub didn't answer (mac/runner.sh makes or finds it)"; return 1; }
     set --
-    for l in $LABELS; do set -- "$@" -f "labels[]=$l"; done
-    jit=$(gh api -X POST "repos/$REPO/actions/runners/generate-jitconfig" -f name="$name" \
-        -F runner_group_id="$RUNNER_GROUP" -f work_folder=_work "$@" \
+    for l in $(runner_labels); do set -- "$@" -f "labels[]=$l"; done
+    jit=$(gh api -X POST "orgs/$ORG/actions/runners/generate-jitconfig" -f name="$(mac_id)-$name" \
+        -F runner_group_id="$gid" -f work_folder=_work "$@" \
         --jq '"\(.runner.id) \(.encoded_jit_config)"') ||
         { log "$name: GitHub gave no just-in-time runner (gh, above)"; return 1; }
     id=${jit%% *}
@@ -1438,7 +2031,7 @@ one_job() {
     start=$(now) seen='' job='' off=''
     while :; do
         if ! vm_alive "$name" "$TART_PID"; then
-            log "$name: the VM stopped ($STATE/clone.log)"
+            log "$name: the VM stopped ($CLONE_LOG)"
             [ -n "$seen" ]; return
         fi
         if s=$(runner_state "$id"); then
@@ -1473,33 +2066,108 @@ one_job() {
         elif [ -n "$job" ] && [ $((t - job)) -ge $((JOB_LIMIT * 60)) ]; then
             log "$name: its job ran past $JOB_LIMIT minutes"
             return 0
+        elif [ -z "$job" ] && waiting; then
+            log "$name: --probe, or setting it up, waits for a slot, and its runner has no job: it gives way"
+            return 0
         fi
         nap 20
     done
 }
 
+# The loop (step 7): a process for each slot, 1 to $RUNNER_COUNT (each the script again, as
+# --slot=K), started again if it stops; launchd's SIGTERM passed on to them, and waited for, so each
+# deletes its clone. They stay in the loop's process group: launchd's SIGKILL, past ExitTimeOut,
+# kills them too. Slot K's log is loop-K.log; the loop's own, loop.log.
 loop() {
     echo $$ > "$LOOP_PID"
     if [ "$AWAKE" = 1 ]; then caffeinate -i -w $$ & fi
-    # launchd's SIGTERM (--stop, setup, a logout): the clone gone, then out
-    trap 'trap - TERM INT HUP; if [ -n "$NAP" ]; then kill "$NAP" 2>/dev/null || true; fi
-        log "stopping"; clone_down || true; rm -f "$LOOP_PID"; exit 0' TERM INT HUP
-    SSH_STRICT=yes # a clone has the golden VM's host key
-    fails=0
+    trap 'trap "" TERM INT HUP; if [ -n "$NAP" ]; then kill "$NAP" 2>/dev/null || true; fi
+        log "stopping"; slots_stop; rm -f "$LOOP_PID"; exit 0' TERM INT HUP
+    if [ "$RUNNER_COUNT" -gt 1 ]; then log "$RUNNER_COUNT clones at once, each in its slot (BUILD_MOJO_RUNNER_COUNT)"; fi
     while :; do
-        for f in "$STATE/loop.log" "$STATE/clone.log"; do
+        if [ -f "$STATE/loop.log" ] && [ "$(wc -c < "$STATE/loop.log")" -gt 1000000 ]; then : > "$STATE/loop.log"; fi
+        k=1
+        while [ "$k" -le "$RUNNER_COUNT" ]; do
+            eval "pid=\${SLOT_PID_$k:-}"
+            if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+                rc=0
+                wait "$pid" || rc=$?
+                log "slot $k stopped (exit status $rc): started again"
+                pid=
+            fi
+            if [ -z "$pid" ]; then slot_start "$k"; fi
+            k=$((k + 1))
+        done
+        nap 30
+    done
+}
+slot_start() {
+    BUILD_MOJO_RUNNER_COUNT=$RUNNER_COUNT sh "$0" "--slot=$1" >> "$STATE/loop$(slot_suffix "$1").log" 2>&1 &
+    eval "SLOT_PID_$1=\$!"
+}
+slots_stop() {
+    for pass in term wait; do
+        k=1
+        while [ "$k" -le "$RUNNER_COUNT" ]; do
+            eval "pid=\${SLOT_PID_$k:-}"
+            if [ -n "$pid" ]; then
+                if [ "$pass" = term ]; then kill -TERM "$pid" 2>/dev/null || true; else wait "$pid" 2>/dev/null || true; fi
+            fi
+            k=$((k + 1))
+        done
+    done
+}
+
+# One slot of the loop, K (--slot=K): over and over, its slot taken, then a clone for one job made
+# in it and deleted, as the loop of one slot always did; the slot given up whenever it has no
+# clone, so --probe may take it, and not taken again while one waits for it
+slot_loop() {
+    slot_files "$SLOT_ARG"
+    mkdir -p "$STATE"
+    echo $$ > "$SLOT_PIDF"
+    # (no second signal ends it while it deletes its clone)
+    trap 'trap "" TERM INT HUP; if [ -n "$NAP" ]; then kill "$NAP" 2>/dev/null || true; fi
+        log "stopping"; if slot_mine "$SLOT" && clone_down; then slot_release "$SLOT"; fi
+        rm -f "$SLOT_PIDF"; exit 0' TERM INT HUP
+    SSH_STRICT=yes # a clone has the golden VM's host key
+    fails=0 why=
+    while :; do
+        for f in "$LOOP_LOG" "$CLONE_LOG"; do
             if [ -f "$f" ] && [ "$(wc -c < "$f")" -gt 1000000 ]; then : > "$f"; fi
         done
+        if ! slot_mine "$SLOT"; then
+            if waiting; then
+                now_why="--probe, or setting it up, waits for a slot: this one gives way"
+            elif ! slot_take "$SLOT"; then
+                now_why="slot $SLOT is held by PID $(slot_holder "$SLOT") (--probe's clone, or the golden VM's setup)"
+            else
+                now_why=
+            fi
+            if [ -n "$now_why" ]; then
+                if [ "$now_why" != "$why" ]; then log "$now_why: no clone until it's free"; fi
+                why=$now_why
+                nap 20
+                continue
+            fi
+        fi
+        why=
         if ! clone_down; then
             fails=$((fails + 1))
         elif ! vm_exists "$VM" || ! golden_ok; then
             log "no golden VM $VM of this script's, set up: mac/runner.sh sets it up"
+            slot_release "$SLOT"
             nap 300; continue
         elif vm_running "$VM"; then
             log "the golden VM is running (mac/runner.sh setting it up?): no clone beside it"
+            slot_release "$SLOT"
             nap 30; continue
         elif ! isolated_within 180; then
             log "$(not_isolated)"
+            slot_release "$SLOT"
+            nap 300; continue
+        elif [ -z "$(mac_labels "$SET_UP")" ]; then
+            log "no project the golden VM was set up with lists this Mac, $MAC_NAME ($SET_UP): mac/runner.sh sets it up with the projects files"
+            slot_release "$SLOT"
             nap 300; continue
         elif one_job; then
             fails=0
@@ -1508,6 +2176,8 @@ loop() {
             fails=$((fails + 1))
             clone_down || true
         fi
+        # the slot kept while its clone couldn't be deleted, so no other VM takes its place
+        if [ ! -f "$CLONE" ]; then slot_release "$SLOT"; fi
         if [ "$fails" -gt 0 ]; then
             w=$((fails * 60))
             [ "$w" -le 600 ] || w=600
@@ -1517,8 +2187,8 @@ loop() {
     done
 }
 
-# The script's copy, which the loop and the watchdog run, so they don't hang on a checkout that
-# moves or changes branch; they read gh's stored login (on_this_mac checks it)
+# The script's copy, which the loop runs, so it doesn't hang on a checkout that moves or changes
+# branch; it reads gh's stored login (on_this_mac checks it)
 script_copy() {
     mkdir -p "$STATE"
     cp "$0" "$STATE/runner.sh.new" && mv "$STATE/runner.sh.new" "$STATE/runner.sh"
@@ -1537,13 +2207,13 @@ agent_plist() {
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key><string>$(xml "$PATH")</string>
-        <key>BUILD_MOJO_REPO</key><string>$REPO</string>
+        <key>BUILD_MOJO_ORG</key><string>$ORG</string>
         <key>BUILD_MOJO_VM</key><string>$VM</string>
-        <key>BUILD_MOJO_MAC_TRUSTED</key><string>$TRUSTED</string>
         <key>BUILD_MOJO_VM_AWAKE</key><string>$(xml "$AWAKE")</string>
         <key>BUILD_MOJO_JIT_IDLE</key><string>$IDLE</string>
         <key>BUILD_MOJO_JOB_LIMIT</key><string>$JOB_LIMIT</string>
-        <key>GH_CONFIG_DIR</key><string>$(xml "${GH_CONFIG_DIR:-}")</string>
+        <key>BUILD_MOJO_RUNNER_COUNT</key><string>$RUNNER_COUNT</string>
+        <key>GH_CONFIG_DIR</key><string>$(xml "$GH_CONFIG_DIR")</string>
     </dict>
 $3
     <key>RunAtLoad</key><true/>
@@ -1571,8 +2241,8 @@ loop_on() {
     launchctl bootstrap "gui/$(id -u)" "$AGENT_PLIST"
 }
 
-# The loop stopped, and anything it left: its clone, its runner. (The LaunchAgent of the same name
-# before per-job clones ran the one VM: its shell stops tart as launchd stops it.)
+# The loop stopped, and anything it left in every slot, whatever its count: its clone, its runner;
+# each slot then this process's, but one a --probe has, whose clone is its own.
 loop_off() {
     if loop_loaded; then launchctl bootout "gui/$(id -u)/$AGENT" || true; fi
     deadline=$(($(now) + 180))
@@ -1581,41 +2251,60 @@ loop_off() {
         sleep 3
     done
     rm -f "$LOOP_PID"
-    clone_down || die "the loop's clone couldn't be deleted (above)"
-    # (on Fusion, not while you set it up in its window: step 3)
-    if ours && vm_running "$VM" && { [ "$BACKEND" = tart ] || by_hand_done; }; then golden_stop || true; fi
-}
-
-# The watchdog (step 8)
-watchdog_loaded() { launchctl print "gui/$(id -u)/$WATCHDOG" >/dev/null 2>&1; }
-watchdog_off() {
-    if watchdog_loaded; then launchctl bootout "gui/$(id -u)/$WATCHDOG" || true; fi
-}
-watchdog_on() {
-    script_copy
-    mkdir -p "$(dirname "$WATCHDOG_PLIST")"
-    agent_plist "$WATCHDOG" --watchdog '    <key>StartInterval</key><integer>60</integer>
-    <key>ProcessType</key><string>Background</string>' watchdog.log > "$WATCHDOG_PLIST"
-    watchdog_off
-    launchctl bootstrap "gui/$(id -u)" "$WATCHDOG_PLIST"
-}
-
-# The watchdog's check: the switch on while the loop runs and has seen its runner online in the
-# last 10 minutes (more than a clone's start takes), else off; when GitHub doesn't answer, nothing
-# changes
-watchdog() {
-    wlog=$STATE/watchdog.log
-    if [ -f "$wlog" ] && [ "$(wc -c < "$wlog")" -gt 1000000 ]; then : > "$wlog"; fi
-    v=$(switch_strict) || { log "GitHub didn't answer (gh)"; return 0; }
-    if loop_running && fresh "$HEALTHY" 600; then
-        if [ "$v" != self-hosted ]; then
-            switch_on
-            log "the loop runs and its runner is online: $SWITCH is self-hosted"
+    free=1 k=1
+    while [ "$k" -le "$SLOTS" ]; do
+        rm -f "$STATE/slot-$k.pid"
+        if slot_take "$k"; then
+            slot_files "$k"
+            clone_down || die "the loop's clone $(cat "$CLONE" 2>/dev/null), slot $k's, couldn't be deleted (above)"
+        else
+            say "slot $k is held by PID $(slot_holder "$k") (a --probe?): its clone is its own to delete"
+            free=
         fi
-    elif [ -n "$v" ]; then
-        log "the loop $(loop_running && echo "runs, its runner not online in 10 minutes" || echo "isn't running")"
-        switch_off
+        k=$((k + 1))
+    done
+    slot_files 1
+    # (on Fusion, not while you set it up in its window: step 3; nor while a --probe has a slot, as
+    # it may be setting the golden VM up)
+    if [ -n "$free" ] && ours && vm_running "$VM" && { [ "$BACKEND" = tart ] || by_hand_done; }; then golden_stop || true; fi
+}
+
+# Whether a slot of the loop's, 1 to $RUNNER_COUNT, has seen its runner online in the last 10
+# minutes (more than a clone's start takes), which setting it up waits for: one is enough, as it
+# takes the jobs in turn
+slots_healthy() {
+    k=1
+    while [ "$k" -le "$RUNNER_COUNT" ]; do
+        fresh "$STATE/healthy$(slot_suffix "$k")" 600 && return 0
+        k=$((k + 1))
+    done
+    return 1
+}
+
+# Whether the loop's process for slot K runs (its PID, as it recorded it)
+slot_runs() {
+    sr_p=$(cat "$STATE/slot-$1.pid" 2>/dev/null) || return 1
+    case $sr_p in '' | *[!0-9]*) return 1 ;; esac
+    kill -0 "$sr_p" 2>/dev/null
+}
+# slot_health K, for --status: slot K of the loop's healthy now, its process running and its runner
+# online on GitHub in the last 10 minutes (as slots_healthy sees it), or NOT, and why
+slot_health() {
+    sh_s=$(slot_suffix "$1")
+    if slot_runs "$1" && fresh "$STATE/healthy$sh_s" 600; then
+        echo "healthy: its process runs, and its runner was online in the last 10 minutes"
+        return 0
     fi
+    if ! slot_runs "$1" && ! loop_running; then
+        echo "NOT healthy: the loop isn't running (launchctl print gui/$(id -u)/$AGENT)"
+    elif ! slot_runs "$1"; then
+        echo "NOT healthy: its process isn't running, though the loop is, which starts it again ($STATE/loop.log)"
+    elif [ ! -f "$STATE/clone$sh_s" ]; then
+        echo "NOT healthy: it has no clone ($STATE/loop$sh_s.log)"
+    else
+        echo "NOT healthy: its runner wasn't online in the last 10 minutes ($STATE/loop$sh_s.log)"
+    fi
+    return 1
 }
 
 # --- the golden VM (steps 3 to 6) ---------------------------------------------------------------
@@ -1827,36 +2516,29 @@ rm -rf .runner .credentials .credentials_rsaparams _work _diag "$HOME/.build-moj
 echo "$PATH" > "$TMP/path"
 put .path "$TMP/path"
 
-# The guard: the job-started hook (docs.github.com, "Running scripts before or after a job")
-sed -e "s|@REPO@|$REPO|g" -e "s|@TRUSTED@|$TRUSTED|g" > "$TMP/guard" <<'HOOK_EOF'
+# The guard: the job-started hook (docs.github.com, "Running scripts before or after a job"), the
+# routing action's rule (route.sh, as the host has it) for this Mac, with the projects files the host
+# has: a nonzero exit fails the job before it starts
+route_text > "$TMP/route"
+put build-mojo-route.sh "$TMP/route"
+mkdir "$TMP/projects"
+projects_text "$TMP/projects"
+if ! diff -r "$TMP/projects" build-mojo-projects >/dev/null 2>&1; then
+    rm -rf build-mojo-projects
+    cp -R "$TMP/projects" build-mojo-projects
+    changed projects
+fi
+cat > "$TMP/guard" <<EOF
 #!/bin/sh
-# Written by mac/runner.sh (github.com/MojoKata/build-mojo): this runner runs only ci.yml's unit
-# and macos jobs of @REPO@, on a push to master, a run by hand by a trusted login, or a pull request
-# by the repository's owner or by a trusted login from a trusted login's repository. A nonzero exit
-# fails the job before it starts.
-set -eu
-TRUSTED="@TRUSTED@"
-no() { echo "build-mojo-guard: $*: this runner takes only @REPO@'s ci.yml unit and macos jobs, from its owner ($TRUSTED)" >&2; exit 1; }
-trusted() {
-    l=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
-    for t in $TRUSTED; do [ "$t" = "$l" ] && return 0; done
-    return 1
-}
-[ "${GITHUB_REPOSITORY:-}" = "@REPO@" ] || no "repository ${GITHUB_REPOSITORY:-?}"
-case ${GITHUB_WORKFLOW_REF:-} in "@REPO@/.github/workflows/ci.yml@"*) ;; *) no "workflow ${GITHUB_WORKFLOW_REF:-?}" ;; esac
-case ${GITHUB_JOB:-} in unit | macos) ;; *) no "job ${GITHUB_JOB:-?}" ;; esac
-case ${GITHUB_EVENT_NAME:-} in
-    push) [ "${GITHUB_REF:-}" = refs/heads/master ] || no "a push to ${GITHUB_REF:-?}" ;;
-    workflow_dispatch) trusted "${GITHUB_TRIGGERING_ACTOR:-}" || no "a run by hand by ${GITHUB_TRIGGERING_ACTOR:-?}" ;;
-    pull_request)
-        who=$(jq -r '.pull_request.author_association // ""' "$GITHUB_EVENT_PATH")
-        user=$(jq -r '.pull_request.user.login // ""' "$GITHUB_EVENT_PATH")
-        from=$(jq -r '.pull_request.head.repo.owner.login // ""' "$GITHUB_EVENT_PATH")
-        [ "$who" = OWNER ] || { trusted "$user" && trusted "$from"; } ||
-            no "a pull request by ${user:-?} ($who) from ${from:-?}'s repository" ;;
-    *) no "event ${GITHUB_EVENT_NAME:-?}" ;;
-esac
-HOOK_EOF
+# Written by mac/runner.sh (github.com/MojoKata/build-mojo): this Mac's ($MAC_NAME) runner runs only
+# the jobs that build-mojo's routing rule (build-mojo-route.sh) admits for the projects files in
+# build-mojo-projects: a project's that lists this Mac, of its workflow and its jobs, by its trusted
+# logins. A nonzero exit fails the job before it starts.
+MAC_NAME='$MAC_NAME'
+PROJECTS='$ROOT/build-mojo-projects'
+export MAC_NAME PROJECTS
+exec /bin/sh '$ROOT/build-mojo-route.sh' guard
+EOF
 put build-mojo-guard.sh "$TMP/guard"
 chmod 755 build-mojo-guard.sh
 touch .env
@@ -1980,6 +2662,27 @@ if [ -n "$CHANGED" ]; then say "changed:$CHANGED"; else say "nothing changed"; f
 GUEST_EOF
 }
 
+# What the provisioning gets from the host before its script (guest_script): this Mac's name, the
+# routing action's rule (route_text) and the checkout's projects files (projects_text DIR writes
+# them in DIR), each as it is here, for the guard
+guest_payload() {
+    printf "MAC_NAME='%s'\n" "$MAC_NAME"
+    echo 'route_text() {'
+    echo "cat <<'BUILD_MOJO_ROUTE_EOF'"
+    cat "$ROUTE"
+    echo 'BUILD_MOJO_ROUTE_EOF'
+    echo '}'
+    echo 'projects_text() {'
+    echo ':'
+    for f in "$PROJECTS"/*.json; do
+        echo "cat > \"\$1/${f##*/}\" <<'BUILD_MOJO_PROJECT_EOF'"
+        cat "$f"
+        [ -z "$(tail -c 1 "$f")" ] || echo
+        echo 'BUILD_MOJO_PROJECT_EOF'
+    done
+    echo '}'
+}
+
 # guest_run: the script on stdin run in the VM as admin, after the values the host gives it; its
 # exit status. Run from a file, not from its stdin, which a command in it could read; whole (its last
 # line there), else not at all. The script deletes the file as it starts, and the shell around it on
@@ -1988,7 +2691,7 @@ guest_run() {
     rc=0
     # shellcheck disable=SC2016 # expanded in the VM
     {
-        printf "REPO='%s' TRUSTED='%s' ARCH='%s' DISPLAY_SIZE='%s' GW='%s'\n" "$REPO" "$TRUSTED" "$ARCH" "$DISPLAY_SIZE" "$GUEST_GW"
+        printf "ARCH='%s' DISPLAY_SIZE='%s' GW='%s'\n" "$ARCH" "$DISPLAY_SIZE" "$GUEST_GW"
         printf "RUNNER_VERSION='%s' RUNNER_ARCH='%s' RUNNER_SHA256='%s'\n" "$RUNNER_VERSION" "$RUNNER_ARCH" "$RUNNER_SHA256"
         printf "RUSTUP_VERSION='%s' RUSTUP_TRIPLE='%s' RUSTUP_SHA256='%s'\n" "$RUSTUP_VERSION" "$RUSTUP_TRIPLE" "$RUSTUP_SHA256"
         printf "PYTHON_VERSION='%s' PYTHON_SHA256='%s'\n" "$PYTHON_VERSION" "$PYTHON_SHA256"
@@ -2019,7 +2722,7 @@ provision() {
         dotted "$GUEST_GW" || die "Fusion's host-only network $VNET: $(pf_program | sh -s expect)"
     fi
     rc=0
-    guest_script | guest_run || rc=$?
+    { guest_payload; guest_script; } | guest_run || rc=$?
     case $rc in
         0) key_only || die "the golden VM's sshd still offers a password or keyboard-interactive login, with /etc/ssh/sshd_config.d/000-build-mojo.conf in place: does /etc/ssh/sshd_config Include sshd_config.d?"
             say "SSH takes the host's key alone" ;;
@@ -2048,13 +2751,8 @@ golden_make() {
     if [ "$BACKEND" = fusion ]; then golden_make_fusion; else golden_make_tart; fi
 }
 
-# Tart's: one made for per-job clones, else cloned from the image
+# Tart's: cloned from the image, unless it's there
 golden_make_tart() {
-    if vm_exists "$VM" && ours && ! golden_made; then
-        say "the VM $VM ran every job in turn (before per-job clones), so a job could have left anything in it: it's cloned again from the image"
-        if vm_running "$VM"; then golden_stop || true; fi
-        "$TART" delete "$VM"
-    fi
     if ! vm_exists "$VM"; then
         say "the golden VM $VM, from $IMAGE (about 27 GB to download, unless Tart has it)"
         mkdir -p "$STATE"
@@ -2071,7 +2769,6 @@ golden_make_tart() {
         echo "$VM" > "$OWNED"
         if [ -n "$pulled" ]; then echo "$IMAGE" > "$STATE/image"; fi
     fi
-    echo "$VM" > "$GOLDEN"
     "$TART" set "$VM" --cpu "$CPUS" --memory "$MEMORY" --display "$DISPLAY_SIZE"
     now_gb=$("$TART" get "$VM" --format json | jq -r '.Disk | tostring | split(".")[0]')
     if [ "$DISK" -gt "$now_gb" ]; then "$TART" set "$VM" --disk-size "$DISK"; fi
@@ -2161,10 +2858,9 @@ sharedFolder.maxNum = "0"
 EOF
 }
 
-# Fusion's: made from the installer, with the install image as its CD; its snapshot deleted, so
-# what setup writes goes to its own disk, and taken again once it's ready (step 6); its adapter on
-# the host-only network (the network, above), which moves a golden VM made on Fusion's NAT, while
-# it's off
+# Fusion's: made from the installer, with the install image as its CD, its adapter on the host-only
+# network (the network, above); its snapshot deleted, so what setup writes goes to its own disk, and
+# taken again once it's ready (step 6)
 golden_make_fusion() {
     f=$(vmx "$VM")
     if ! vm_exists "$VM"; then
@@ -2177,17 +2873,26 @@ golden_make_fusion() {
         rm -f "$STATE/known_hosts" "$BY_HAND"
         "$VDISK" -c -s "${DISK}GB" -a lsilogic -t 0 "$d/$VM.vmdk" >/dev/null ||
             die "vmware-vdiskmanager couldn't make the disk (above)"
-        fusion_vmx "$VM" > "$f.new" && mv "$f.new" "$f"
+        fusion_vmx "$VM" > "$f.new" && vmx_net "$f.new" && mv "$f.new" "$f"
         echo "$VM" > "$OWNED"
     fi
-    echo "$VM" > "$GOLDEN"
     if snapshot_ok; then
         fusion deleteSnapshot "$f" "$SNAPSHOT" || die "vmrun deleteSnapshot failed (above)"
     fi
-    if ! vm_running "$VM"; then
-        if ! vmx_on_net "$f"; then say "the golden VM's network adapter, onto Fusion's host-only network $VNET (from $(vmx_get "$f" ethernet0.connectionType))"; fi
-        vmx_size "$f" && vmx_net "$f"
+    if ! vm_running "$VM"; then vmx_size "$f"; fi
+}
+
+# Fusion's golden VM of the script's, there, on build-mojo's network as golden_make_fusion makes it,
+# else it stops: a VM's adapter elsewhere was changed by hand, and the script moves no VM
+golden_net_ok() {
+    if [ "$BACKEND" != fusion ] || ! ours || ! vm_exists "$VM"; then return 0; fi
+    f=$(vmx "$VM")
+    # (TEMPORARY: --fix-legacy, below) on vmnet1, as a Mac set up before build-mojo#15 has it
+    if [ "$(vmx_get "$f" ethernet0.connectionType)" = hostonly ] && [ -z "$(vmx_get "$f" ethernet0.vnet)" ]; then
+        die "the golden VM $VM is on Fusion's vmnet1, as on a Mac set up before build-mojo had a network of its own: mac/runner.sh --fix-legacy, once, moves it and the rest, then mac/runner.sh"
     fi
+    vmx_on_net "$f" ||
+        die "the golden VM $VM isn't on build-mojo's network in Fusion, ${VNET:-not made yet}, as the script makes it (its .vmx, $f: ethernet0.connectionType $(vmx_get "$f" ethernet0.connectionType)$([ -z "$(vmx_get "$f" ethernet0.vnet)" ] || echo ", ethernet0.vnet $(vmx_get "$f" ethernet0.vnet)")), and the script moves no VM: mac/runner.sh --remove, then mac/runner.sh, makes it again"
 }
 
 # Fusion's golden VM in its window, for what you do in it once by hand (step 3), until its SSH
@@ -2294,37 +2999,86 @@ golden_build() {
         rm -f "$ISO"
     fi
     echo "$VM" > "$READY"
+    projects_record
     say "the golden VM is ready, and shut down"
 }
 
+# With two clones at once, a warning when the Mac looks short for them: its memory under twice each
+# clone's and 8 GB for itself, or its physical cores under twice each clone's CPUs
+count_check() {
+    [ "$RUNNER_COUNT" -gt 1 ] || return 0
+    case $CPUS$MEMORY in *[!0-9]* | '') return 0 ;; esac
+    mem=$(sysctl -n hw.memsize 2>/dev/null) || mem=
+    cores=$(sysctl -n hw.physicalcpu 2>/dev/null) || cores=
+    want=$((RUNNER_COUNT * MEMORY + 8192))
+    case $mem in
+        '' | *[!0-9]*) say "warning: the Mac's memory couldn't be told (sysctl hw.memsize): $RUNNER_COUNT clones at once want $want MB" ;;
+        *) if [ $((mem / 1048576)) -lt "$want" ]; then
+               say "warning: the Mac has $((mem / 1048576)) MB of memory, under the $want MB that $RUNNER_COUNT clones of $MEMORY MB (BUILD_MOJO_VM_MEMORY) and 8 GB for the Mac want: BUILD_MOJO_RUNNER_COUNT=1 mac/runner.sh goes back to one"
+           fi ;;
+    esac
+    case $cores in
+        '' | *[!0-9]*) say "warning: the Mac's physical cores couldn't be told (sysctl hw.physicalcpu)" ;;
+        *) if [ "$cores" -lt $((RUNNER_COUNT * CPUS)) ]; then
+               say "warning: the Mac has $cores physical cores, under the $((RUNNER_COUNT * CPUS)) that $RUNNER_COUNT clones of $CPUS CPUs (BUILD_MOJO_VM_CPUS) want: their jobs share them"
+           fi ;;
+    esac
+}
+
+# The projects this Mac serves, from the checkout's: none stops it, as its runners would take nothing
+mac_served() {
+    [ -n "$(mac_labels "$PROJECTS")" ] ||
+        die "no projects file lists this Mac, $MAC_NAME (projects/*.json, their macs): there's nothing for it to serve; mac/runner.sh --stop, or --remove, takes it down"
+}
+
 setup() {
-    same_repo
+    same_org
+    projects_ok
+    mac_served
     on_this_mac
+    count_check
     if [ "$BACKEND" = tart ]; then
         install_tart
         install_softnet
     else
+        golden_net_ok
+        fusion_net
         install_pf
     fi
-    claim # before the jobs are held: a VM not this script's leaves them as they are
+    claim # before the loop is stopped: a VM not this script's leaves it as it is
+    if [ -d "$SET_UP" ] && c=$(projects_changed) && [ -n "$c" ]; then
+        say "the projects files changed since the golden VM was set up ($c): it's set up again with them"
+    fi
+    # the token's checks, and the group as the projects say, before the loop stops
+    group_sync
+    jit_check
     hold
     loop_off
-    old_runner_off
+    # the golden VM alone while it's set up: every slot, once a --probe's clone is gone
+    slots_take all 3600 || die "a --probe still has a slot after an hour: $(slots_held)"
     golden_build
+    slots_release
     isolated_within 180 || die "the golden VM is ready, but the loop isn't started: $(not_isolated). mac/runner.sh --probe checks a clone of it meanwhile"
-    rm -f "$HEALTHY"
+    k=1
+    while [ "$k" -le "$SLOTS" ]; do rm -f "$STATE/healthy$(slot_suffix "$k")"; k=$((k + 1)); done
     loop_on
-    say "the loop clones it for a job: waiting for that clone's runner to come online"
+    if [ "$RUNNER_COUNT" = 1 ]; then
+        say "the loop clones it for a job: waiting for that clone's runner to come online"
+    else
+        say "the loop clones it for $RUNNER_COUNT jobs at once (BUILD_MOJO_RUNNER_COUNT): waiting for a clone's runner to come online"
+    fi
     deadline=$(($(now) + 900))
-    until loop_running && fresh "$HEALTHY" 600; do
+    until loop_running && slots_healthy; do
         [ "$(now)" -lt "$deadline" ] ||
-            die "the loop's runner isn't online after 15 minutes ($STATE/loop.log; the switch stays off)"
+            die "the loop's runner isn't online after 15 minutes ($STATE/loop-1.log)"
         sleep 20
     done
-    switch_on
-    watchdog_on
-    say "a clone's runner is online, and $SWITCH is self-hosted: $REPO's $CHIP Mac jobs run here, each in its own clone"
-    say "the watchdog turns $SWITCH off whenever the loop isn't healthy, and on again ($STATE/watchdog.log)"
+    if [ "$(group_kind)" = default ]; then say "Note: $DEFAULT_ONLY"; fi
+    say "a clone's runner is online in $ORG, $(group_said), labelled $(runner_labels): the $CHIP Mac jobs of $(mac_repos "$SET_UP") that the routing action sends to those labels run here, each in its own clone"
+    if [ "$RUNNER_COUNT" -gt 1 ]; then
+        say "$RUNNER_COUNT clones at once, each in its slot, with its own log ($STATE/loop-1.log, loop-2.log); mac/runner.sh --status shows each"
+    fi
+    say "a project added or changed in projects/ needs mac/runner.sh run again, for the golden VM's guard and the runners' labels; while this Mac is down, its jobs wait for it (the loop's logs: $STATE/loop.log, and each slot's, loop-1.log)"
 }
 
 # What --probe checks in its clone, as admin: what step 5 put in it, and the grants as the jobs'
@@ -2373,8 +3127,11 @@ check "rustup, git, jq, the command line tools, a Python of 3.11 or later" "$aga
     'command -v rustup && command -v git && command -v jq && xcrun --find clang &&
         python3 -c "import sys, venv; sys.exit(sys.version_info < (3, 11))"'
 check "GitHub's runner, with none registered" "$again" "[ -x '$R/config.sh' ] && [ ! -e '$R/.runner' ]"
-check "the guard, the runner's job-started hook" "$again" \
-    "[ -x '$R/build-mojo-guard.sh' ] && grep -qx 'ACTIONS_RUNNER_HOOK_JOB_STARTED=$R/build-mojo-guard.sh' '$R/.env'"
+check "the guard, the runner's job-started hook, with the routing rule and the projects files" "$again" \
+    "[ -x '$R/build-mojo-guard.sh' ] && [ -f '$R/build-mojo-route.sh' ] && ls '$R'/build-mojo-projects/*.json &&
+        grep -qx 'ACTIONS_RUNNER_HOOK_JOB_STARTED=$R/build-mojo-guard.sh' '$R/.env'"
+check "the guard refuses a job of no project's" "$again" \
+    "! env GITHUB_REPOSITORY=nobody/nothing GITHUB_JOB=unit GITHUB_EVENT_NAME=push '$R/build-mojo-guard.sh'"
 check "the runner's LaunchAgent, in admin's GUI session, waiting for its just-in-time configuration" \
     "$again" "launchctl print gui/$(id -u)/com.mojokata.build-mojo.vm.runner"
 
@@ -2449,37 +3206,63 @@ CHECKS_EOF
 probe() {
     PROBING=1
     fails=0
-    same_repo
+    same_org
+    projects_ok
     on_this_mac no-gh
     if [ "$BACKEND" = fusion ]; then tool="VMware Fusion $(fusion_version), $VMRUN"; else tool="Tart $TART_VERSION"; fi
     report ok "the Mac: $CHIP, macOS $(sw_vers -productVersion), logged in; its VMs by $tool"
-    if gh_ok; then report ok "gh: an admin of $REPO, by its own login"; else report FAIL "$GH_PROBLEM"; fails=$((fails + 1)); fi
+    if gh_ok; then report ok "gh: lists $ORG's runner groups, by its own login"; else report FAIL "$GH_PROBLEM"; fails=$((fails + 1)); fi
+    if [ "$(group_kind)" = default ]; then report note "the runners are in $ORG's Default runner group: $DEFAULT_ONLY"; fi
+    if [ -n "$(mac_labels "$PROJECTS")" ]; then
+        report ok "the projects that list this Mac, $MAC_NAME: $(mac_repos "$PROJECTS")"
+    else
+        report WARN "no projects file lists this Mac, $MAC_NAME (projects/*.json, their macs): setting it up stops"
+    fi
     if [ "$BACKEND" = tart ]; then
-        loop_loaded && die "the loop runs, and its clone with it: mac/runner.sh --stop first (macOS runs two macOS VMs at a time)"
         install_tart
         install_softnet
     else
+        golden_net_ok
+        fusion_net
         install_pf
     fi
     claim
+    # a slot for its clone, beside the loop's (the slots, above): with one clone of the loop's, the
+    # other at once; with two, the first to finish its job, or whose runner has none, gives way
+    slots_take one $(((JOB_LIMIT + 30) * 60)) ||
+        die "no slot free after $((JOB_LIMIT + 30)) minutes: $(slots_held) (mac/runner.sh --status)"
+    report ok "slot $SLOT, for its clone ($([ "$SLOT" -le "$RUNNER_COUNT" ] && echo "the loop's, which waits for it" || echo "one the loop doesn't use"); BUILD_MOJO_RUNNER_COUNT $RUNNER_COUNT)"
     if golden_ok; then
         report ok "the golden VM $VM: ready, from before (mac/runner.sh sets it up again)"
+        c=$(projects_changed)
+        if [ -n "$c" ]; then report WARN "the golden VM's projects files differ from projects/ ($c): its guard has the old ones until mac/runner.sh sets it up again"; fi
     else
+        # alone while it's set up: every slot, then all but the one for the clone given back
+        mine=$SLOT
+        slots_take all $(((JOB_LIMIT + 30) * 60)) ||
+            die "the golden VM needs every slot, and they aren't free after $((JOB_LIMIT + 30)) minutes: $(slots_held)"
         golden_build
         trap - EXIT INT TERM HUP
+        k=1
+        while [ "$k" -le "$SLOTS" ]; do
+            if [ "$k" != "$mine" ]; then slot_release "$k"; fi
+            k=$((k + 1))
+        done
+        slot_files "$mine"
         report ok "the golden VM $VM: set up (steps 3 to 6), shut down, ready"
     fi
     vm_running "$VM" && die "the golden VM is running (mac/runner.sh setting it up?): no clone beside it"
-    name=$VM-job-$(date +%Y%m%d-%H%M%S)
+    name=$(clone_name)
     echo "$name" > "$CLONE"
-    trap 'clone_down || true' EXIT
+    # the slot given back once its clone is deleted, else kept, so nothing takes its place
+    trap 'if clone_down; then slot_release "$SLOT"; fi' EXIT
     trap 'exit 130' INT TERM HUP
-    vm_clone "$VM" "$name" >> "$STATE/clone.log" 2>&1 || die "the clone $name failed ($STATE/clone.log)"
+    vm_clone "$VM" "$name" >> "$CLONE_LOG" 2>&1 || die "the clone $name failed ($CLONE_LOG)"
     report ok "cloned: $name$([ "$BACKEND" = tart ] || echo ", linked to the golden VM's snapshot $SNAPSHOT")"
-    vm_start "$name" "$STATE/clone.log" || die "it didn't start ($STATE/clone.log)"
+    vm_start "$name" "$CLONE_LOG" || die "it didn't start ($CLONE_LOG)"
     report ok "started headless"
     IP=$(ip_wait "$name" 300 "$TART_PID") ||
-        die "no IP within 5 minutes ($STATE/clone.log)$([ "$BACKEND" = tart ] || echo ": its address comes from VMware Tools, else Fusion's DHCP lease ($LEASES)")"
+        die "no IP within 5 minutes ($CLONE_LOG)$([ "$BACKEND" = tart ] || echo ": its address comes from VMware Tools, else Fusion's DHCP lease ($LEASES)")"
     report ok "its IP: $IP"
     SSH_STRICT=yes # a clone has the golden VM's host key
     ssh_up "$name" 300 ||
@@ -2503,15 +3286,16 @@ probe() {
             report ok "the network: pf, the anchor $PF_ANCHOR on $PF_IF for Fusion's host-only network $VNET, $PF_NET, its NAT on $PF_EXT, kept by $PF_LABEL (the network, in the script's header; sudo pfctl -a $PF_ANCHOR -s rules, and -s nat, show it)"
             net_checks || fails=$((fails + 1))
         else
-            report WARN "the network: NOT isolated. $(not_isolated); the guard would still refuse any job not of $REPO's trusted logins"
+            report WARN "the network: NOT isolated. $(not_isolated); the guard would still refuse any job not of the projects' trusted logins"
         fi
     elif isolated; then
         report ok "the network: Softnet, as the loop runs its clones (the network, in the script's header)"
     else
-        report WARN "the network: NOT isolated. $(not_isolated); the guard would still refuse any job not of $REPO's trusted logins"
+        report WARN "the network: NOT isolated. $(not_isolated); the guard would still refuse any job not of the projects' trusted logins"
     fi
     clone_down || die "the clone $name couldn't be deleted (above)"
     trap - EXIT INT TERM HUP
+    slot_release "$SLOT"
     report ok "the clone stopped and deleted"
     if [ "$fails" -gt 0 ]; then
         report FAIL "the probe: what failed is above, with what to do"
@@ -2521,13 +3305,23 @@ probe() {
 }
 
 status() {
-    same_repo
+    same_org
     if [ "$BACKEND" = fusion ]; then
         if [ -x "$VMRUN" ]; then echo "the Mac: Intel; VMware Fusion $(fusion_version): $VMRUN"; else echo "the Mac: Intel; VMware Fusion: not at $FUSION_APP (it's yours to install)"; fi
     else
         echo "the Mac: $CHIP; Tart $TART_VERSION: $TART"
     fi
-    echo "the repository: $REPO"
+    echo "the organization: $ORG, $(group_said); this Mac: $MAC_NAME$([ ! -s "$MAC_ID_FILE" ] || echo ", its runners named $(cat "$MAC_ID_FILE")-<clone>")"
+    if [ -d "$SET_UP" ]; then
+        r=$(mac_repos "$SET_UP")
+        echo "the projects the golden VM was set up with that list this Mac: ${r:-none}; its runners' labels: $(runner_labels)"
+    else
+        echo "the golden VM has no projects files yet (mac/runner.sh sets it up with them)"
+    fi
+    if [ -n "$PROJECTS" ]; then
+        c=$(projects_changed)
+        if [ -n "$c" ]; then echo "projects/ differs from what the golden VM has ($c): mac/runner.sh sets it up again with them"; fi
+    fi
     if ! vm_exists "$VM"; then
         echo "no golden VM $VM"
     elif ! ours; then
@@ -2535,12 +3329,15 @@ status() {
     else
         if golden_ok; then g=ready
         elif [ "$BACKEND" = fusion ] && ! by_hand_done; then g="waiting for what you do in its window (mac/runner.sh says what)"
-        elif [ "$BACKEND" = fusion ] && ! vmx_on_net "$(vmx "$VM")"; then g="not on Fusion's host-only network $VNET (mac/runner.sh moves it)"
-        elif golden_made; then g="not set up (mac/runner.sh)"
-        else g="from before per-job clones (setup makes it again)"; fi
+        elif [ "$BACKEND" = fusion ] && ! vmx_on_net "$(vmx "$VM")"; then g="not on build-mojo's network in Fusion, ${VNET:-not made yet}, as the script makes it (mac/runner.sh says what to do)"
+        else g="not set up (mac/runner.sh)"; fi
         echo "golden VM $VM: $g, $(vm_running "$VM" && echo running || echo "shut down")"
     fi
     if [ "$BACKEND" = fusion ]; then
+        if [ -z "$VNET" ]; then echo "build-mojo's network in Fusion: none yet (mac/runner.sh makes it)"
+        elif net_ok; then echo "Fusion's host-only network $VNET, build-mojo's own, $NET_SUBNET/24"
+        else echo "Fusion's host-only network $VNET, build-mojo's own, $NET_SUBNET/24: NOT as setting it up wrote it: $WHY"; fi
+        for st_x in $(net_strays); do echo "Fusion's networking file: $(net_stray_said "$st_x")"; done
         if pf_installed; then echo "LaunchDaemon $PF_LABEL: installed ($PF_PROGRAM; its log, $PF_LOG)"; else echo "LaunchDaemon $PF_LABEL: not installed as this script installs it"; fi
         if isolated; then
             echo "the network: isolated by pf, the anchor $PF_ANCHOR $([ "$PF_IF" = none ] && echo "(no interface until a VM runs)" || echo "on $PF_IF") for Fusion's host-only network $VNET, $PF_NET, its NAT on $PF_EXT, loaded as of $(($(now) - PF_AT)) seconds ago"
@@ -2550,42 +3347,63 @@ status() {
     elif isolated; then echo "the network: Softnet $SOFTNET_VERSION, $SOFTNET"
     else echo "the network: Softnet not at $SOFTNET as setup installs it"; fi
     if loop_running; then echo "the loop, $AGENT: running"; elif loop_loaded; then echo "the loop, $AGENT: loaded, not running"; else echo "the loop, $AGENT: not loaded"; fi
-    if [ -f "$PHASE" ]; then echo "  last: $(cat "$PHASE")"; fi
-    if [ -f "$CLONE" ]; then
-        c=$(cat "$CLONE")
-        if vm_running "$c"; then echo "clone $c: running at $(vm_ip "$c" || echo "no IP yet")"; else echo "clone $c: not running"; fi
-    else
-        echo "no clone"
-    fi
-    ids=$(cat "$RUNNERS" 2>/dev/null || true)
-    for id in $ids; do
-        echo "runner $id on GitHub: $(runner_state "$id" 2>/dev/null || echo "GitHub didn't answer")"
+    case $COUNT_FROM in
+        default) from="the default" ;;
+        BUILD_MOJO_RUNNER_COUNT) from="BUILD_MOJO_RUNNER_COUNT, this shell's$(c=$(agent_count); [ -z "$c" ] || [ "$c" = "$RUNNER_COUNT" ] || echo "; the loop's LaunchAgent has $c")" ;;
+        *) from="BUILD_MOJO_RUNNER_COUNT, as the loop's LaunchAgent has it" ;;
+    esac
+    echo "clones at once: $RUNNER_COUNT ($from; 1 or 2)"
+    n=0 k=1
+    while [ "$k" -le "$RUNNER_COUNT" ]; do
+        if slot_health "$k" > /dev/null; then n=$((n + 1)); fi
+        k=$((k + 1))
     done
-    if [ -f "$HEALTHY" ]; then echo "a clone's runner last online: $(stat -f '%Sm' -t '%F %T' "$HEALTHY")"; fi
-    if watchdog_loaded; then echo "LaunchAgent $WATCHDOG: loaded"; else echo "LaunchAgent $WATCHDOG: not loaded"; fi
-    v=$(switch)
-    echo "$SWITCH: ${v:-not set} ($([ "$v" = self-hosted ] && echo "the clones" || echo "GitHub's $GITHUB_MAC")$([ "$BACKEND" = tart ] || echo "; ci.yml doesn't read it yet"))"
+    echo "runners: $n of $RUNNER_COUNT healthy now"
+    # each slot of the loop's, and one a --probe has; with one, slot 1's unprefixed
+    k=1
+    while [ "$k" -le "$SLOTS" ]; do
+        slot_files "$k"
+        h=$(slot_holder "$k")
+        if [ "$k" -le "$RUNNER_COUNT" ] || [ -f "$CLONE" ] || [ -n "$h" ]; then
+            if [ "$RUNNER_COUNT" = 1 ] && [ "$k" = 1 ]; then pre=; else pre="slot $k: "; fi
+            if [ "$k" -le "$RUNNER_COUNT" ]; then echo "${pre}$(slot_health "$k")"; fi
+            if [ -n "$h" ] && { [ -n "$pre" ] || ! loop_running; }; then echo "${pre}held by PID $h"; fi
+            if [ -f "$PHASE" ]; then echo "  ${pre}last: $(cat "$PHASE")"; fi
+            if [ -f "$CLONE" ]; then
+                c=$(cat "$CLONE")
+                if vm_running "$c"; then echo "${pre}clone $c: running at $(vm_ip "$c" || echo "no IP yet")"; else echo "${pre}clone $c: not running"; fi
+            else
+                echo "${pre}no clone"
+            fi
+            ids=$(cat "$RUNNERS" 2>/dev/null || true)
+            for id in $ids; do
+                echo "${pre}runner $id on GitHub: $(runner_state "$id" 2>/dev/null || echo "GitHub didn't answer")"
+            done
+            if [ -f "$HEALTHY" ]; then echo "${pre}a clone's runner last online: $(stat -f '%Sm' -t '%F %T' "$HEALTHY")"; fi
+        fi
+        k=$((k + 1))
+    done
+    slot_files 1
 }
 
 stop() {
     same_vm
-    same_repo
+    same_org
     hold
     loop_off
-    say "the loop is stopped and its clone deleted; mac/runner.sh starts it again"
+    slots_release
+    say "the loop is stopped and its clones deleted; mac/runner.sh starts it again"
 }
 
 remove() {
     same_vm
-    same_repo
+    same_org
     hold
-    # the trusted logins, which the Apple silicon Mac's set up writes, and its alone to delete
-    if [ "$BACKEND" = tart ] && gh api "repos/$REPO/actions/variables/$TRUSTED_VAR" >/dev/null 2>&1; then
-        gh api -X DELETE "repos/$REPO/actions/variables/$TRUSTED_VAR"
-    fi
     loop_off
-    old_runner_off
-    rm -f "$AGENT_PLIST" "$WATCHDOG_PLIST"
+    # nothing deleted from under a --probe's clone
+    slots_take all 0 || die "a --probe has a slot ($(slots_held)): the loop is stopped; --remove again once it's done"
+    org_runners_off
+    rm -f "$AGENT_PLIST"
     if vm_exists "$VM" && ours; then
         if [ "$BACKEND" = fusion ] && vm_running "$VM"; then vm_stop "$VM" || true; fi
         vm_delete "$VM" || die "the golden VM $VM couldn't be deleted (above)"
@@ -2604,10 +3422,11 @@ remove() {
         sudo rm -rf "$SOFTNET_DIR"
     fi
     # Fusion's pf anchor and its LaunchDaemon
-    if [ "$BACKEND" = fusion ]; then remove_pf; fi
+    if [ "$BACKEND" = fusion ]; then remove_pf; fusion_net_off; fi
     # Fusion's install image, the golden VM's folder and the clones', all the script's (in $STATE),
     # then ~/.build-mojo if nothing else is in it
     rm -rf "$STATE"
+    say "build-mojo's gh login, $GH_CONFIG_DIR, stays, for setting a Mac up again: rm -rf ~/.build-mojo/gh deletes it (and the token itself is deleted in GitHub's Settings > Developer settings > Personal access tokens)"
     rmdir "$(dirname "$STATE")" 2>/dev/null || true
     if [ "$BACKEND" = fusion ]; then
         say "removed; VMware Fusion and the macOS installer stay"
@@ -2616,12 +3435,87 @@ remove() {
     fi
 }
 
+# --- --fix-legacy: TEMPORARY -----------------------------------------------------------------------
+# For the one Mac set up before build-mojo#15, the owner's Intel MacBook, run once by him; a later
+# pull request deletes this block, the two lines marked for it (its argument, its action), the
+# vmnet1 case in golden_net_ok, and its tests (mac/tests, FixLegacy). That Mac has, as the script at
+# master left it: the golden VM on Fusion's vmnet1, whose dhcpd.conf has the block of #13's setup;
+# slot 1's files by their old names; its records as that script wrote them; its loop stopped and its
+# runner deleted by its --stop, and the watchdog's plist removed by hand. This does what it needs to
+# be as setting it up now expects, and nothing more, each step checked first, so a rerun is
+# harmless: the VM record, if there's none and the VM is clearly the script's (its key reached it,
+# and its loop's LaunchAgent names it); build-mojo's network (as setting it up makes it); the golden
+# VM's adapter moved onto it while it's shut down, and its snapshot taken again; vmnet1's dhcpd.conf
+# as Fusion had it (the block out, Fusion's networking restarted, sudo); the old layout's records
+# nothing reads deleted (repo, golden, health, watchdog.log); slot 1's files renamed. Then
+# mac/runner.sh sets it up, and mac/runner.sh --probe checks it.
+LEGACY_DHCPD=$(dirname "$NETWORKING")/vmnet1/dhcpd.conf
+fix_legacy() {
+    [ "$BACKEND" = fusion ] || die "--fix-legacy is for the Intel Mac set up before build-mojo#15; there's nothing of it on $CHIP"
+    on_this_mac no-gh
+    same_vm
+    ! loop_running || die "the loop is running: mac/runner.sh --stop first"
+    if vm_exists "$VM" && ! ours; then
+        if [ -f "$KEY" ] && [ -f "$STATE/known_hosts" ] && [ -f "$AGENT_PLIST" ] &&
+            grep -qF "<string>$VM</string>" "$AGENT_PLIST"; then
+            mkdir -p "$STATE"
+            echo "$VM" > "$OWNED"
+            say "the golden VM $VM recorded as the script's ($OWNED): its key reached it, and its loop's LaunchAgent names it"
+        else
+            die "a VM $VM is there that isn't clearly the script's (no record, $OWNED, and not its key and its loop's LaunchAgent): left as it is"
+        fi
+    fi
+    fusion_net
+    if ours && vm_exists "$VM"; then
+        f=$(vmx "$VM")
+        if ! vmx_on_net "$f"; then
+            ! vm_running "$VM" || die "the golden VM $VM is running: shut it down from inside it, then --fix-legacy again"
+            snap=
+            if snapshot_ok; then
+                snap=1
+                fusion deleteSnapshot "$f" "$SNAPSHOT" || die "vmrun deleteSnapshot failed (above)"
+            fi
+            vmx_net "$f"
+            if [ -n "$snap" ]; then fusion snapshot "$f" "$SNAPSHOT" || die "vmrun snapshot failed (above)"; fi
+            say "the golden VM $VM: its network adapter on build-mojo's network $VNET (from $(vmx_get "$f" ethernet0.connectionType)), its snapshot $SNAPSHOT taken again"
+        fi
+    fi
+    if [ -f "$LEGACY_DHCPD" ] && grep -q '^# build-mojo: begin' "$LEGACY_DHCPD"; then
+        say "Fusion's vmnet1 as Fusion had it: the block of #13's setup out of $LEGACY_DHCPD, then Fusion's networking restarted: sudo asks for your password"
+        sudo sh -s "$LEGACY_DHCPD" "$VMNET_CLI" <<'LEGACY_EOF' || die "$LEGACY_DHCPD isn't as Fusion had it (above)"
+f=$1
+awk 'index($0, "# build-mojo: begin") == 1 { skip = 1 } !skip { print } skip && $0 == "# build-mojo: end" { skip = 0 }' "$f" > "$f.build-mojo" &&
+    cat "$f.build-mojo" > "$f" && rm -f "$f.build-mojo" || exit 1
+"$2" --stop >/dev/null 2>&1
+"$2" --start
+LEGACY_EOF
+    fi
+    # the records of the old layout nothing reads now: the repository it served, the golden VM's
+    # GOLDEN, and the watchdog's health and its log
+    for lf in repo golden health watchdog.log; do
+        if [ -e "$STATE/$lf" ]; then
+            rm -f "$STATE/$lf"
+            say "$lf, a record of the old layout nothing reads: deleted"
+        fi
+    done
+    for lf in clone runners phase healthy clone.log; do
+        case $lf in *.log) to=${lf%.log}-1.log ;; *) to=$lf-1 ;; esac
+        if [ -e "$STATE/$lf" ] && [ ! -e "$STATE/$to" ]; then
+            mv "$STATE/$lf" "$STATE/$to"
+            say "slot 1's $lf: $to"
+        fi
+    done
+    say "this Mac is as setting it up expects: now mac/runner.sh, then mac/runner.sh --probe"
+}
+# --- end of --fix-legacy --------------------------------------------------------------------------
+
 case $ACTION in
     setup) setup ;;
     status) status ;;
     stop) stop ;;
     remove) remove ;;
     probe) probe ;;
+    fix-legacy) fix_legacy ;; # (TEMPORARY: --fix-legacy, above)
     loop) loop ;;
-    watchdog) watchdog ;;
+    slot) slot_loop ;;
 esac

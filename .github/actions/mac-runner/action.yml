@@ -1,0 +1,43 @@
+# build-mojo's routing rule: where a project's Mac jobs go in this run. A project uses it from its
+# build-mojo submodule (`uses: ./build-mojo/.github/actions/mac-runner`, the submodule checked out),
+# in a job of its own whose outputs its Mac jobs' `runs-on` read with fromJSON. It reads
+# projects/<project>.json from build-mojo's master at run time through GitHub's API (the run's own
+# token: a fork's pull request's run has one too, and it reads a public repository), else the
+# file in the submodule, saying which, and decides the trust from the run's event as the Macs'
+# guard does; route.sh, beside it, is that rule, and its header says it in full (README.md, "The
+# routing action"). Shell steps only, no secret, no write. Its inputs and outputs change only by
+# adding beside the old ones (README.md, "The contract").
+name: build-mojo mac-runner
+description: Where a build-mojo project's Mac jobs run in this run, the project's Macs or GitHub's
+inputs:
+  project:
+    description: The project, as its projects file in build-mojo is named (hudkata, for projects/hudkata.json)
+    required: true
+  github-token:
+    description: The run's own token, which reads build-mojo's projects file through GitHub's API
+    required: false
+    default: ${{ github.token }}
+outputs:
+  apple-silicon:
+    description: The Apple silicon Mac jobs' runs-on, as JSON, the project's labels or "macos-26"
+    value: ${{ steps.route.outputs.apple-silicon }}
+  intel:
+    description: The Intel Mac jobs' runs-on, as JSON, the project's labels or "macos-26-intel"
+    value: ${{ steps.route.outputs.intel }}
+  trusted:
+    description: Whether this run may use the project's Macs, true or false
+    value: ${{ steps.route.outputs.trusted }}
+  why:
+    description: Why it may or may not, and where the projects file came from, a line for the log
+    value: ${{ steps.route.outputs.why }}
+runs:
+  using: composite
+  steps:
+    - id: route
+      shell: sh
+      env:
+        PROJECT: ${{ inputs.project }}
+        GH_TOKEN: ${{ inputs.github-token }}
+      # (the event, the repository, the workflow and the logins from GitHub's own GITHUB_* and the
+      # event's file, as the guard reads them)
+      run: sh "$GITHUB_ACTION_PATH/route.sh" route

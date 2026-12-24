@@ -1,8 +1,11 @@
-# build-mojo's CI, on every pull request and push to master (and by hand). `check`: mac/runner.sh's
-# syntax (sh -n) and lints (shellcheck, as POSIX sh, the image's own, else Ubuntu's), and its tests
-# against stand-ins for the Mac's commands (python3 -m unittest, the standard library only: nothing
-# to install). `ci` is the one check the branch requires, and passes only when every job before it
-# did. Each action is GitHub's own and pinned by its commit SHA, as MojoKata/HudKata's are.
+# build-mojo's CI, on every pull request and push to master (and by hand). `check`: the syntax (sh -n)
+# and lints (shellcheck, as POSIX sh, the image's own, else Ubuntu's) of mac/runner.sh and of the
+# routing action's rule, .github/actions/mac-runner/route.sh; every projects file by that rule's
+# strict check; and the tests of both, against stand-ins for the Mac's commands and gh (python3 -m
+# unittest, the standard library only: nothing to install), each by dash (Ubuntu's sh) and by bash
+# (macOS's sh is bash in its POSIX mode), as the tests' TEST_SH makes `sh`. `ci` is the one check the
+# branch requires, and passes only when every job before it did. Each action is GitHub's own and
+# pinned by its commit SHA, as MojoKata/HudKata's are.
 name: ci
 
 on:
@@ -21,20 +24,29 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Syntax
-        run: sh -n mac/runner.sh
+        run: |
+          sh -n mac/runner.sh
+          sh -n .github/actions/mac-runner/route.sh
       - name: shellcheck
         run: |
           command -v shellcheck >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q shellcheck; }
           shellcheck --version
-          shellcheck -s sh mac/runner.sh
-      - name: Tests
-        run: python3 -m unittest discover -s mac/tests -v
+          shellcheck -s sh mac/runner.sh .github/actions/mac-runner/route.sh
+      - name: The projects files
+        run: sh .github/actions/mac-runner/route.sh check --strict projects/*.json
+      - name: Tests, by dash and by bash
+        run: |
+          for sh in dash bash; do
+            echo "--- as sh: $sh"
+            TEST_SH=$sh python3 -m unittest discover -s mac/tests -v
+            TEST_SH=$sh python3 -m unittest discover -s .github/actions/mac-runner/tests -v
+          done
 
   ci:
     if: always()

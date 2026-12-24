@@ -1,0 +1,12 @@
+{
+  "repo": "MojoKata/HudKata",
+  "trusted": ["dongryphon", "donclaudio777"],
+  "macs": ["intel"],
+  "labels": {
+    "apple-silicon": ["self-hosted", "hudkata-mac"],
+    "intel": ["self-hosted", "hudkata-mac-intel"]
+  },
+  "workflow": ".github/workflows/ci.yml",
+  "jobs": ["unit", "macos"],
+  "branch": "master"
+}
