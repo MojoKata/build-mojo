@@ -168,9 +168,7 @@ in it); Tart itself stays if it was yours. The script records the golden VM
 it clones (`~/.build-mojo/mac/vm`) and configures, resizes, stops or deletes no other, stopping
 at a VM of that name it didn't make (`BUILD_MOJO_VM` names another), and deletes only the clones and
 runners it made; `--remove` deletes the image from Tart's cache only if that clone pulled it, not
-one that was there already. A VM the script made before per-job clones, which ran every job in
-turn, is deleted and cloned again from the image the first time the new script sets up, and its one
-runner, `hudkata-mac`, deregistered.
+one that was there already.
 
 ## The organization and its token
 
@@ -234,17 +232,8 @@ no job asks for, deleted at once), and stops with what to do when it can't. When
 expires, the loop gets no runner (`~/.build-mojo/mac/loop.log`: "GitHub gave no just-in-time
 runner"): make another and sign in with it again.
 
-**A Mac set up for one repository** (its runners MojoKata/HudKata's own, before the organization
-step; `--status` says so) is moved by its next `mac/runner.sh`, `--stop` or `--remove`: its loop
-stopped, its runners on the repository deleted while the token can, then the organization recorded.
-Deleting a repository's runner needs the repository's administration, which the organization's token
-hasn't: with it, whether one of them runs a job can't be told, so the move stops until it's run with
-`--force` (once no job runs on the Mac), and names the runners left for you to delete (the
-repository's Settings > Actions > Runners), or for GitHub, which deletes a just-in-time runner
-offline for a day. The repository's variables (`HUDKATA_MAC_RUNNER`, `HUDKATA_MAC_RUNNER_INTEL`,
-`HUDKATA_MAC_TRUSTED`) are left as they are, for you to delete once the repository routes by
-build-mojo's action; `BUILD_MOJO_REPO` and `BUILD_MOJO_MAC_TRUSTED` are refused, as the projects files
-say all they said.
+`BUILD_MOJO_REPO` and `BUILD_MOJO_MAC_TRUSTED`, from before the organization step, are refused, as
+the projects files say all they said.
 
 ## The projects on a Mac
 
@@ -396,11 +385,11 @@ it. So the Mac does the NAT itself, and pf sees each packet in on the bridge bef
   (`BUILD_MOJO_FUSION_DNS`), through the NAT, so nothing of the Mac's answers it.
 
 Nothing changes in the VMs themselves: they stay on DHCP. The golden VM's setup checks, over SSH,
-that its route is the Mac's side and that it reaches GitHub. A golden VM made on Fusion's NAT is moved
-by the next `mac/runner.sh` or `--probe`, with no step by hand: its adapter is set to `hostonly`
-while it's off (`ethernet0.connectionType`, as Fusion writes it for "Private to my Mac"; another
-vmnet is `custom` with `ethernet0.vnet`), it's set up again over SSH, and its snapshot is taken
-again. The clones get the same adapter.
+that its route is the Mac's side and that it reaches GitHub. The script makes the golden VM with its
+adapter on that network (`ethernet0.connectionType` `hostonly`, as Fusion writes it for "Private to
+my Mac"; another vmnet is `custom` with `ethernet0.vnet`), and the clones get the same adapter. It
+moves no VM: a golden VM found on another network (its adapter changed by hand) stops `mac/runner.sh`
+and `--probe`, saying how to put it back.
 
 *The rules*, for traffic the VMs start:
 

@@ -58,15 +58,7 @@
 # its runners and that group, and no repository's variable. A Mac serves one organization: setting
 # it up and --probe record it (~/.build-mojo/mac/org), with this Mac's ID (~/.build-mojo/mac/mac-id:
 # its name, below, and a random part), which its runners' names start with, so no two Macs' clash
-# and --remove deletes its own alone; a run naming another organization stops. A Mac set up before
-# the organization step, its runners one repository's own (~/.build-mojo/mac/repo, or MojoKata/HudKata
-# before that record), is moved by setting it up, --stop or --remove: its loop stopped (as above),
-# its runners on the repository deleted while the token can (that needs the repository's
-# administration, which the organization's token hasn't: with it, whether one runs a job can't be
-# told, so this stops until --force, and the rest are named for the owner to delete, or for GitHub,
-# which deletes a just-in-time runner offline for a day), then the organization recorded. The
-# repository's variables (HUDKATA_MAC_RUNNER, HUDKATA_MAC_RUNNER_INTEL, HUDKATA_MAC_TRUSTED) are left
-# for the owner to delete.
+# and --remove deletes its own alone; a run naming another organization stops.
 #
 # The projects: build-mojo's projects/*.json, each a project's repository, its trusted logins, the
 # Macs that take its jobs (`macs`: apple-silicon, intel; this Mac's name by its chip), each Mac's
@@ -111,9 +103,8 @@
 #      tools, and SIP off, as their image templates make it (github.com/cirruslabs/macos-image-templates).
 #      Its size is set from the variables below; its disk only ever grows. The script records the VM
 #      it clones (~/.build-mojo/mac/vm) and configures, resizes, stops or deletes no other: a VM
-#      of that name it didn't make stops it. A VM it made before per-job clones, which ran every job in
-#      turn, is deleted and cloned again from the image, as those jobs could have left anything in it.
-#      --remove deletes the image from Tart's cache only if the script's clone pulled it.
+#      of that name it didn't make stops it. --remove deletes the image from Tart's cache only if the
+#      script's clone pulled it.
 #   4. The golden VM started headless (`tart run --no-graphics`, on Softnet), its IP (`tart ip`), then
 #      SSH as the image's documented user, admin (password admin): once with the password, to put a
 #      key of the script's own in, then with that key; step 5 then turns off the VM's password and
@@ -252,9 +243,9 @@
 #      what Cirrus Labs' image templates did for Tart, which the script prints (and README.md says):
 #      SIP off at the installer (csrutil disable), macOS installed, the account admin with the
 #      password admin, and Remote Login on; it waits up to 3 hours for the VM's SSH.
-#   3, 4. The golden VM's adapter on the host-only network (the network, above), moved there while
-#      it's off if it was on Fusion's NAT, and its snapshot taken again; in it, over SSH, its route
-#      checked to be the Mac's side, from Fusion's DHCP. The VM's IP from VMware Tools in it (`vmrun
+#   3, 4. The golden VM's adapter on the host-only network (the network, above), as it's made (one
+#      found on another stops it, which moves no VM); in it, over SSH, its route checked to be the
+#      Mac's side, from Fusion's DHCP. The VM's IP from VMware Tools in it (`vmrun
 #      getGuestIPAddress`), else from Fusion's DHCP lease for its MAC (that network's leases), and the
 #      golden VM started headless (`vmrun start ... nogui`) once it's been set up.
 #   6. Once it's shut down, the install image detached and deleted, and a snapshot of it taken,
@@ -271,12 +262,10 @@
 set -eu
 
 # --- what it pins and makes ---------------------------------------------------------------------
-# The organization whose projects it serves (the organization, above), the runner group its runners
-# are in there, and the repository a Mac set up before the organization step served when it has no
-# record of one
+# The organization whose projects it serves (the organization, above), and the runner group its
+# runners are in there
 ORG=${BUILD_MOJO_ORG:-MojoKata}
 GROUP_NAME=build-mojo
-REPO_BEFORE=MojoKata/HudKata
 TART_VERSION=2.43.0
 TART_URL=https://github.com/openai/tart/releases/download/$TART_VERSION/tart.tar.gz
 TART_SHA256=5816bc7d7c292bea1255a0f6a394d3765b07fe776ed899cf8e8de4459a2c1411
@@ -356,9 +345,6 @@ IDLE=${BUILD_MOJO_JIT_IDLE:-60}
 JOB_LIMIT=${BUILD_MOJO_JOB_LIMIT:-60}
 # The slots: the two macOS VMs macOS's licence lets a Mac run at once (two runners at once, above)
 SLOTS=2
-# The one runner the script registered before per-job clones, on Apple silicon, with the repository:
-# moving a Mac to the organization deregisters it
-OLD_RUNNER=hudkata-mac
 # Each clone's runner's labels: the ones config.sh gives a Mac's runner, then the projects' for this
 # Mac (the projects, above)
 BASE_LABELS="self-hosted macOS $ARCH_LABEL"
@@ -1280,8 +1266,8 @@ nap() {
 
 # The golden VM this script made, recorded in its state folder as it clones it: it configures,
 # resizes, stops and deletes no other, as a VM of the same name may be someone else's. GOLDEN records
-# one made for per-job clones, which no job ran in; READY, that its setup finished and it shut down
-# cleanly, so the loop clones it.
+# that golden_make made or found it; READY, that its setup finished and it shut down cleanly, so the
+# loop clones it.
 OWNED=$STATE/vm
 GOLDEN=$STATE/golden
 READY=$STATE/ready
@@ -1289,10 +1275,9 @@ READY=$STATE/ready
 # its SSH took the image's password.
 BY_HAND=$STATE/by-hand
 # The organization it serves (the organization, above), recorded as setup or --probe claims the VM;
-# before the organization step, the one repository it served; and this Mac's ID, which its runners'
-# names start with, so no two Macs' clash in the organization and --remove deletes its own alone
+# and this Mac's ID, which its runners' names start with, so no two Macs' clash in the organization
+# and --remove deletes its own alone
 ORG_RECORD=$STATE/org
-SERVES=$STATE/repo
 MAC_ID_FILE=$STATE/mac-id
 ours() { [ -f "$OWNED" ] && [ "$(cat "$OWNED")" = "$VM" ]; }
 by_hand_done() { [ "$(cat "$BY_HAND" 2>/dev/null)" = "$VM" ]; }
@@ -1312,12 +1297,6 @@ same_vm() {
     if [ -f "$OWNED" ] && ! ours; then
         die "this script's VM is $(cat "$OWNED"), not $VM: run it with BUILD_MOJO_VM=$(cat "$OWNED")"
     fi
-}
-# The repository whose own runners this Mac's were, set up before the organization step: its record,
-# else, with a golden VM and no record of the organization, REPO_BEFORE (set up before the record);
-# none once it's moved (migrate, below)
-before_org() {
-    if [ -f "$SERVES" ]; then cat "$SERVES"; elif [ -f "$OWNED" ] && [ ! -f "$ORG_RECORD" ]; then echo "$REPO_BEFORE"; fi
 }
 same_org() {
     if [ -f "$ORG_RECORD" ] && [ "$(cat "$ORG_RECORD")" != "$ORG" ]; then
@@ -1345,8 +1324,7 @@ claim() {
         fi
     fi
     mkdir -p "$STATE"
-    # (a Mac set up before the organization step keeps its record until it's moved: migrate)
-    if [ -z "$(before_org)" ]; then echo "$ORG" > "$ORG_RECORD"; fi
+    echo "$ORG" > "$ORG_RECORD"
     mac_id > /dev/null
 }
 
@@ -1401,8 +1379,7 @@ projects_record() {
 }
 
 # --- the organization's runner group and runners (the organization, above) ----------------------
-# Where the runners are, for GitHub's API: the organization's (a Mac set up before it: its
-# repository's, while it's moved, migrate)
+# Where the runners are, for GitHub's API: the organization's
 RUNNERS_AT=orgs/$ORG/actions
 # The group the runners are in, as setting it up last found it (GROUP_RECORD): build-mojo, the
 # script's own for the projects' repositories alone, or default, the organization's Default group,
@@ -1633,56 +1610,6 @@ hold() {
         [ -n "$FORCE" ] && return
         die "a runner of this script's is running a job (its job fails if its clone stops), or GitHub didn't let it be deleted (above): again once it's done, or with --force"
     fi
-}
-
-# A Mac set up before the organization step, its runners registered with one repository: moved to
-# the organization. Its watchdog and loop stopped (as hold, if a runner of its runs a job: deleting
-# one at the repository needs the repository's administration, which the organization's token
-# hasn't, so with it, whether one runs can't be told and this stops, until --force), its runners on
-# the repository deleted where the token can, and the rest named for the owner to delete (or leave:
-# GitHub deletes a just-in-time runner offline for a day). The repository's variables stay as they
-# are, for the owner to delete once the repository routes by build-mojo's action; the organization
-# is recorded.
-migrate() {
-    old=$(before_org)
-    [ -n "$old" ] || return 0
-    say "this Mac's runners were $old's own, from before the organization step: it moves to $ORG's (its loop stopped, and its runners on $old deleted where the token can)"
-    RUNNERS_AT=repos/$old/actions
-    if busy && [ -z "$FORCE" ]; then
-        die "a runner of this script's on $old is running a job, or can't be told (the token may not administer $old, above): again once no job runs on this Mac, with --force"
-    fi
-    watchdog_off
-    loop_off
-    left=
-    k=1
-    while [ "$k" -le "$SLOTS" ]; do
-        left="$left $(cat "$STATE/runners$(slot_suffix "$k")" 2>/dev/null || true)"
-        rm -f "$STATE/runners$(slot_suffix "$k")"
-        k=$((k + 1))
-    done
-    if [ "$BACKEND" = tart ]; then
-        if r=$(gh api --paginate "repos/$old/actions/runners" \
-            --jq ".runners[] | select(.name == \"$OLD_RUNNER\") | .id" 2>/dev/null); then
-            for id in $r; do
-                if gh api -X DELETE "repos/$old/actions/runners/$id" > /dev/null 2>&1; then
-                    say "the runner $OLD_RUNNER, from before per-job clones, is deregistered"
-                else
-                    left="$left $id"
-                fi
-            done
-        else
-            left="$left $OLD_RUNNER"
-        fi
-    fi
-    RUNNERS_AT=orgs/$ORG/actions
-    rm -f "$SERVES"
-    echo "$ORG" > "$ORG_RECORD"
-    # shellcheck disable=SC2086 # its words, on one line
-    left=$(printf '%s ' $left | sed 's/ $//')
-    if [ -n "$left" ]; then
-        say "for the owner: the runners $left on $old, from before, aren't deleted (the token can't administer $old): its Settings > Actions > Runners deletes them, or GitHub does within a day of their going offline"
-    fi
-    say "$old's variables (HUDKATA_MAC_RUNNER, HUDKATA_MAC_RUNNER_INTEL, HUDKATA_MAC_TRUSTED) stay as they are: the script sets none any more; delete them once $old routes its Mac jobs by build-mojo's action"
 }
 
 # --- the slots (two runners at once, above) -----------------------------------------------------
@@ -2118,8 +2045,7 @@ loop_on() {
 }
 
 # The loop stopped, and anything it left in every slot, whatever its count: its clone, its runner;
-# each slot then this process's, but one a --probe has, whose clone is its own. (The LaunchAgent of
-# the same name before per-job clones ran the one VM: its shell stops tart as launchd stops it.)
+# each slot then this process's, but one a --probe has, whose clone is its own.
 loop_off() {
     if loop_loaded; then launchctl bootout "gui/$(id -u)/$AGENT" || true; fi
     deadline=$(($(now) + 180))
@@ -2635,13 +2561,8 @@ golden_make() {
     if [ "$BACKEND" = fusion ]; then golden_make_fusion; else golden_make_tart; fi
 }
 
-# Tart's: one made for per-job clones, else cloned from the image
+# Tart's: cloned from the image, unless it's there
 golden_make_tart() {
-    if vm_exists "$VM" && ours && ! golden_made; then
-        say "the VM $VM ran every job in turn (before per-job clones), so a job could have left anything in it: it's cloned again from the image"
-        if vm_running "$VM"; then golden_stop || true; fi
-        "$TART" delete "$VM"
-    fi
     if ! vm_exists "$VM"; then
         say "the golden VM $VM, from $IMAGE (about 27 GB to download, unless Tart has it)"
         mkdir -p "$STATE"
@@ -2748,10 +2669,9 @@ sharedFolder.maxNum = "0"
 EOF
 }
 
-# Fusion's: made from the installer, with the install image as its CD; its snapshot deleted, so
-# what setup writes goes to its own disk, and taken again once it's ready (step 6); its adapter on
-# the host-only network (the network, above), which moves a golden VM made on Fusion's NAT, while
-# it's off
+# Fusion's: made from the installer, with the install image as its CD, its adapter on the host-only
+# network (the network, above); its snapshot deleted, so what setup writes goes to its own disk, and
+# taken again once it's ready (step 6)
 golden_make_fusion() {
     f=$(vmx "$VM")
     if ! vm_exists "$VM"; then
@@ -2764,17 +2684,23 @@ golden_make_fusion() {
         rm -f "$STATE/known_hosts" "$BY_HAND"
         "$VDISK" -c -s "${DISK}GB" -a lsilogic -t 0 "$d/$VM.vmdk" >/dev/null ||
             die "vmware-vdiskmanager couldn't make the disk (above)"
-        fusion_vmx "$VM" > "$f.new" && mv "$f.new" "$f"
+        fusion_vmx "$VM" > "$f.new" && vmx_net "$f.new" && mv "$f.new" "$f"
         echo "$VM" > "$OWNED"
     fi
     echo "$VM" > "$GOLDEN"
     if snapshot_ok; then
         fusion deleteSnapshot "$f" "$SNAPSHOT" || die "vmrun deleteSnapshot failed (above)"
     fi
-    if ! vm_running "$VM"; then
-        if ! vmx_on_net "$f"; then say "the golden VM's network adapter, onto Fusion's host-only network $VNET (from $(vmx_get "$f" ethernet0.connectionType))"; fi
-        vmx_size "$f" && vmx_net "$f"
-    fi
+    if ! vm_running "$VM"; then vmx_size "$f"; fi
+}
+
+# Fusion's golden VM of the script's, there, on the host-only network as golden_make_fusion makes it,
+# else it stops: a VM's adapter elsewhere was changed by hand, and the script moves no VM
+golden_net_ok() {
+    if [ "$BACKEND" != fusion ] || ! ours || ! vm_exists "$VM"; then return 0; fi
+    f=$(vmx "$VM")
+    vmx_on_net "$f" ||
+        die "the golden VM $VM isn't on Fusion's host-only network $VNET, as the script makes it (its .vmx, $f: ethernet0.connectionType $(vmx_get "$f" ethernet0.connectionType)$([ -z "$(vmx_get "$f" ethernet0.vnet)" ] || echo ", ethernet0.vnet $(vmx_get "$f" ethernet0.vnet)")), and the script moves no VM: put its network adapter back on $VNET in Fusion's Virtual Machine > Settings > Network Adapter while it's shut down (\"Private to my Mac\" is vmnet1), or mac/runner.sh --remove, then mac/runner.sh, makes it again"
 }
 
 # Fusion's golden VM in its window, for what you do in it once by hand (step 3), until its SSH
@@ -2926,10 +2852,10 @@ setup() {
         install_pf
     fi
     claim # before the loop is stopped: a VM not this script's leaves it as it is
+    golden_net_ok
     if [ -d "$SET_UP" ] && c=$(projects_changed) && [ -n "$c" ]; then
         say "the projects files changed since the golden VM was set up ($c): it's set up again with them"
     fi
-    migrate
     # the token's checks, and the group as the projects say, before the loop stops
     group_sync
     jit_check
@@ -3107,6 +3033,7 @@ probe() {
         install_pf
     fi
     claim
+    golden_net_ok
     # a slot for its clone, beside the loop's (the slots, above): with one clone of the loop's, the
     # other at once; with two, the first to finish its job, or whose runner has none, gives way
     slots_take one $(((JOB_LIMIT + 30) * 60)) ||
@@ -3192,8 +3119,6 @@ status() {
         echo "the Mac: $CHIP; Tart $TART_VERSION: $TART"
     fi
     echo "the organization: $ORG, $(group_said); this Mac: $MAC_NAME$([ ! -s "$MAC_ID_FILE" ] || echo ", its runners named $(cat "$MAC_ID_FILE")-<clone>")"
-    b=$(before_org)
-    if [ -n "$b" ]; then echo "set up before the organization step, its runners $b's own: mac/runner.sh moves it to $ORG's"; fi
     if [ -d "$SET_UP" ]; then
         r=$(mac_repos "$SET_UP")
         echo "the projects the golden VM was set up with that list this Mac: ${r:-none}; its runners' labels: $(runner_labels)"
@@ -3211,9 +3136,8 @@ status() {
     else
         if golden_ok; then g=ready
         elif [ "$BACKEND" = fusion ] && ! by_hand_done; then g="waiting for what you do in its window (mac/runner.sh says what)"
-        elif [ "$BACKEND" = fusion ] && ! vmx_on_net "$(vmx "$VM")"; then g="not on Fusion's host-only network $VNET (mac/runner.sh moves it)"
-        elif golden_made; then g="not set up (mac/runner.sh)"
-        else g="from before per-job clones (setup makes it again)"; fi
+        elif [ "$BACKEND" = fusion ] && ! vmx_on_net "$(vmx "$VM")"; then g="not on Fusion's host-only network $VNET, as the script makes it: changed by hand? (mac/runner.sh says what to do)"
+        else g="not set up (mac/runner.sh)"; fi
         echo "golden VM $VM: $g, $(vm_running "$VM" && echo running || echo "shut down")"
     fi
     if [ "$BACKEND" = fusion ]; then
@@ -3263,7 +3187,6 @@ status() {
 stop() {
     same_vm
     same_org
-    migrate
     watchdog_off
     hold
     loop_off
@@ -3274,7 +3197,6 @@ stop() {
 remove() {
     same_vm
     same_org
-    migrate
     watchdog_off
     hold
     loop_off

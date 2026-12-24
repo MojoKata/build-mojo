@@ -1,11 +1,11 @@
 """mac/runner.sh's choice of tool by the Mac's chip (Tart on Apple silicon, VMware Fusion on Intel),
 --probe's calls to Fusion's vmrun on an Intel Mac, Fusion's host-only network, pf anchor and its
 LaunchDaemon (its rules and NAT, IP forwarding, the route and DNS in Fusion's DHCP, its status, what
-makes the clones isolated, the golden VM moved off Fusion's NAT, and the loop's refusal while they
-aren't), the organization it serves (BUILD_MOJO_ORG: its runner group, kept to the projects files'
-repositories, just-in-time runners there with the labels of the projects that list the Mac, the
-guard and the projects files given to the golden VM, a Mac set up for one repository's runners
-moved, and no repository's variable written), and the loop's slots (BUILD_MOJO_RUNNER_COUNT: one or
+makes the clones isolated, a golden VM off the host-only network refused, and the loop's refusal
+while they aren't), the organization it serves (BUILD_MOJO_ORG: its runner group, kept to the
+projects files' repositories, just-in-time runners there with the labels of the projects that list
+the Mac, the guard and the projects files given to the golden VM, and no repository's variable
+written), and the loop's slots (BUILD_MOJO_RUNNER_COUNT: one or
 two clones at once, each its own, and --probe's beside them), against stand-ins for macOS's, gh's
 (fake_gh.py, GitHub's API as a state file), ssh's, pf's and Fusion's commands that log how they're
 called. $TEST_SH names the shell that `sh` is for the script (bash or dash; the system's sh when not
@@ -460,21 +460,22 @@ class MacRunner(unittest.TestCase):
         path = os.path.join(self.stub_dir, "forwarding")
         return read(path).strip() if os.path.exists(path) else "0"
 
-    def golden_ready(self, connection="hostonly", org="MojoKata"):
+    def golden_ready(self, connection="hostonly", vnet=None):
         """Fusion's golden VM as setting it up leaves it: made, set up with the projects files,
-        shut down, its snapshot taken, on the network CONNECTION, for the organization ORG (None: as
-        a Mac set up before the organization step, with no record of one)."""
+        shut down, its snapshot taken, on the network CONNECTION (and VNET, for a custom one), for
+        the organization MojoKata."""
         os.makedirs(os.path.dirname(self.golden))
         with open(self.golden, "w") as f:
             f.write(f'displayName = "build-mojo-mac"\nethernet0.connectionType = "{connection}"\n')
+            if vnet is not None:
+                f.write(f'ethernet0.vnet = "{vnet}"\n')
         for record in ("vm", "golden", "ready", "by-hand"):
             with open(os.path.join(self.state, record), "w") as f:
                 f.write(VM + "\n")
         for f in ("id_ed25519", "id_ed25519.pub", "known_hosts"):
             open(os.path.join(self.state, f), "w").close()
-        if org is not None:
-            self.write(os.path.join(self.state, "org"), org + "\n")
-            self.write(os.path.join(self.state, "mac-id"), "intel-0a1b2c3d\n")
+        self.write(os.path.join(self.state, "org"), "MojoKata\n")
+        self.write(os.path.join(self.state, "mac-id"), "intel-0a1b2c3d\n")
         shutil.copytree(self.projects, os.path.join(self.state, "projects"))
 
     def test_apple_silicon_is_tarts_and_intel_fusions(self):
@@ -809,37 +810,41 @@ class MacRunner(unittest.TestCase):
         self.write(self.networking, NETWORKING.replace("VNET_1_", "VNET_2_"))
         os.makedirs(os.path.join(self.tmp.name, "vmnet2"))
         self.write(os.path.join(self.tmp.name, "vmnet2", "dhcpd.conf"), DHCPD)
-        self.pf_installed(BUILD_MOJO_FUSION_VNET="vmnet2")
+        self.golden_ready(connection="custom", vnet="vmnet2")
+        probe = self.run_script("intel", "--probe", BUILD_MOJO_FUSION_VNET="vmnet2")
+        self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
         self.assertEqual(read(self.dhcpd), DHCPD)
         self.assertIn("option routers 172.16.41.1;", read(os.path.join(self.tmp.name, "vmnet2", "dhcpd.conf")))
         self.assertEqual(self.status()["vnet"], "vmnet2")
         started = read(os.path.join(self.stub_dir, "started.vmx"))
         self.assertIn('ethernet0.connectionType = "custom"', started)
         self.assertIn('ethernet0.vnet = "vmnet2"', started)
-        # the golden VM, on vmnet1 before, moved to it
-        self.assertIn('ethernet0.vnet = "vmnet2"', read(self.golden))
+        # a golden VM on vmnet1 isn't moved to it: it stops
+        shutil.rmtree(os.path.dirname(self.state))
+        self.golden_ready()
+        probe = self.run_script("intel", "--probe", BUILD_MOJO_FUSION_VNET="vmnet2")
+        self.assertEqual(probe.returncode, 1)
+        self.assertIn("the golden VM build-mojo-mac isn't on Fusion's host-only network vmnet2, as the script makes it "
+                      f"(its .vmx, {self.golden}: ethernet0.connectionType hostonly), and the script moves no VM",
+                      probe.stdout)
+        self.assertNotIn("vnet", read(self.golden))
 
-    def test_a_golden_vm_on_fusions_nat_is_moved(self):
-        # the golden VM as #12 left it, on Fusion's NAT, with its snapshot: not ready
+    def test_a_golden_vm_off_the_host_only_network_stops_it(self):
+        # its adapter changed by hand, onto Fusion's NAT: neither --probe nor setting it up moves it,
+        # and each stops before it changes anything
         self.golden_ready(connection="nat")
-        self.assertIn("not on Fusion's host-only network vmnet1", self.run_script("intel", "--status").stdout)
-        probe = self.run_script("intel", "--probe")
-        self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
-        self.assertIn("the golden VM's network adapter, onto Fusion's host-only network vmnet1 (from nat)", probe.stderr)
-        self.assertIn("ok    the golden VM build-mojo-mac: set up (steps 3 to 6)", probe.stdout)
-        # its adapter moved while it was off, its snapshot taken again after its setup over SSH, which
-        # checks its route is the Mac's side
-        golden = read(self.golden)
-        self.assertIn('ethernet0.connectionType = "hostonly"', golden)
-        self.assertNotIn('"nat"', golden)
-        vmrun = [c.split(" ", 3)[2] for c in self.calls("vmrun")]
-        self.assertLess(vmrun.index("deleteSnapshot"), vmrun.index("start"))
-        self.assertLess(vmrun.index("start"), vmrun.index("snapshot"))
-        self.assertLess(vmrun.index("snapshot"), vmrun.index("clone"))
-        self.assertIn("GW='172.16.41.1'", self.guest_script(having="vmware-resolutionSet"))
-        self.assertIn("ok    the probe: every step ok", probe.stdout)
-        # and ready now
-        self.assertIn("golden VM build-mojo-mac: ready", self.run_script("intel", "--status").stdout)
+        self.assertIn("golden VM build-mojo-mac: not on Fusion's host-only network vmnet1, as the script makes it",
+                      self.run_script("intel", "--status").stdout)
+        for args in (("--probe",), ()):
+            self.forget()
+            out = self.run_script("intel", *args)
+            self.assertEqual(out.returncode, 1, args)
+            self.assertIn("the golden VM build-mojo-mac isn't on Fusion's host-only network vmnet1, as the script makes "
+                          f"it (its .vmx, {self.golden}: ethernet0.connectionType nat), and the script moves no VM: put "
+                          "its network adapter back on vmnet1", out.stdout + out.stderr, args)
+            self.assertIn('ethernet0.connectionType = "nat"', read(self.golden))
+            self.assertEqual([c for c in self.calls("vmrun") if c.split()[2] != "listSnapshots"], [], args)
+            self.assertFalse(any("bootout gui/" in c for c in self.calls("launchctl")), args)
 
     def loop_until(self, said, **more):
         """The loop, run until it says SAID (or 30 seconds), then stopped: what it said."""
@@ -1203,8 +1208,9 @@ class MacRunner(unittest.TestCase):
     def test_the_golden_vm_gets_the_rule_and_the_projects_and_its_guard_uses_them(self):
         self.project("other", repo="MojoKata/Other", macs=["apple-silicon"],
                      labels={"apple-silicon": ["self-hosted", "other-mac"]})
-        # a golden VM that isn't ready (on Fusion's NAT): --probe sets it up
-        self.golden_ready(connection="nat")
+        # a golden VM that isn't ready: --probe sets it up
+        self.golden_ready()
+        os.remove(os.path.join(self.state, "ready"))
         probe = self.run_script("intel", "--probe")
         self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
         sent = self.guest_script(having="vmware-resolutionSet")
@@ -1283,74 +1289,6 @@ class MacRunner(unittest.TestCase):
         self.assertEqual(len(self.get_github()["groups"]), 2)
         self.no_writes_but_runners()
         self.assertFalse(any("runner-groups" in c and " -X " in c for c in self.calls("gh")), self.calls("gh"))
-
-    def old_mac(self, recorded=True, deny=False):
-        """A Mac set up before the organization step: its golden VM, its loop's runner 101 with the
-        repository (recorded, or from before the record), and HudKata's variables there."""
-        self.golden_ready(org=None)
-        if recorded:
-            self.write(os.path.join(self.state, "repo"), "MojoKata/HudKata\n")
-        self.write(os.path.join(self.state, "runners"), "101\n")
-        state = self.get_github()
-        state["runners"] = {"repos/MojoKata/HudKata": {
-            "101": {"name": "build-mojo-mac-job-20261223-010101", "status": "online", "busy": False}}}
-        if deny:
-            state["deny"] = ["repos/MojoKata/HudKata/actions/runners"]
-        self.set_github(state)
-
-    def test_a_mac_set_up_for_one_repository_moves_to_the_organization(self):
-        for recorded in (True, False):
-            with self.subTest(recorded=recorded):
-                self.old_mac(recorded=recorded)
-                self.assertIn("set up before the organization step, its runners MojoKata/HudKata's own: mac/runner.sh "
-                              "moves it to MojoKata's", self.run_script("intel", "--status").stdout)
-                out = self.run_script("intel", "--stop")
-                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-                self.assertIn("this Mac's runners were MojoKata/HudKata's own, from before the organization step: it "
-                              "moves to MojoKata's", out.stderr)
-                self.assertIn("api -X DELETE repos/MojoKata/HudKata/actions/runners/101", self.calls("gh"))
-                self.assertEqual(self.get_github()["runners"]["repos/MojoKata/HudKata"], {})
-                self.assertEqual(self.record("org"), "MojoKata")
-                self.assertIsNone(self.record("repo"))
-                self.assertIsNone(self.record("runners"))
-                self.assertNotIn("for the owner", out.stderr)
-                self.assertIn("MojoKata/HudKata's variables (HUDKATA_MAC_RUNNER, HUDKATA_MAC_RUNNER_INTEL, "
-                              "HUDKATA_MAC_TRUSTED) stay as they are", out.stderr)
-                self.no_writes_but_runners()
-                # moved: once
-                self.forget()
-                out = self.run_script("intel", "--stop")
-                self.assertNotIn("moves to", out.stderr)
-                shutil.rmtree(os.path.dirname(self.state))
-
-    def test_a_move_the_token_cant_finish_is_left_for_the_owner(self):
-        self.old_mac(deny=True)
-        # whether its runner runs a job can't be told: it stops, until --force
-        out = self.run_script("intel", "--stop")
-        self.assertEqual(out.returncode, 1)
-        self.assertIn("a runner of this script's on MojoKata/HudKata is running a job, or can't be told (the token may "
-                      "not administer MojoKata/HudKata, above): again once no job runs on this Mac, with --force", out.stderr)
-        self.assertEqual(self.record("repo"), "MojoKata/HudKata")
-        out = self.run_script("intel", "--stop", "--force")
-        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertIn("for the owner: the runners 101 on MojoKata/HudKata, from before, aren't deleted (the token can't "
-                      "administer MojoKata/HudKata): its Settings > Actions > Runners deletes them", out.stderr)
-        self.assertEqual(self.record("org"), "MojoKata")
-        self.assertIsNone(self.record("runners"))
-
-    def test_setting_it_up_moves_an_old_mac_then_serves_the_organization(self):
-        self.pf_installed()
-        os.remove(os.path.join(self.state, "org"))
-        self.write(os.path.join(self.state, "repo"), "MojoKata/HudKata\n")
-        out = self.run_script("intel")
-        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertIn("it moves to MojoKata's", out.stderr)
-        self.assertEqual(self.record("org"), "MojoKata")
-        plist = read(os.path.join(self.home, "Library", "LaunchAgents", "com.mojokata.build-mojo.mac.runner.plist"))
-        self.assertIn("<key>BUILD_MOJO_ORG</key><string>MojoKata</string>", plist)
-        self.assertNotIn("BUILD_MOJO_REPO", plist)
-        self.assertNotIn("TRUSTED", plist)
-        self.no_writes_but_runners()
 
     def test_no_variable_is_written_anywhere(self):
         self.pf_installed()
