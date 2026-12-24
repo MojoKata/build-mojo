@@ -5,8 +5,8 @@
 # are short (README.md). Run it in Terminal on an Apple silicon Mac on macOS 26, logged in (Tart
 # needs the login session and its keychain), with gh logged in as an admin of the repository it
 # serves (the repository, below). It needs nothing else: macOS's own curl, shasum, ssh and jq, and
-# your password for sudo once (step 2). On an Intel Mac it runs the VMs with VMware Fusion instead,
-# but no job yet (Intel, below).
+# your password for sudo once (step 2). On an Intel Mac it runs the VMs with VMware Fusion instead
+# (Intel, below).
 #
 #     mac/runner.sh            set it up, or again after a change: each step below checks first
 #     mac/runner.sh --status   the golden VM, the loop, its clone and runner, and the switch
@@ -14,6 +14,7 @@
 #                              and its clone deleted
 #     mac/runner.sh --remove   the same, then the golden VM and the image (if the script made the one
 #                              and pulled the other), Softnet, its key and the script's Tart deleted
+#                              (on Intel, the pf anchor and its LaunchDaemon in Softnet's place)
 #     mac/runner.sh --probe    the golden VM set up (steps 3 to 6), or the one there if it's ready,
 #                              then a clone of it started headless and checked, each step ok or FAIL
 #                              with what to do, and deleted: its IP, its SSH, what step 5 put in it,
@@ -111,6 +112,33 @@
 # grade NAT, and Tailscale's addresses), multicast (224/4) or any of the Mac's own addresses; the
 # Mac's SSH into it stays open. Softnet passes no IPv6 at all.
 #
+# On Fusion (Intel, below), which has no Softnet, pf stands in for it: the anchor com.apple/build-mojo,
+# under the anchor "com.apple/*" that macOS's /etc/pf.conf already names (so that file isn't edited),
+# holds rules for Fusion's NAT network, vmnet8: its subnet from Fusion's networking file
+# ($BUILD_MOJO_FUSION_NETWORKING, /Library/Preferences/VMware Fusion/networking), the Mac's side of it
+# the subnet's first address, and its interface the one with that address in ifconfig (vmnet's
+# bridge, named on each Mac as vmnet makes it: bridge101 on the owner's). From the VMs, the rules
+# pass DHCP and DNS to the Mac's side, which answers them, and the internet, which vmnet's NAT carries
+# (GitHub, crates.io, PyPI and the rest, by address as Softnet's are); they refuse at once (a reset,
+# so a job fails fast) anything else to the Mac's side or to any of the Mac's own addresses, and
+# anything to 10/8, 172.16/12, 192.168/16, 169.254/16, 100.64/10, loopback, multicast, broadcast and
+# the rest of IANA's ranges that aren't the internet (Softnet's default); and they drop IPv6 and any
+# packet from an address that isn't a VM's. The Mac's own connections to the VMs (its SSH) pass,
+# their replies by pf's state, and nothing from the local network reaches a VM. A
+# LaunchDaemon of root's, com.mojokata.build-mojo.mac.pf, which setting it up and --probe install
+# with sudo once (step 2), keeps it so: at load and every 60 s it finds the network as above, loads
+# the rules again if pf's differ, keeps pf enabled by a hold of its own (pfctl -E's token), and
+# writes what it did, readable by all, to /var/run/build-mojo-pf.status (the time, the interface, the
+# subnet, the gateway, the rules' SHA-256, pf enabled; or an error). Its program, a copy of the
+# script's own text, is root's in /Library/Application Support/build-mojo (not /usr/local, which
+# Homebrew gives you) and checked by its SHA-256, as Softnet is. The loop clones only while that
+# status is under 3 minutes old, has no error, and is for the network as Fusion has it now, with the
+# rules this script makes for it; and before a clone's runner, it checks from inside the clone that
+# the clone can't connect to the Mac (at its side of Fusion's network and at its address on the local
+# network, on SSH's port and on another it listens on) nor to the local network's router, else the
+# clone gets no runner. `sudo pfctl -a com.apple/build-mojo -s rules` shows the rules as pf has them,
+# and --probe checks them from a clone.
+#
 # The guard: the runner runs a job only from ci.yml's `unit` and `macos` jobs of the repository, on
 # a push to master, a run by hand by one of the trusted logins below, or a pull request by the
 # repository's owner (author association OWNER) or by a trusted login from a trusted login's
@@ -127,7 +155,8 @@
 # same, from step 4 on: the runner, the guard, the grants, the loop and the watchdog, for the Intel
 # Mac's jobs (macos-26-intel), its runners labelled X64 and hudkata-mac-intel and its switch
 # HUDKATA_MAC_RUNNER_INTEL, which ci.yml doesn't read yet. Its steps differ in these:
-#   1, 2. VMware Fusion, opened once (it asks for your password for its helpers); no Softnet.
+#   1, 2. VMware Fusion, opened once (it asks for your password for its helpers); in Softnet's place,
+#      the pf anchor's LaunchDaemon (the network, above), sudo asking for your password once.
 #   3. The golden VM, made from Apple's installer, /Applications/Install macOS Tahoe.app (or
 #      $BUILD_MOJO_MACOS_INSTALLER; softwareupdate --fetch-full-installer --full-installer-version 26.x
 #      downloads it), as there's no pinned Intel image like Cirrus Labs': an install image from it
@@ -142,12 +171,13 @@
 #      headless (`vmrun start ... nogui`) once it's been set up.
 #   6. Once it's shut down, the install image detached and deleted, and a snapshot of it taken,
 #      build-mojo-ready, which each clone is linked to: a clone takes only what its job writes.
-#   7. a. `vmrun clone ... linked -snapshot=build-mojo-ready`; b. `vmrun start ... nogui`; f. `vmrun stop
-#      ... hard`, then `vmrun deleteVM`. But the loop runs no job on Fusion yet (the network, below).
-# Fusion has no Softnet: its clones are on Fusion's NAT, NOT isolated from the Mac's local network or
-# its own services. Until a packet filter stands in for Softnet, setting it up stops once the golden
-# VM is ready, the loop doesn't start, and --probe and --status say so; the guard would still refuse
-# any job not of the repository's trusted logins.
+#   7. a. `vmrun clone ... linked -snapshot=build-mojo-ready`; b. `vmrun start ... nogui`; c. then the
+#      pf anchor for the clone's network, and the clone's checks of it (the network, above), before
+#      its runner; f. `vmrun stop ... hard`, then `vmrun deleteVM`.
+# Fusion has no Softnet: its clones are on Fusion's NAT, kept off the Mac's local network and its own
+# services by the pf anchor (the network, above). While that can't be shown, setting it up stops once
+# the golden VM is ready, the loop runs no job, and --probe and --status say why; the guard would
+# still refuse any job not of the repository's trusted logins.
 #
 # A failed download stops it, naming the host that refused it.
 set -eu
@@ -258,6 +288,20 @@ WATCHDOG_PLIST=$HOME/Library/LaunchAgents/$WATCHDOG.plist
 # The network (above), as Softnet's rules (its `softnet --help`): what the VM may and may not reach
 NET_ALLOW='in proto tcp @host port 22,out proto udp @host port 53,out proto tcp @host port 53'
 NET_BLOCK='out @host,out 10.0.0.0/8,out 172.16.0.0/12,out 192.168.0.0/16,out 169.254.0.0/16,out 100.64.0.0/10,out 224.0.0.0/4'
+# Fusion's stand-in for Softnet (Intel, below): the pf anchor, the LaunchDaemon that keeps it loaded,
+# its program (a root's copy of pf_program, below), the hold on pf it keeps, its status and its log,
+# and Fusion's networking file, where its NAT network is. BUILD_MOJO_PF_ROOT is the tests' stand-in
+# for /, and nothing else's.
+PF_ANCHOR=com.apple/build-mojo
+PF_LABEL=com.mojokata.build-mojo.mac.pf
+PF_ROOT=${BUILD_MOJO_PF_ROOT:-}
+PF_DIR="$PF_ROOT/Library/Application Support/build-mojo"
+PF_PROGRAM=$PF_DIR/pf.sh
+PF_TOKEN=$PF_DIR/token
+PF_PLIST=$PF_ROOT/Library/LaunchDaemons/$PF_LABEL.plist
+PF_STATUS=$PF_ROOT/var/run/build-mojo-pf.status
+PF_LOG=$PF_ROOT/var/log/build-mojo-pf.log
+NETWORKING=${BUILD_MOJO_FUSION_NETWORKING:-/Library/Preferences/VMware Fusion/networking}
 # ------------------------------------------------------------------------------------------------
 
 say() { echo "mac/runner.sh: $*" >&2; }
@@ -279,6 +323,10 @@ case $REPO in
 esac
 case $IDLE$JOB_LIMIT in
     *[!0-9]*) die "BUILD_MOJO_JIT_IDLE, BUILD_MOJO_JOB_LIMIT: minutes, not '$IDLE' and '$JOB_LIMIT'" ;;
+esac
+# (pf_program writes them into its program, in single quotes)
+case $PF_ROOT$NETWORKING in
+    *[!A-Za-z0-9\ ._/-]*) die "BUILD_MOJO_FUSION_NETWORKING: a path of letters, digits, spaces and ._/-, not '$NETWORKING'" ;;
 esac
 
 ACTION=setup FORCE=
@@ -402,12 +450,376 @@ tart_run() {
         --net-softnet-allow="$NET_ALLOW" --net-softnet-block="$(net_block)" "$1"
 }
 
+# --- Fusion's network: a pf anchor in Softnet's place (the network, above) -----------------------
+# The LaunchDaemon's program, as root runs it, its paths written in: with no argument (launchd's
+# run, at load and every 60 s), the anchor's rules made for Fusion's NAT network as it is now and
+# loaded if what pf has differs, pf enabled (by a hold of its own, its token kept), and the status
+# written; "expect", what that status should say now (anyone may run it); "rules", the rules;
+# "remove", the anchor emptied and the hold given back. The script checks the installed copy against
+# this text by its SHA-256, so no job, and no change to the script not installed again, changes it.
+pf_program() {
+    sed -e "s|@ANCHOR@|$PF_ANCHOR|g" -e "s|@NETWORKING@|$NETWORKING|g" -e "s|@STATUS@|$PF_STATUS|g" \
+        -e "s|@TOKEN@|$PF_TOKEN|g" -e "s|@LABEL@|$PF_LABEL|g" <<'PF_EOF'
+#!/bin/sh
+# Written by mac/runner.sh (github.com/MojoKata/build-mojo), run as root by its LaunchDaemon
+# @LABEL@: the pf anchor @ANCHOR@, which keeps VMware Fusion's VMs off the Mac's
+# local network and its own services (the network, in mac/runner.sh's header). mac/runner.sh
+# --remove takes it away.
+set -u
+ANCHOR='@ANCHOR@'
+NETWORKING='@NETWORKING@'
+STATUS='@STATUS@'
+TOKEN='@TOKEN@'
+# What isn't the internet, which a VM may not reach: IANA's IPv4 ranges that aren't globally
+# reachable (as Softnet's default): "this network", 10/8, carrier-grade NAT (and Tailscale's), loopback,
+# link-local, 172.16/12, IETF and documentation ranges, 192.168/16, benchmarking (proxies' made-up
+# addresses), multicast, and the reserved ranges with broadcast
+NOT_INTERNET='0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 192.88.99.0/24 192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 203.0.113.0/24 224.0.0.0/4 240.0.0.0/4'
+NUM='function num(s,   a, i, v) {
+    if (split(s, a, ".") != 4) return -1
+    v = 0
+    for (i = 1; i <= 4; i++) { if (a[i] !~ /^[0-9]+$/ || a[i] + 0 > 255) return -1; v = v * 256 + a[i] }
+    return v
+}'
+
+# Fusion's NAT network, vmnet8 (the .vmx's connectionType "nat"), from its networking file, as
+# "SUBNET/BITS GATEWAY": the gateway, its first address, is the Mac's side of it
+nat_net() {
+    [ -r "$NETWORKING" ] || return 1
+    awk "$NUM"'
+    function dot(v) { return sprintf("%d.%d.%d.%d", int(v / 16777216), int(v / 65536) % 256, int(v / 256) % 256, v % 256) }
+    NF >= 2 && $(NF - 1) == "VNET_8_NAT" { nat = $NF }
+    NF >= 2 && $(NF - 1) == "VNET_8_HOSTONLY_SUBNET" { net = $NF }
+    NF >= 2 && $(NF - 1) == "VNET_8_HOSTONLY_NETMASK" { mask = $NF }
+    END {
+        n = num(net); m = num(mask)
+        if (nat != "yes" || n < 0 || m < 0) exit 1
+        size = 4294967296 - m
+        for (b = 0; 2 ^ b < size; b++) ;
+        if (2 ^ b != size || b < 2 || b > 24 || n % size != 0) exit 1
+        print dot(n) "/" (32 - b), dot(n + 1)
+    }' "$NETWORKING"
+}
+
+# The interfaces with the address GATEWAY: vmnet's bridge for the NAT network, whose name differs
+# from Mac to Mac (bridge101 on the owner's, Dec 24), and which may be there only while a VM runs
+nat_ifs() {
+    ifconfig | awk -v gw="$1" '/^[^ \t]/ { i = $1; sub(/:$/, "", i) } $1 == "inet" && $2 == gw { print i }'
+}
+
+# The Mac's own addresses that aren't in NOT_INTERNET, which the rules block too
+own() {
+    ifconfig | awk -v r="$NOT_INTERNET" "$NUM"'
+    BEGIN { k = split(r, rs, " "); for (j = 1; j <= k; j++) { split(rs[j], p, "/"); base[j] = num(p[1]); size[j] = 2 ^ (32 - p[2]) } }
+    $1 == "inet" {
+        v = num($2)
+        if (v < 0 || (v in seen)) next
+        seen[v] = 1
+        for (j = 1; j <= k; j++) if (int(v / size[j]) == int(base[j] / size[j])) next
+        print $2
+    }'
+}
+
+# The network now: NET, MAC (the gateway), IFACE (none while there's no interface with the gateway),
+# OWN; fails, WHY saying why, when it can't be told
+now_net() {
+    if ! n=$(nat_net); then
+        WHY="no NAT network (VNET_8) in Fusion's networking file, $NETWORKING"
+        return 1
+    fi
+    NET=${n% *} MAC=${n#* }
+    i=$(nat_ifs "$MAC" | tr '\n' ' ')
+    case $i in
+        '') IFACE=none ;;
+        *' '?*) WHY="more than one interface has $MAC, the NAT network's gateway: $i"; return 1 ;;
+        *) IFACE=${i% } ;;
+    esac
+    OWN=$(own | tr '\n' ' ')
+}
+
+# The rules, for the network now_net found. pf's state lets back what the Mac starts (its SSH into
+# a VM), and only that, as each VM's own packets are matched by the rules, in on the bridge.
+rules() {
+    macs=$MAC
+    for a in $OWN; do macs="$macs, $a"; done
+    not=$(echo "$NOT_INTERNET" | sed 's/ /, /g')
+    echo "# $ANCHOR, by mac/runner.sh: VMware Fusion's NAT network $NET, the Mac's side $MAC, on $IFACE"
+    echo "# What the Mac starts to the VMs (its SSH), and its replies, by its state; nothing else to them"
+    echo "pass out quick on ! lo0 inet from $MAC to $NET keep state"
+    echo "block return out quick on ! lo0 inet from ! $MAC to $NET"
+    if [ "$IFACE" != none ]; then
+        echo "# No IPv6 from the VMs (Softnet passes none either)"
+        echo "block drop in quick on $IFACE inet6 all"
+    fi
+    echo "# DHCP to the Mac's side, broadcast as a VM asks before it has an address"
+    echo "pass in quick on ! lo0 inet proto udp from { 0.0.0.0, $NET } port 68 to { $MAC, 255.255.255.255 } port 67 keep state"
+    if [ "$IFACE" != none ]; then
+        echo "# Nothing else from an address that isn't a VM's"
+        echo "block drop in quick on $IFACE inet from ! $NET to any"
+    fi
+    echo "# DNS to the Mac's side, which answers for the VMs; nothing else to the Mac's own addresses,"
+    echo "# nor to what isn't the internet"
+    echo "pass in quick on ! lo0 inet proto { udp, tcp } from $NET to $MAC port 53 keep state"
+    echo "block return in quick on ! lo0 inet from $NET to { $macs }"
+    echo "block return in quick on ! lo0 inet from $NET to { $not }"
+    echo "# The rest, the internet, which vmnet's NAT carries"
+    echo "pass in quick on ! lo0 inet from $NET to any keep state"
+}
+
+sha() { shasum -a 256 | cut -d' ' -f1; }
+field() { sed -n "s/^$1 //p" "$STATUS" 2>/dev/null; }
+
+# The status, from KEY VALUE lines on stdin, written whole
+status() {
+    cat > "$STATUS.new" && mv "$STATUS.new" "$STATUS"
+}
+# A failure: the status says it (and so the loop runs no job), and the log, when it's new
+fail() {
+    if [ "$(field error)" != "$1" ]; then echo "$(date '+%F %T'): $1"; fi
+    printf 'time %s\nerror %s\n' "$(date +%s)" "$1" | status
+    exit 1
+}
+
+apply() {
+    umask 022
+    now_net || fail "$WHY"
+    r=$(rules)
+    sum=$(printf '%s\n' "$r" | sha)
+    shown=$(pfctl -a "$ANCHOR" -s rules 2>/dev/null | sha)
+    if [ "$sum" != "$(field rules)" ] || [ "$shown" != "$(field shown)" ]; then
+        out=$(printf '%s\n' "$r" | pfctl -a "$ANCHOR" -f - 2>&1) || fail "pfctl didn't load the rules: $(echo "$out" | tr '\n' ' ')"
+        shown=$(pfctl -a "$ANCHOR" -s rules 2>/dev/null | sha)
+        echo "$(date '+%F %T'): loaded, for $NET on $IFACE: $sum"
+    fi
+    # a hold of its own on pf, so it stays enabled when others give theirs back
+    if [ ! -s "$TOKEN" ] || ! pfctl -s info 2>/dev/null | grep -q '^Status: Enabled'; then
+        t=$(pfctl -E 2>&1 | sed -n 's/^Token : *//p')
+        [ -n "$t" ] || fail "pfctl -E gave no token"
+        echo "$t" > "$TOKEN"
+        echo "$(date '+%F %T'): pf enabled, its token $t"
+    fi
+    pfctl -s info 2>/dev/null | grep -q '^Status: Enabled' || fail "pf isn't enabled, after pfctl -E"
+    printf 'time %s\ninterface %s\nsubnet %s\ngateway %s\nrules %s\nshown %s\npf enabled\n' \
+        "$(date +%s)" "$IFACE" "$NET" "$MAC" "$sum" "$shown" | status
+}
+
+case ${1:-} in
+    '') apply ;;
+    expect)
+        now_net || { echo "$WHY"; exit 1; }
+        printf 'interface %s\nsubnet %s\ngateway %s\nrules %s\n' "$IFACE" "$NET" "$MAC" "$(rules | sha)" ;;
+    rules) now_net || { echo "$WHY" >&2; exit 1; }; rules ;;
+    remove)
+        pfctl -a "$ANCHOR" -F all 2>/dev/null
+        if [ -s "$TOKEN" ]; then pfctl -X "$(cat "$TOKEN")" 2>/dev/null; fi
+        rm -f "$TOKEN" "$STATUS" "$STATUS.new" ;;
+    *) echo "$0: [expect | rules | remove]" >&2; exit 2 ;;
+esac
+PF_EOF
+}
+
+# The LaunchDaemon's plist: root's, at load and every 60 s
+pf_plist() {
+    cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>$PF_LABEL</string>
+    <key>ProgramArguments</key><array><string>/bin/sh</string><string>$PF_PROGRAM</string></array>
+    <key>RunAtLoad</key><true/>
+    <key>StartInterval</key><integer>60</integer>
+    <key>StandardOutPath</key><string>$PF_LOG</string>
+    <key>StandardErrorPath</key><string>$PF_LOG</string>
+</dict>
+</plist>
+EOF
+}
+
+sha256() { shasum -a 256 | cut -d' ' -f1; }
+# root's, and not writable by anyone else: "0 755" or "0 644", as stat says it
+root_mode() { [ -e "$1" ] && [ "$(stat -f '%u %Lp' "$1" 2>/dev/null)" = "0 $2" ]; }
+
+# The LaunchDaemon as install_pf installs it: its plist and its program root's, in folders only
+# root can change (else whoever could would have root's daemon run a program of theirs: not in
+# /usr/local, which Homebrew gives you), and its program this script's pf_program
+pf_installed() {
+    for d in "$PF_ROOT/Library" "$PF_ROOT/Library/Application Support" "$PF_DIR" "$(dirname "$PF_PLIST")"; do
+        root_mode "$d" 755 || return 1
+    done
+    root_mode "$PF_PROGRAM" 755 && root_mode "$PF_PLIST" 644 &&
+        [ "$(sha256 < "$PF_PROGRAM")" = "$(pf_program | sha256)" ] && pf_plist | cmp -s - "$PF_PLIST"
+}
+
+# KEY's value in the text TEXT of KEY VALUE lines
+kv() { printf '%s\n' "$2" | sed -n "s/^$1 //p"; }
+
+# Whether pf keeps Fusion's VMs off the Mac's network now: the LaunchDaemon installed, and its
+# status under 3 minutes old, with no error, pf enabled, for the network as Fusion has it now (its
+# subnet, the interface with its gateway, or none while there's none) and with the rules' SHA-256
+# this script makes for it. Else PF_PROBLEM says why, and PF_SOON is set when the LaunchDaemon is
+# to catch up within a minute (the network changed: vmnet makes and deletes its bridge as VMs start
+# and stop). PF_IF, PF_NET and PF_GW are the network's.
+PF_PROBLEM='' PF_SOON='' PF_IF='' PF_NET='' PF_GW='' PF_AT=''
+pf_isolated() {
+    PF_PROBLEM='' PF_SOON='' PF_IF='' PF_NET='' PF_GW='' PF_AT=''
+    if ! pf_installed; then
+        PF_PROBLEM="its pf LaunchDaemon, $PF_LABEL, isn't installed as this script installs it ($PF_PLIST, $PF_PROGRAM, root's, in folders only root can change): mac/runner.sh installs it (sudo, once)"
+        return 1
+    fi
+    if ! root_mode "$PF_STATUS" 644; then
+        PF_PROBLEM="$PF_LABEL has written no status, root's, at $PF_STATUS (its log: $PF_LOG)"
+        return 1
+    fi
+    st=$(cat "$PF_STATUS")
+    e=$(kv error "$st")
+    if [ -n "$e" ]; then PF_PROBLEM="$PF_LABEL says: $e"; return 1; fi
+    t=$(kv time "$st")
+    case $t in '' | *[!0-9]*) PF_PROBLEM="$PF_STATUS has no time"; return 1 ;; esac
+    age=$(($(now) - t))
+    if [ "$age" -ge 180 ] || [ "$age" -lt -60 ]; then
+        # (launchd runs it late after the Mac sleeps)
+        PF_PROBLEM="$PF_LABEL's status is $age seconds old, not under 180 (it writes it every 60): is it running? (sudo launchctl print system/$PF_LABEL; its log: $PF_LOG)"
+        PF_SOON=1
+        return 1
+    fi
+    if [ "$(kv pf "$st")" != enabled ]; then PF_PROBLEM="$PF_LABEL doesn't say pf is enabled"; return 1; fi
+    if ! want=$(pf_program | sh -s expect); then PF_PROBLEM=$want; return 1; fi
+    for k in subnet interface rules; do
+        [ "$(kv "$k" "$st")" = "$(kv "$k" "$want")" ] && continue
+        case $k in
+            subnet) PF_PROBLEM="$PF_LABEL's rules are for $(kv subnet "$st"), and Fusion's NAT network is $(kv subnet "$want") now" ;;
+            interface) PF_PROBLEM="$PF_LABEL's rules are on $(kv interface "$st"), and Fusion's NAT network is on $(kv interface "$want") now" ;;
+            rules) PF_PROBLEM="the rules $PF_LABEL loaded aren't the ones this script makes for the network now" ;;
+        esac
+        PF_PROBLEM="$PF_PROBLEM (it loads them again within a minute; sudo pfctl -a $PF_ANCHOR -s rules shows what pf has)"
+        PF_SOON=1
+        return 1
+    done
+    PF_IF=$(kv interface "$want") PF_NET=$(kv subnet "$want") PF_GW=$(kv gateway "$want") PF_AT=$t
+}
+
+# isolated_within SECONDS: isolated, or on Fusion within SECONDS while its LaunchDaemon catches up
+isolated_within() {
+    deadline=$(($(now) + $1))
+    until isolated; do
+        { [ "$BACKEND" = fusion ] && [ -n "$PF_SOON" ] && [ "$(now)" -lt "$deadline" ]; } || return 1
+        nap 5
+    done
+}
+
+# pf_wait SECONDS: pf_isolated with the NAT network's interface there, as it is while a clone runs,
+# within SECONDS, while the LaunchDaemon catches up with the bridge vmnet made for the clone
+pf_wait() {
+    deadline=$(($(now) + $1))
+    while :; do
+        if pf_isolated; then
+            [ "$PF_IF" = none ] || return 0
+            PF_PROBLEM="no interface has $PF_GW, Fusion's NAT network's gateway, while a clone runs: is the clone on Fusion's NAT?"
+        elif [ -z "$PF_SOON" ]; then
+            return 1
+        fi
+        [ "$(now)" -lt "$deadline" ] || return 1
+        nap 5
+    done
+}
+
+# The LaunchDaemon installed (step 2, on Intel): its program and plist root's, then loaded, which
+# runs it at once. sudo asks for your password for it, once, and again when the script changes it.
+install_pf() {
+    pf_installed && return
+    say "the pf anchor $PF_ANCHOR, which keeps Fusion's VMs off your network, and its LaunchDaemon $PF_LABEL, root's (it runs pfctl): sudo asks for your password"
+    x=$STATE/pf.x
+    rm -rf "${x:?}"
+    mkdir -p "$x"
+    pf_program > "$x/pf.sh"
+    pf_plist > "$x/pf.plist"
+    if [ -f "$PF_PLIST" ]; then sudo launchctl bootout "system/$PF_LABEL" 2>/dev/null || true; fi
+    sudo install -d -o root -g wheel -m 755 "$PF_DIR"
+    sudo install -o root -g wheel -m 755 "$x/pf.sh" "$PF_PROGRAM"
+    sudo install -o root -g wheel -m 644 "$x/pf.plist" "$PF_PLIST"
+    rm -rf "${x:?}"
+    pf_installed || die "$PF_PLIST or $PF_PROGRAM isn't root's and this script's after its install"
+    sudo launchctl bootstrap system "$PF_PLIST" || die "launchctl didn't load $PF_PLIST (above)"
+    # its first status, at once (RunAtLoad)
+    deadline=$(($(now) + 30))
+    until [ -f "$PF_STATUS" ] && [ "$(sed -n 's/^time //p' "$PF_STATUS")" -ge $((deadline - 30)) ] 2>/dev/null; do
+        [ "$(now)" -lt "$deadline" ] || { say "$PF_LABEL has written no status in 30 seconds (its log: $PF_LOG)"; return 0; }
+        sleep 1
+    done
+}
+
+# --remove's: the LaunchDaemon unloaded, the anchor emptied and pf's hold given back (by this
+# script's copy of the program), then its program, plist, status and log deleted
+remove_pf() {
+    [ -e "$PF_PLIST" ] || [ -e "$PF_DIR" ] || [ -e "$PF_STATUS" ] || return 0
+    say "the pf anchor $PF_ANCHOR and its LaunchDaemon $PF_LABEL: sudo asks for your password"
+    sudo launchctl bootout "system/$PF_LABEL" 2>/dev/null || true
+    pf_program | sudo sh -s remove
+    sudo rm -f "$PF_PLIST" "$PF_STATUS" "$PF_LOG"
+    sudo rm -rf "${PF_DIR:?}"
+}
+
+# The Mac's address on the interface IFACE, from ifconfig
+if_addr() { ifconfig | awk -v want="$1" '/^[^ \t]/ { i = $1; sub(/:$/, "", i) } i == want && $1 == "inet" { print $2; exit }'; }
+dotted() { case $1 in *[!0-9.]* | '' | *..* | .* | *.) return 1 ;; *.*.*.*) return 0 ;; *) return 1 ;; esac; }
+
+# What a clone must not reach, "HOST PORT WHAT" a line: the Mac at its side of Fusion's network
+# (PF_GW) and at its own address on the local network, on SSH's port and on the first other port it
+# listens on for any address, and the local network's router, on DNS's and HTTP's
+net_targets() {
+    port=$(netstat -an -p tcp 2>/dev/null | awk '$NF == "LISTEN" && $4 ~ /^\*\.[0-9]+$/ { p = substr($4, 3); if (p != 22 && p != 53) print p }' | sort -n | head -n 1)
+    lanif=$(route -n get default 2>/dev/null | awk '$1 == "interface:" { print $2 }')
+    router=$(route -n get default 2>/dev/null | awk '$1 == "gateway:" { print $2 }')
+    lan=
+    if [ -n "$lanif" ]; then lan=$(if_addr "$lanif"); fi
+    for p in 22 $port; do
+        echo "$PF_GW $p the Mac, at its side of Fusion's network,"
+        if dotted "$lan"; then echo "$lan $p the Mac, at its address on $lanif,"; fi
+    done
+    if dotted "$router"; then
+        for p in 53 80; do echo "$router $p the local network's router,"; done
+    fi
+}
+
+# Whether a clone at IP can't reach what net_targets names, from inside it (nc, 5 seconds each): an
+# ok line for each it can't, FAIL for each it can; when PROBING, whether the Mac itself reaches it
+net_checks() {
+    targets=$(net_targets)
+    out=$(printf '%s\n' "$targets" | awk 'BEGIN { print "# build-mojo-net-checks"
+            print "check() { if nc -z -G 5 -w 5 \"$1\" \"$2\" < /dev/null > /dev/null 2>&1; then echo \"connected $1 $2\"; else echo \"refused $1 $2\"; fi; }" }
+            { print "check " $1 " " $2 }' | vm_ssh 'sh -s' 2>/dev/null) || true
+    bad=0
+    while read -r h p what; do
+        [ -n "$h" ] || continue
+        mac=
+        if [ -n "${PROBING:-}" ]; then
+            if nc -z -G 5 -w 5 "$h" "$p" < /dev/null > /dev/null 2>&1; then mac=" (the Mac itself reaches it)"; else mac=" (nothing answers the Mac there either: a weak check)"; fi
+        fi
+        case $(printf '%s\n' "$out" | grep -xF -e "connected $h $p" -e "refused $h $p") in
+            "refused $h $p") echo "ok    the network: the clone can't reach $what $h port $p$mac" ;;
+            "connected $h $p") echo "FAIL  the network: the clone reaches $what $h port $p: pf doesn't keep it off (sudo pfctl -a $PF_ANCHOR -s rules; sudo pfctl -s rules)"; bad=1 ;;
+            *) echo "FAIL  the network: the check of $what $h port $p didn't run in the clone"; bad=1 ;;
+        esac
+    done <<EOF
+$targets
+EOF
+    [ "$bad" = 0 ]
+}
+
 # Whether the clones are kept off the Mac's local network (the network, above): on Tart, by
-# Softnet as step 2 installs it; on Fusion, not yet (Intel, above), so the loop runs no job there
-isolated() { [ "$BACKEND" = tart ] && softnet_ok; }
+# Softnet as step 2 installs it; on Fusion, by the pf anchor as its LaunchDaemon keeps it
+isolated() {
+    case $BACKEND in
+        tart) softnet_ok ;;
+        fusion) pf_isolated ;;
+        *) return 1 ;;
+    esac
+}
 not_isolated() {
     if [ "$BACKEND" = fusion ]; then
-        echo "Fusion's clones are NOT isolated from the Mac's local network yet (Fusion has no Softnet; a packet filter is to stand in for it), so the loop runs no job on Fusion"
+        [ -n "${PF_PROBLEM:-}" ] || pf_isolated || true
+        echo "Fusion's clones are NOT isolated from the Mac's local network: ${PF_PROBLEM:-?}; so the loop runs no job on Fusion"
     else
         echo "$SOFTNET isn't the pinned Softnet, root's and set-user-ID: mac/runner.sh installs it"
     fi
@@ -748,6 +1160,15 @@ one_job() {
     phase "$name: booting"
     IP=$(ip_wait "$name" 300 "$TART_PID") || { log "$name: no IP within 5 minutes: it didn't boot ($STATE/clone.log)"; return 1; }
     ssh_up "$name" 300 || { log "$name: no SSH at $IP within 5 minutes: it didn't boot"; return 1; }
+    # On Fusion, before any runner: pf's rules for the network as the clone has it, and the clone
+    # unable to reach the Mac or the local network, from inside it (the network, above)
+    if [ "$BACKEND" = fusion ]; then
+        pf_wait 180 || { log "$name: no runner for it: $(not_isolated)"; return 1; }
+        if ! checks=$(net_checks); then
+            log "$name: no runner for it, as it isn't kept off the Mac's network: $(printf '%s\n' "$checks" | sed -n 's/^FAIL *the network: //p' | tr '\n' ' ')"
+            return 1
+        fi
+    fi
     set --
     for l in $LABELS; do set -- "$@" -f "labels[]=$l"; done
     jit=$(gh api -X POST "repos/$REPO/actions/runners/generate-jitconfig" -f name="$name" \
@@ -826,7 +1247,7 @@ loop() {
         elif vm_running "$VM"; then
             log "the golden VM is running (mac/runner.sh setting it up?): no clone beside it"
             nap 30; continue
-        elif ! isolated; then
+        elif ! isolated_within 180; then
             log "$(not_isolated)"
             nap 300; continue
         elif one_job; then
@@ -890,7 +1311,7 @@ loop_running() { launchctl print "gui/$(id -u)/$AGENT" 2>/dev/null | grep -q '^[
 # launchd kills the shell (SIGKILL, past ExitTimeOut) it kills tart and caffeinate with it rather
 # than leave them running unseen, and the next start deletes the clone.
 loop_on() {
-    isolated || die "the loop isn't started: $(not_isolated)"
+    isolated_within 180 || die "the loop isn't started: $(not_isolated)"
     script_copy
     mkdir -p "$(dirname "$AGENT_PLIST")"
     agent_plist "$AGENT" --loop '    <key>KeepAlive</key><true/>
@@ -1608,13 +2029,15 @@ setup() {
     if [ "$BACKEND" = tart ]; then
         install_tart
         install_softnet
+    else
+        install_pf
     fi
     claim # before the jobs are held: a VM not this script's leaves them as they are
     hold
     loop_off
     old_runner_off
     golden_build
-    isolated || die "the golden VM is ready, but the loop isn't started: $(not_isolated). mac/runner.sh --probe checks a clone of it meanwhile"
+    isolated_within 180 || die "the golden VM is ready, but the loop isn't started: $(not_isolated). mac/runner.sh --probe checks a clone of it meanwhile"
     rm -f "$HEALTHY"
     loop_on
     say "the loop clones it for a job: waiting for that clone's runner to come online"
@@ -1761,6 +2184,8 @@ probe() {
         loop_loaded && die "the loop runs, and its clone with it: mac/runner.sh --stop first (macOS runs two macOS VMs at a time)"
         install_tart
         install_softnet
+    else
+        install_pf
     fi
     claim
     if golden_ok; then
@@ -1799,7 +2224,14 @@ probe() {
         report FAIL "in the clone: SSH still offers a password or keyboard-interactive login: mac/runner.sh sets the golden VM up again"
         fails=$((fails + 1))
     fi
-    if isolated; then
+    if [ "$BACKEND" = fusion ]; then
+        if pf_wait 180; then
+            report ok "the network: pf, the anchor $PF_ANCHOR on $PF_IF for Fusion's NAT network $PF_NET, kept by $PF_LABEL (the network, in the script's header; sudo pfctl -a $PF_ANCHOR -s rules shows it)"
+            net_checks || fails=$((fails + 1))
+        else
+            report WARN "the network: NOT isolated. $(not_isolated); the guard would still refuse any job not of $REPO's trusted logins"
+        fi
+    elif isolated; then
         report ok "the network: Softnet, as the loop runs its clones (the network, in the script's header)"
     else
         report WARN "the network: NOT isolated. $(not_isolated); the guard would still refuse any job not of $REPO's trusted logins"
@@ -1833,8 +2265,14 @@ status() {
         else g="from before per-job clones (setup makes it again)"; fi
         echo "golden VM $VM: $g, $(vm_running "$VM" && echo running || echo "shut down")"
     fi
-    if isolated; then echo "the network: Softnet $SOFTNET_VERSION, $SOFTNET"
-    elif [ "$BACKEND" = fusion ]; then echo "the network: NOT isolated: $(not_isolated)"
+    if [ "$BACKEND" = fusion ]; then
+        if pf_installed; then echo "LaunchDaemon $PF_LABEL: installed ($PF_PROGRAM; its log, $PF_LOG)"; else echo "LaunchDaemon $PF_LABEL: not installed as this script installs it"; fi
+        if isolated; then
+            echo "the network: isolated by pf, the anchor $PF_ANCHOR $([ "$PF_IF" = none ] && echo "(no interface until a VM runs)" || echo "on $PF_IF") for Fusion's NAT network $PF_NET, loaded as of $(($(now) - PF_AT)) seconds ago"
+        else
+            echo "the network: NOT isolated: $(not_isolated)"
+        fi
+    elif isolated; then echo "the network: Softnet $SOFTNET_VERSION, $SOFTNET"
     else echo "the network: Softnet not at $SOFTNET as setup installs it"; fi
     if loop_running; then echo "the loop, $AGENT: running"; elif loop_loaded; then echo "the loop, $AGENT: loaded, not running"; else echo "the loop, $AGENT: not loaded"; fi
     if [ -f "$PHASE" ]; then echo "  last: $(cat "$PHASE")"; fi
@@ -1890,6 +2328,8 @@ remove() {
         say "Softnet, from $SOFTNET_DIR: sudo asks for your password"
         sudo rm -rf "$SOFTNET_DIR"
     fi
+    # Fusion's pf anchor and its LaunchDaemon
+    if [ "$BACKEND" = fusion ]; then remove_pf; fi
     # Fusion's install image, the golden VM's folder and the clones', all the script's (in $STATE),
     # then ~/.build-mojo if nothing else is in it
     rm -rf "$STATE"

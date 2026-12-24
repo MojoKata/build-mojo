@@ -41,7 +41,7 @@ with `gh` logged in as an admin of the repository it serves (`BUILD_MOJO_REPO`, 
 mac/runner.sh            # set it up, or again after a change (its header says each step)
 mac/runner.sh --status   # the golden VM, the loop, its clone and runner, and the switch
 mac/runner.sh --stop     # the jobs back on GitHub's Macs, the loop and its clone gone
-mac/runner.sh --remove   # the same, then the golden VM, Softnet and the script's Tart gone
+mac/runner.sh --remove   # the same, then the golden VM, Softnet (Intel: the pf anchor) and the script's Tart gone
 mac/runner.sh --probe    # the golden VM set up (or the one there), then a clone checked
 ```
 
@@ -161,12 +161,12 @@ Tart can't run a macOS VM on an Intel Mac (Apple's Virtualization framework runs
 on Apple silicon), so there the script uses [VMware Fusion](https://www.vmware.com/products/desktop-hypervisor/workstation-and-fusion),
 free from Broadcom, which runs macOS 26 (Tahoe) guests only on Intel. Everything but the tool is
 the same: the golden VM's setting up over SSH, the just-in-time runner, the guard, the grants, the
-loop and the watchdog. It doesn't take any jobs yet. The jobs it would take are the Intel ones
-(`macos-26-intel`), with its own switch, `HUDKATA_MAC_RUNNER_INTEL`, and its runners labelled `X64`
-and `hudkata-mac-intel`, but `ci.yml` doesn't read either yet. Fusion has no Softnet, so **its clones
-are not isolated from the Mac's local network or its own services**. Until a packet filter takes
-Softnet's place, setting it up stops once the golden VM is ready, the loop refuses to run a job on
-Fusion, and `--status` and `--probe` both say so. The guard would still refuse any job that isn't
+loop and the watchdog. The jobs it takes are the Intel ones (`macos-26-intel`), with its own switch,
+`HUDKATA_MAC_RUNNER_INTEL`, and its runners labelled `X64` and `hudkata-mac-intel`, but `ci.yml`
+doesn't read either yet, so none go to it yet. Fusion has no Softnet, so **pf keeps its clones off
+the Mac's local network and its own services** instead (below, "The network on Intel"). While that
+can't be shown, setting it up stops once the golden VM is ready, the loop refuses to run a job on
+Fusion, and `--status` and `--probe` both say why. The guard would still refuse any job that isn't
 from the repository's trusted logins.
 
 What to install first, on the Intel Mac (macOS 26, 64 GB is room for two VMs):
@@ -178,6 +178,9 @@ What to install first, on the Intel Mac (macOS 26, 64 GB is room for two VMs):
    and `softwareupdate --fetch-full-installer --full-installer-version 26.x` (the newest 26 it
    lists) puts *Install macOS Tahoe* in `/Applications` (`BUILD_MOJO_MACOS_INSTALLER` names another).
 3. `gh`, logged in as an admin of the repository it serves, as on Apple silicon.
+
+The script installs one thing as root itself, with your password for `sudo`, once: the pf anchor's
+LaunchDaemon (below, "The network on Intel"), as on Apple silicon it installs Softnet.
 
 Then run `mac/runner.sh --probe` in Terminal. There is no pinned Intel image like Cirrus
 Labs', so the first time, the script makes the golden VM itself in `~/.build-mojo/mac/fusion`:
@@ -257,9 +260,63 @@ Then it shuts the VM down from inside, detaches and deletes the install image, t
 writes), and records it as ready. A later `--probe` reuses it, and `mac/runner.sh` sets it
 up again.
 
+**The network on Intel.** Fusion's clones are on its NAT network (`vmnet8`), which Fusion 26 makes
+with Apple's vmnet: a bridge interface of the Mac's (`bridge101` on the owner's Mac; its name
+differs from Mac to Mac) holding the network's first address, the Mac's side of it, which answers
+the VMs' DHCP and DNS and carries their traffic to the internet by NAT. In Softnet's place, the
+script keeps a pf anchor, `com.apple/build-mojo`, under the `anchor "com.apple/*"` that macOS's own
+`/etc/pf.conf` already has, so that file isn't edited. Its rules, for traffic the VMs start:
+
+- **Pass:** DHCP (UDP 68 to 67) and DNS (UDP and TCP 53) to the Mac's side of the network, and
+  everything else to the internet, which is what the jobs need (GitHub, its actions, artifact and
+  cache storage, crates.io, `static.rust-lang.org`, PyPI). As with Softnet, these are served from
+  CDNs' and clouds' shared ranges, so the rules go by what isn't the internet, not by host name.
+- **Refuse at once** (a reset, so a job fails fast rather than waits): anything else to the Mac's
+  side, or to any of the Mac's own addresses; anything to `10/8`, `172.16/12`, `192.168/16`,
+  `169.254/16`, `100.64/10` (carrier-grade NAT, and Tailscale's addresses), loopback, multicast
+  (`224/4`), broadcast and the rest of IANA's ranges that aren't the internet (`0/8`, `192.0.0/24`,
+  the documentation ranges, `198.18/15`, `240/4`), as Softnet's default refuses them. So no job
+  reaches your local network, your router, the Mac's own services or a tailnet.
+- **Drop:** IPv6 from the VMs (Softnet passes none either), and any packet whose source isn't a
+  VM's address on the network.
+- **The Mac's own connections** to the VMs (its SSH into each clone) pass, and their replies come
+  back by pf's state; nothing from your local network reaches a VM.
+
+A LaunchDaemon of root's, `com.mojokata.build-mojo.mac.pf`, keeps it so, since the script itself
+runs as you and can't run `pfctl`. At load and every 60 seconds it finds the NAT network (its subnet
+in `/Library/Preferences/VMware Fusion/networking`, its interface by the subnet's first address in
+`ifconfig`, as vmnet makes and deletes the bridge as VMs start and stop), loads the rules again when
+pf's differ from them, keeps pf enabled by a hold of its own (`pfctl -E`'s token, given back by
+`--remove`), and writes what it did to `/var/run/build-mojo-pf.status`, readable by all: the time, the
+interface, the subnet, the gateway and the rules' SHA-256, or an error (its log,
+`/var/log/build-mojo-pf.log`). Its program is a copy of the script's own text, root's, in
+`/Library/Application Support/build-mojo` (not `/usr/local`, which Homebrew makes yours, so that
+nothing running as you can have root run another program), and its plist is in `/Library/LaunchDaemons`.
+
+The loop clones the golden VM only while the LaunchDaemon's program is the script's (by its SHA-256)
+and its status is under 3 minutes old, has no error, says pf is enabled, and is for the network as
+Fusion has it now, with the rules the script makes for it. Then, before a clone gets its runner, it
+checks from inside the clone that the clone can't connect to the Mac (at its side of Fusion's network
+and at its address on your local network, on SSH's port and on another port it listens on) nor to
+your router; a clone that connects to any gets no runner. `--status` shows the anchor's state.
+
+To check it by hand on the Mac:
+
+```sh
+sudo pfctl -a com.apple/build-mojo -s rules   # the rules, as pf has them
+sudo pfctl -s info | head -n 1                # Status: Enabled
+cat /var/run/build-mojo-pf.status             # what the LaunchDaemon last did
+sudo launchctl print system/com.mojokata.build-mojo.mac.pf
+```
+
+and from inside a running clone (`--probe` does this): `nc -z -G 5 192.168.106.1 22` (the Mac's
+side, on the owner's Mac) and `nc -z -G 5 <your router> 80` both fail, and
+`curl -fsS https://api.github.com/zen` works.
+
 **What `--probe` reports**, a line for each step, `ok`, `FAIL` with what to do, or `WARN`:
 
-1. The Mac: its chip, macOS, the login session, and Fusion's version and `vmrun`.
+1. The Mac: its chip, macOS, the login session, and Fusion's version and `vmrun`. The pf anchor's
+   LaunchDaemon is installed first, if it isn't (sudo asks for your password).
 2. `gh`: an admin of the repository, by its own login. A FAIL here doesn't stop the probe, which
    changes nothing on GitHub.
 3. The golden VM: ready from before, or set up as above.
@@ -273,14 +330,19 @@ up again.
    LaunchAgent in admin's GUI session runs `/bin/bash`, as the runner's does, and asks for
    Accessibility, Screen Recording and Apple Events to System Events.
 7. That the clone reaches GitHub.
-8. The network: `WARN`, not isolated, as above.
+8. The network: `ok`, the pf anchor on the clone's interface, then a line for each place the clone
+   can't connect to (`ok`), or can (`FAIL`), each saying whether the Mac itself reaches it there
+   (else the check shows little); or `WARN`, not isolated, saying why, while the LaunchDaemon's
+   status doesn't show it.
 9. The clone stopped (`vmrun stop ... hard`) and deleted (`vmrun deleteVM`).
 
 It ends with `ok the probe: every step ok`, or a `FAIL` and exit status 1. `--status` shows the
-golden VM (and whether it's waiting for you in its window), the network as not isolated, and
-`HUDKATA_MAC_RUNNER_INTEL`. `--remove` deletes the golden VM, its clones and the install image, and
-leaves Fusion, the installer and the trusted logins (`HUDKATA_MAC_TRUSTED`, the Apple silicon Mac's
-to delete). `--stop` and `--remove` touch only the Intel switch, never the Apple silicon Mac's.
+golden VM (and whether it's waiting for you in its window), the LaunchDaemon, the network (isolated,
+on which interface and subnet, or not and why), and `HUDKATA_MAC_RUNNER_INTEL`. `--remove` deletes
+the golden VM, its clones and the install image; unloads the LaunchDaemon, empties the anchor
+(`pfctl -a com.apple/build-mojo -F all`), gives back its hold on pf, and deletes its program, plist,
+status and log (sudo asks for your password); and leaves Fusion, the installer and the trusted
+logins (`HUDKATA_MAC_TRUSTED`, the Apple silicon Mac's to delete). `--stop` and `--remove` touch only the Intel switch, never the Apple silicon Mac's.
 
 ## Its own checks
 
@@ -289,7 +351,7 @@ On any machine with a POSIX shell and Python 3, from this repository's top folde
 ```sh
 sh -n mac/runner.sh                          # its syntax
 shellcheck -s sh mac/runner.sh               # its lints
-python3 -m unittest discover -s mac/tests    # against stand-ins for macOS's, gh's, ssh's and Fusion's commands
+python3 -m unittest discover -s mac/tests    # against stand-ins for macOS's, gh's, ssh's, pf's and Fusion's commands
 ```
 
 The tests check what the script asks of each command, not what the commands do on a Mac, which is
