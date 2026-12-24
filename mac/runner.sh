@@ -1017,11 +1017,11 @@ if ! sudo cmp -s "$TMP/sshd.conf" "$conf"; then
     sudo install -m 644 -o root -g wheel "$TMP/sshd.conf" "$conf"
     sudo /usr/sbin/sshd -t || { sudo rm -f "$conf"; die "sshd doesn't take $conf (above)"; }
 fi
-sshd_now=$(sudo /usr/sbin/sshd -T 2>/dev/null)
-for o in passwordauthentication kbdinteractiveauthentication; do
-    printf '%s\n' "$sshd_now" | grep -qx "$o no" || die "sshd still has $o on: /etc/ssh/sshd_config doesn't read $conf"
-done
-say "SSH takes the host's key alone"
+# What sshd says it would do, as a note: the Mac checks what it really offers once this ends
+# (key_only), since on a VM made from Apple's installer sshd -T said "yes" while a password was
+# already refused (Dec 24)
+sshd_now=$(sudo /usr/sbin/sshd -T 2>&1 | grep -i -e '^passwordauthentication' -e '^kbdinteractiveauthentication' | tr '\n' ' ')
+say "sshd -T: ${sshd_now:-nothing}"
 
 # What Cirrus Labs' templates set, and a VM made from Apple's installer (on Intel) doesn't: FileVault
 # off (else no auto-login), and the VM never asleep, its screen never locked
@@ -1245,11 +1245,22 @@ guest_run() {
     return "$rc"
 }
 
+# Whether the VM's sshd offers its key alone: asked without a key, it must refuse with publickey as the
+# only method left, not password or keyboard-interactive
+key_only() {
+    out=$(ssh -F /dev/null -o BatchMode=yes -o PubkeyAuthentication=no \
+        -o PreferredAuthentications=password,keyboard-interactive -o ConnectTimeout=10 \
+        -o UserKnownHostsFile="$STATE/known_hosts" -o HostKeyAlias="$VM" -o StrictHostKeyChecking=yes \
+        "admin@$IP" true 2>&1) && return 1
+    case $out in *"Permission denied (publickey)"*) return 0 ;; *) return 1 ;; esac
+}
+
 provision() {
     rc=0
     guest_script | guest_run || rc=$?
     case $rc in
-        0) ;;
+        0) key_only || die "the golden VM's sshd still offers a password or keyboard-interactive login, with /etc/ssh/sshd_config.d/000-build-mojo.conf in place: does /etc/ssh/sshd_config Include sshd_config.d?"
+            say "SSH takes the host's key alone" ;;
         3) if [ "$BACKEND" = fusion ]; then
                 cat >&2 <<EOF
 mac/runner.sh: SIP is on in the golden VM, so the grants can't be written: its csrutil disable, at
@@ -1572,8 +1583,6 @@ ok "the time zone: $(sudo -n systemsetup -gettimezone 2>/dev/null | sed 's/^Time
 check "admin logged in by itself (auto-login): the GUI session the runner runs in" \
     "no one is logged in at its screen (FileVault on, or admin's password not admin?): $again" \
     '[ "$(stat -f %Su /dev/console)" = admin ]'
-check "SSH by the script's key alone, no password login" "$again" \
-    'sudo -n /usr/sbin/sshd -T 2>/dev/null | grep -qx "passwordauthentication no"'
 check "rustup, git, jq, the command line tools, a Python of 3.11 or later" "$again" \
     'command -v rustup && command -v git && command -v jq && xcrun --find clang &&
         python3 -c "import sys, venv; sys.exit(sys.version_info < (3, 11))"'
@@ -1688,6 +1697,12 @@ probe() {
         die "no SSH at $IP within 5 minutes, by the script's key and the golden VM's host key: mac/runner.sh sets the golden VM up again"
     report ok "SSH as admin, by the script's key and the golden VM's host key"
     guest_checks | guest_run || fails=$((fails + 1))
+    if key_only; then
+        report ok "in the clone: SSH by the script's key alone, no password login"
+    else
+        report FAIL "in the clone: SSH still offers a password or keyboard-interactive login: mac/runner.sh sets the golden VM up again"
+        fails=$((fails + 1))
+    fi
     if isolated; then
         report ok "the network: Softnet, as the loop runs its clones (the network, in the script's header)"
     else

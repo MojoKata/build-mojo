@@ -29,6 +29,11 @@ STUBS = {
     "tart": 'case ${1:-} in --version) echo 2.43.0 ;; *) exit 1 ;; esac',
     # what it's given on stdin is kept; the probe's checks in the clone answer for themselves
     "ssh": (
+        # asked without a key, as the check that sshd takes its key alone asks, it refuses as a
+        # key-only sshd does
+        'case " $* " in *" PubkeyAuthentication=no "*)\n'
+        '    echo "admin@stand-in: Permission denied (publickey)." >&2; exit 255 ;;\n'
+        'esac\n'
         'n=$(ls "$STUB_DIR" | grep -c "^ssh-stdin" || true)\n'
         'if [ ! -t 0 ]; then cat > "$STUB_DIR/ssh-stdin-$n"; fi\n'
         'if grep -q "build-mojo-provision: the end" "$STUB_DIR/ssh-stdin-$n" 2>/dev/null; then\n'
