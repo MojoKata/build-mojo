@@ -39,8 +39,8 @@ with `gh` logged in as an admin of the repository it serves (`BUILD_MOJO_REPO`, 
 
 ```sh
 mac/runner.sh            # set it up, or again after a change (its header says each step)
-mac/runner.sh --status   # the golden VM, the loop, its clone and runner, and the switch
-mac/runner.sh --stop     # the jobs back on GitHub's Macs, the loop and its clone gone
+mac/runner.sh --status   # the golden VM, the loop, its clones and runners, and the switch
+mac/runner.sh --stop     # the jobs back on GitHub's Macs, the loop and its clones gone
 mac/runner.sh --remove   # the same, then the golden VM, Softnet (Intel: the pf anchor) and the script's Tart gone
 mac/runner.sh --probe    # the golden VM set up (or the one there), then a clone checked
 ```
@@ -56,7 +56,8 @@ each download checked by its SHA-256. The golden VM grants Accessibility, Screen
 Events as GitHub's image does, writing them to its TCC databases, which Cirrus Labs' image allows by
 having SIP off (if it ever doesn't, the script stops and says what to click, once, in the VM). It
 has GitHub's runner installed but none registered, and runs only while the script sets it up, then
-shuts down, so it never runs beside a clone (macOS lets a Mac run two macOS VMs at a time).
+shuts down, so it never runs beside a clone (macOS lets a Mac run two macOS VMs at a time; below,
+"Two runners at once").
 
 **The loop**, a LaunchAgent of yours, `com.mojokata.build-mojo.mac.runner`, from your login on and
 again whenever it stops, over and over: clones the golden VM (`tart clone`, to
@@ -104,12 +105,29 @@ runner's update when the pin is behind; the job then installs the toolchain and 
 from GitHub as on GitHub's own runners. 4 CPUs and 8 GB of memory while a clone runs
 (`BUILD_MOJO_VM_CPUS`, `BUILD_MOJO_VM_MEMORY` in MB), busy only during a job. Disk: the golden VM, a
 100 GB disk (`BUILD_MOJO_VM_DISK`) filled only as far as macOS and its tools fill it, plus one clone at
-a time, which takes only what its job writes (its toolchain, its build) and gives it back when it's
+a time (two with `BUILD_MOJO_RUNNER_COUNT=2`, below), which takes only what its job writes (its toolchain, its build) and gives it back when it's
 deleted, on top of the image Tart keeps in `~/.tart` (about 27 GB to download, more on disk). The
 loop keeps the Mac from sleeping when idle (`caffeinate -i`; its display still sleeps;
 `BUILD_MOJO_VM_AWAKE=0` lets the Mac sleep, and the jobs wait for it). A laptop's closed lid still
 sleeps it: `--stop` first, or the job running then is likely lost and the ones started meanwhile
 wait for it to wake. The size variables apply when the script runs; the disk only grows.
+
+**Two runners at once.** `BUILD_MOJO_RUNNER_COUNT=2 mac/runner.sh` has the loop keep two clones at
+once, each with its own just-in-time runner, so two jobs run at once: two runners online with the
+same labels take two jobs, and nothing in the repository changes. Setting it up writes the count
+into the loop's and the watchdog's LaunchAgents, as it does `BUILD_MOJO_REPO`, where it stays when
+`mac/runner.sh` runs again without it; `BUILD_MOJO_RUNNER_COUNT=1 mac/runner.sh` goes back to one, and
+`--status` shows which. It is 1 or 2, nothing else: macOS's licence lets a Mac run two macOS VMs
+at once, and the golden VM counts while it runs. So every VM the script runs holds one of two
+*slots* while it's there (`~/.build-mojo/mac/slot-1.lock`, `slot-2.lock`): each of the loop's clones,
+`--probe`'s, and the golden VM, which holds both while it's set up, so it never runs beside a clone.
+Slot 1's files are the loop's as they were before (`clone`, `runners`, `loop.log`, `clone.log`);
+slot 2's end in `-2` (`loop-2.log`), as do its clones' names. `--probe` takes the slot the loop
+doesn't use, or with two waits for the first one free: a slot gives it up between jobs, and at once
+when its runner has no job. Each clone keeps `BUILD_MOJO_VM_CPUS` and `BUILD_MOJO_VM_MEMORY`, so two
+want twice those: setting it up warns (and goes on) when the Mac's memory is under twice the VM's
+and 8 GB for itself, or its physical cores under twice the VM's CPUs. The watchdog keeps the switch
+on while either slot's runner is online.
 
 **The network:** each clone, and the golden VM while it's set up, runs on Tart's
 [Softnet](https://github.com/openai/softnet), a packet filter between the VM and the Mac's network
