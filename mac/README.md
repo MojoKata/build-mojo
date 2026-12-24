@@ -376,7 +376,17 @@ recorded (`~/.build-mojo/mac/network`), and every run after uses that network al
 are gone or changed (Fusion's Settings > Network, say), the script stops and says so, and the loop
 runs no job, as it never takes over a network someone else changed. `--status` names it (`Fusion's
 host-only network vmnet77, build-mojo's own, 172.22.0.0/24`), and `--remove` takes it out of the
-file, with its folder, and restarts Fusion's networking (one that was changed it leaves to you).
+file, with its folder, and restarts Fusion's networking.
+
+*When the networking file needs a cleanup.* What the script won't touch, it leaves for you, and
+says so: setting it up, `--probe`, `--status`, the loop's log and `--remove` name the file, the
+network's number and its lines, and give the commands that delete them and its folder
+(`sudo sed -i '' '/^answer VNET_77_/d' ...`, `sudo rm -rf .../vmnet77`) and restart Fusion's
+networking as the script does (`vmnet-cli --configure`, `--stop`, `--start`, under sudo). That's
+its own network's lines once someone else changed them (setting it up stops; `--remove` leaves
+them), its folder if its lines are gone, and the lines of a network like build-mojo's that no run
+recorded (`vmnet77` or later, its subnet in `172.16.0.0/12`: a run stopped between Fusion's taking
+it and its record), which is a warning only: the script carries on with the next number free.
 
 *Why not Fusion's NAT.* On `vmnet8` the VMs' gateway is VMware's own NAT, `vmnet-natd`, which runs
 as root at the subnet's second address (`.2`), not the Mac's side at `.1`. It takes the VMs' frames
@@ -527,7 +537,9 @@ setting it up now expects, each step checked first, so running it again is harml
    snapshot taken again.
 4. `vmnet1`'s `dhcpd.conf` as Fusion had it: the block the earlier setup wrote taken out, and
    Fusion's networking restarted (sudo asks for your password).
-5. Slot 1's files renamed to their `-1` names (`phase-1`, `healthy-1`, `clone-1.log`, ...).
+5. The old layout's records nothing reads any more deleted (`repo`, `golden`, `health`,
+   `watchdog.log`), each if it's there.
+6. Slot 1's files renamed to their `-1` names (`phase-1`, `healthy-1`, `clone-1.log`, ...).
 
 It stops while the loop or the golden VM runs. Then `mac/runner.sh` sets the Mac up, and
 `mac/runner.sh --probe` checks it.

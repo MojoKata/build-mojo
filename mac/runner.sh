@@ -1107,11 +1107,37 @@ net_ok() {
     no_now=$(net_now)
     [ "$no_now" != "$(sort "$NET_RECORD")" ] || return 0
     if [ -z "$no_now" ]; then
-        WHY="build-mojo's network $VNET is gone from Fusion's networking file, $NETWORKING (by Fusion's Settings > Network?): mac/runner.sh --remove, then mac/runner.sh, makes another"
+        WHY="build-mojo's network $VNET is gone from Fusion's networking file, $NETWORKING (by Fusion's Settings > Network?)$(net_folder_left "${VNET#vmnet}"): mac/runner.sh --remove, then mac/runner.sh, makes another"
     else
-        WHY="build-mojo's network $VNET isn't in Fusion's networking file, $NETWORKING, as setting it up wrote it ($NET_RECORD): changed by hand, or by Fusion's Settings > Network? The script won't take it over: put its lines back as the record has them, or mac/runner.sh --remove (which leaves it to you), then mac/runner.sh makes another"
+        WHY="build-mojo's network $VNET isn't in Fusion's networking file as setting it up wrote it ($NET_RECORD): changed by hand, or by Fusion's Settings > Network, and the script won't take it over or write it again. $(net_cleanup "${VNET#vmnet}") Then mac/runner.sh --remove, and mac/runner.sh makes another"
     fi
     return 1
+}
+# What's left of vmnet N in Fusion's networking file that the script won't touch, as a cleanup by
+# hand: its lines named, the command that deletes them and its folder, then Fusion's networking
+# configured and restarted as the script does it (vmnet-cli --configure, --stop, --start)
+net_cleanup() {
+    nc_l=$(grep "^answer VNET_${1}_" "$NETWORKING" 2>/dev/null | awk 'NR > 1 { printf " | " } { printf "%s", $0 }')
+    echo "Fusion's networking file, $NETWORKING, needs a cleanup: delete vmnet$1's lines there ($nc_l), and its folder, with   sudo sed -i '' '/^answer VNET_$1_/d' '$NETWORKING' && sudo rm -rf '$(dirname "$NETWORKING")/vmnet$1'   , then restart Fusion's networking with   sudo '$VMNET_CLI' --configure; sudo '$VMNET_CLI' --stop; sudo '$VMNET_CLI' --start  ."
+}
+# vmnet N's folder beside Fusion's networking file, if it's left with its lines gone: how to delete it
+net_folder_left() {
+    nf_d=$(dirname "$NETWORKING")/vmnet$1
+    if [ -e "$nf_d" ]; then echo "; its folder is left, $nf_d, a cleanup by hand: sudo rm -rf '$nf_d'"; fi
+}
+# The numbers of lines in Fusion's networking file that look like a network of build-mojo's that no
+# run recorded (one stopped between Fusion's taking it and its record): vmnet NET_FIRST or later,
+# its subnet in 172.16.0.0/12, and not the recorded one. They're never touched, nor taken over: the
+# next number free is build-mojo's
+net_strays() {
+    [ -r "$NETWORKING" ] || return 0
+    awk -v mine="${VNET#vmnet}" -v first="$NET_FIRST" '$1 == "answer" && $2 ~ /^VNET_[0-9]+_HOSTONLY_SUBNET$/ {
+        split($2, p, "_"); n = p[2] + 0; split($3, a, ".")
+        if (n >= first && n "" != mine && a[1] == 172 && a[2] >= 16 && a[2] <= 31) print n }' "$NETWORKING"
+}
+# Each, said as a cleanup: a warning, as nothing of the script's is on it
+net_stray_said() {
+    echo "vmnet$1 in Fusion's networking file looks like a network of build-mojo's that no run recorded (one stopped before it did?), which the script leaves as it is and doesn't use. $(net_cleanup "$1")"
 }
 # The lowest /24 from NET_FROM to NET_TO that no network in Fusion's networking file, no address of
 # the Mac's and no route of its (of a /12 or narrower: a VPN's catch-all isn't a network here) has
@@ -1161,6 +1187,9 @@ net_free() {
 # Fusion's refusal stops it, saying Fusion's message, with its networking file as it was. Then, made
 # now or before, its lines as recorded, else it stops (net_ok)
 fusion_net() {
+    for fn_x in $(net_strays); do
+        if [ -n "$PROBING" ]; then report WARN "$(net_stray_said "$fn_x")"; else say "warning: $(net_stray_said "$fn_x")"; fi
+    done
     if [ -z "$VNET" ]; then
         [ -r "$NETWORKING" ] || die "no Fusion networking file, $NETWORKING: open VMware Fusion once"
         fn_n=$NET_FIRST
@@ -1192,7 +1221,7 @@ fusion_net_off() {
     elif [ -z "$(net_now)" ]; then
         say "build-mojo's network $VNET was gone from Fusion's networking file already"
     else
-        say "build-mojo's network $VNET isn't as setting it up wrote it in Fusion's networking file ($NETWORKING): left as it is, for you (its lines: answer VNET_${VNET#vmnet}_...)"
+        say "build-mojo's network $VNET isn't in Fusion's networking file as setting it up wrote it, so the script leaves it as it is. $(net_cleanup "${VNET#vmnet}")"
     fi
     rm -f "$NET_RECORD"
 }
@@ -3308,6 +3337,7 @@ status() {
         if [ -z "$VNET" ]; then echo "build-mojo's network in Fusion: none yet (mac/runner.sh makes it)"
         elif net_ok; then echo "Fusion's host-only network $VNET, build-mojo's own, $NET_SUBNET/24"
         else echo "Fusion's host-only network $VNET, build-mojo's own, $NET_SUBNET/24: NOT as setting it up wrote it: $WHY"; fi
+        for st_x in $(net_strays); do echo "Fusion's networking file: $(net_stray_said "$st_x")"; done
         if pf_installed; then echo "LaunchDaemon $PF_LABEL: installed ($PF_PROGRAM; its log, $PF_LOG)"; else echo "LaunchDaemon $PF_LABEL: not installed as this script installs it"; fi
         if isolated; then
             echo "the network: isolated by pf, the anchor $PF_ANCHOR $([ "$PF_IF" = none ] && echo "(no interface until a VM runs)" || echo "on $PF_IF") for Fusion's host-only network $VNET, $PF_NET, its NAT on $PF_EXT, loaded as of $(($(now) - PF_AT)) seconds ago"
@@ -3416,7 +3446,8 @@ remove() {
 # harmless: the VM record, if there's none and the VM is clearly the script's (its key reached it,
 # and its loop's LaunchAgent names it); build-mojo's network (as setting it up makes it); the golden
 # VM's adapter moved onto it while it's shut down, and its snapshot taken again; vmnet1's dhcpd.conf
-# as Fusion had it (the block out, Fusion's networking restarted, sudo); slot 1's files renamed. Then
+# as Fusion had it (the block out, Fusion's networking restarted, sudo); the old layout's records
+# nothing reads deleted (repo, golden, health, watchdog.log); slot 1's files renamed. Then
 # mac/runner.sh sets it up, and mac/runner.sh --probe checks it.
 LEGACY_DHCPD=$(dirname "$NETWORKING")/vmnet1/dhcpd.conf
 fix_legacy() {
@@ -3459,6 +3490,14 @@ awk 'index($0, "# build-mojo: begin") == 1 { skip = 1 } !skip { print } skip && 
 "$2" --start
 LEGACY_EOF
     fi
+    # the records of the old layout nothing reads now: the repository it served, the golden VM's
+    # GOLDEN, and the watchdog's health and its log
+    for lf in repo golden health watchdog.log; do
+        if [ -e "$STATE/$lf" ]; then
+            rm -f "$STATE/$lf"
+            say "$lf, a record of the old layout nothing reads: deleted"
+        fi
+    done
     for lf in clone runners phase healthy clone.log; do
         case $lf in *.log) to=${lf%.log}-1.log ;; *) to=$lf-1 ;; esac
         if [ -e "$STATE/$lf" ] && [ ! -e "$STATE/$to" ]; then

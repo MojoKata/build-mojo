@@ -891,6 +891,32 @@ class MacRunner(unittest.TestCase):
         self.assertNotIn("net-make", " ".join(self.calls("sudo")))
         self.assertEqual(read(self.net_record), lines)
 
+    def test_a_network_no_run_recorded_is_left_and_reported(self):
+        # vmnet77's lines, as a run stopped before its record leaves them, with no record; and others
+        # that aren't like build-mojo's: Fusion's vmnet8 (under 77), and vmnet80 off 172.16/12
+        other = "answer VNET_80_HOSTONLY_SUBNET 192.168.80.0\n"
+        self.write(self.networking, NETWORKING + NET77 + NET77_HASH + other)
+        before = read(self.networking)
+        said = self.cleanup(77, NET77 + NET77_HASH)
+        probe = self.run_script("intel", "--probe")
+        self.assertIn("WARN  vmnet77 in Fusion's networking file looks like a network of build-mojo's that no run "
+                      "recorded (one stopped before it did?), which the script leaves as it is and doesn't use. " + said,
+                      probe.stdout)
+        self.assertNotIn("vmnet80 in", probe.stdout)
+        self.assertNotIn("vmnet8 in", probe.stdout)
+        # not taken over: the next number free, its lines left as they were
+        self.assertIn("build-mojo's own host-only network in Fusion, vmnet78, ", probe.stderr)
+        self.assertTrue(read(self.networking).startswith(before))
+        self.assertIn("answer VNET_78_HOSTONLY_SUBNET", read(self.net_record))
+        # setting it up, a warning, and on it goes; --status, a line
+        out = self.run_script("intel")
+        self.assertIn("mac/runner.sh: warning: vmnet77 in Fusion's networking file looks like a network of "
+                      "build-mojo's that no run recorded", out.stderr)
+        self.assertIn(said, out.stderr)
+        self.assertIn("\nFusion's networking file: vmnet77 in Fusion's networking file looks like a network of "
+                      "build-mojo's that no run recorded", self.run_script("intel", "--status").stdout)
+        self.assertTrue(read(self.networking).startswith(before))
+
     def test_fusion_refusing_the_network_changes_nothing(self):
         probe = self.run_script("intel", "--probe", STUB_VMNET_REFUSE="vmnet77: no such network")
         self.assertEqual(probe.returncode, 1)
@@ -906,15 +932,28 @@ class MacRunner(unittest.TestCase):
         self.assertIn("build-mojo's network in Fusion: none yet (mac/runner.sh makes it)",
                       self.run_script("intel", "--status").stdout)
 
+    def cleanup(self, n, lines):
+        """What the script says of vmnet N's LINES left in Fusion's networking file, a cleanup by hand."""
+        cli = os.path.join(self.fusion_app, "Contents", "Library", "vmnet-cli")
+        return (f"Fusion's networking file, {self.networking}, needs a cleanup: delete vmnet{n}'s lines there "
+                f"({' | '.join(lines.splitlines())}), and its folder, with   sudo sed -i '' '/^answer VNET_{n}_/d' "
+                f"'{self.networking}' && sudo rm -rf '{os.path.join(self.tmp.name, f'vmnet{n}')}'   , then restart "
+                f"Fusion's networking with   sudo '{cli}' --configure; sudo '{cli}' --stop; sudo '{cli}' --start  .")
+
     def test_a_network_not_as_it_was_made_stops_it(self):
         self.pf_installed()
         made = read(self.networking)
-        for change, why in (
-            # someone's NAT on it, or its subnet changed: never taken over
-            (made + "answer VNET_77_NAT yes\n", "isn't in Fusion's networking file, "),
-            (made.replace("172.22.0.0", "172.22.9.0"), "isn't in Fusion's networking file, "),
-            # gone (Fusion's Settings > Network)
-            (NETWORKING, "is gone from Fusion's networking file"),
+        nat = NET77.replace("answer VNET_77_HOSTONLY_NETMASK", "answer VNET_77_NAT yes\nanswer VNET_77_HOSTONLY_NETMASK")
+        moved = NET77.replace("172.22.0.0", "172.22.9.0")
+        cleanup = "isn't in Fusion's networking file as setting it up wrote it"
+        for change, why, then in (
+            # someone's NAT on it, or its subnet changed: never taken over, and a cleanup by hand
+            (made.replace(NET77, nat), cleanup, self.cleanup(77, nat + NET77_HASH)),
+            (made.replace(NET77, moved), cleanup, self.cleanup(77, moved + NET77_HASH)),
+            # gone (Fusion's Settings > Network): its folder left, a cleanup by hand too
+            (NETWORKING, "is gone from Fusion's networking file",
+             f"its folder is left, {os.path.dirname(self.dhcpd)}, a cleanup by hand: sudo rm -rf "
+             f"'{os.path.dirname(self.dhcpd)}': mac/runner.sh --remove, then mac/runner.sh, makes another"),
         ):
             self.write(self.networking, change)
             self.forget()
@@ -922,16 +961,20 @@ class MacRunner(unittest.TestCase):
                 out = self.run_script("intel", *args)
                 self.assertEqual(out.returncode, 1, (args, why))
                 self.assertIn(f"build-mojo's network vmnet77 {why}", out.stdout + out.stderr, args)
+                self.assertIn(then, out.stdout + out.stderr, args)
                 self.assertNotIn("net-make", " ".join(self.calls("sudo")))
-            self.assertIn("NOT as setting it up wrote it", self.run_script("intel", "--status").stdout)
+            status = self.run_script("intel", "--status").stdout
+            self.assertIn("NOT as setting it up wrote it", status)
+            self.assertIn(then, status)
             self.assertIn("NOT isolated", self.network())
             self.assertIn(f"build-mojo's network vmnet77 {why}", self.loop_until("NOT isolated"))
             self.assertFalse(any(c.split()[2] == "clone" for c in self.calls("vmrun")), self.calls("vmrun"))
-        # --remove leaves a changed one to its owner, saying so
-        self.write(self.networking, made + "answer VNET_77_NAT yes\n")
+        # --remove leaves a changed one as it is, and says the networking file needs a cleanup
+        self.write(self.networking, made.replace(NET77, nat))
         out = self.run_script("intel", "--remove")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertIn("build-mojo's network vmnet77 isn't as setting it up wrote it in Fusion's networking file", out.stderr)
+        self.assertIn("build-mojo's network vmnet77 isn't in Fusion's networking file as setting it up wrote it, so the "
+                      "script leaves it as it is. " + self.cleanup(77, nat + NET77_HASH), out.stderr)
         self.assertIn("answer VNET_77_NAT yes", read(self.networking))
         self.assertNotIn("sh -s net-remove", self.calls("sudo"))
 
@@ -1839,7 +1882,8 @@ class FixLegacy(unittest.TestCase):
         m.write(m.dhcpd_vmnet1, DHCPD_VMNET1.replace(SECTION, self.block + SECTION))
         # slot 1's files, and records, as that script left them
         for f, text in (("phase", "2026-12-23 10:00:00 stopping\n"), ("healthy", ""), ("clone.log", "booted\n"),
-                        ("loop.log", "the loop\n"), ("golden", VM + "\n"), ("repo", "MojoKata/HudKata\n")):
+                        ("loop.log", "the loop\n"), ("golden", VM + "\n"), ("repo", "MojoKata/HudKata\n"),
+                        ("health", "healthy: it runs\n"), ("watchdog.log", "the watchdog\n")):
             m.write(os.path.join(m.state, f), text)
         os.remove(os.path.join(m.state, "org"))
 
@@ -1875,11 +1919,16 @@ class FixLegacy(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(m.state, old)), old)
             self.assertTrue(os.path.exists(os.path.join(m.state, new)), new)
         self.assertEqual(read(os.path.join(m.state, "loop.log")), "the loop\n")
+        # the old layout's records nothing reads: deleted
+        for old in ("repo", "golden", "health", "watchdog.log"):
+            self.assertFalse(os.path.exists(os.path.join(m.state, old)), old)
+            self.assertIn(f"{old}, a record of the old layout nothing reads: deleted", out.stderr)
         self.assertIn("now mac/runner.sh, then mac/runner.sh --probe", out.stderr)
         # again: nothing to do
         m.forget()
         out = self.fix()
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertNotIn("deleted", out.stderr)
         self.assertEqual(m.calls("sudo"), [])
         self.assertFalse(any(c.split()[2] in ("deleteSnapshot", "snapshot") for c in m.calls("vmrun")))
         self.assertEqual(read(m.dhcpd_vmnet1), DHCPD_VMNET1)
