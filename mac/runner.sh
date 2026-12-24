@@ -1289,7 +1289,12 @@ fusion_iso() {
     media=$INSTALLER/Contents/Resources/createinstallmedia
     [ -x "$media" ] ||
         die "no macOS installer at $INSTALLER: in Terminal,   softwareupdate --list-full-installers   lists Apple's, and   softwareupdate --fetch-full-installer --full-installer-version 26.x   (the newest 26 it lists) puts Install macOS Tahoe.app in /Applications (BUILD_MOJO_MACOS_INSTALLER names another)"
-    mb=$(($(du -sk "$INSTALLER" | cut -f1) / 1024 + 2048))
+    # The installer's apparent size (du -A), not the blocks it takes: APFS keeps some of its files
+    # compressed or cloned, so its blocks undercount what createinstallmedia copies. 4 GB more for
+    # HFS+'s own and the boot files createinstallmedia adds: on Tahoe 26, 2 GB over the blocks fell
+    # 25.1 MB short (Dec 23). The CD image it becomes is the volume's full size, deleted once the
+    # golden VM is ready.
+    mb=$(($(du -skA "$INSTALLER" | cut -f1) / 1024 + 4096))
     say "the install image, from $INSTALLER: about $((mb / 1024)) GB, deleted once the golden VM is ready (createinstallmedia: sudo asks for your password)"
     x=$FUSION_VMS/iso.x
     rm -rf "${x:?}"
