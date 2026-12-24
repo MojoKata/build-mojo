@@ -82,9 +82,8 @@
 # once, and the golden VM counts while it runs. So each VM the script runs holds one of two slots
 # while it's there (the slots, in the code below): each of the loop's clones, --probe's, and the
 # golden VM, which holds both while it's set up, so it never runs beside a clone. The loop runs a
-# process for each of its slots, each doing step 7 as the loop of one always did, with files of its
-# own: slot 1's have the names the loop's had before there were slots (so a Mac set up then has the
-# same), slot 2's end in -2, as do its clones' names. --probe takes the slot the loop doesn't use,
+# process for each of its slots, each doing step 7, with files of its own: slot K's end in -K, as do
+# its clones' names. --probe takes the slot the loop doesn't use,
 # or, with two, waits for the first a slot gives up between jobs (at once, if its runner has no
 # job). Each clone has BUILD_MOJO_VM_CPUS and BUILD_MOJO_VM_MEMORY: with two, setting it up warns
 # when the Mac's memory is under twice that and 8 GB for itself, or its physical cores under twice
@@ -130,8 +129,8 @@
 #      ~/.build-mojo/mac run from your login on and again whenever it stops: a process for each of
 #      its slots, $BUILD_MOJO_RUNNER_COUNT (two runners at once, above), each over and over, holding
 #      its slot from before a. to after f.:
-#      a. `tart clone` of the golden VM to a throwaway name, $BUILD_MOJO_VM-job-<time> (-2 after it
-#         in slot 2);
+#      a. `tart clone` of the golden VM to a throwaway name, $BUILD_MOJO_VM-job-<time>-K (its slot,
+#         K);
 #      b. the clone started headless, on Softnet (the network, below);
 #      c. its IP and its SSH (by the golden VM's host key), each within 5 minutes, else it didn't boot;
 #      d. a just-in-time runner for one job from GitHub (REST, "Create configuration for a just-in-time
@@ -146,8 +145,8 @@
 #      f. the runner deleted on GitHub if it's still there, so no job lands on it, then the clone
 #         stopped and deleted, and again from a. A failure waits a minute more each time, up to 10.
 #      The Mac is kept from sleeping when idle while the loop runs (caffeinate -i; BUILD_MOJO_VM_AWAKE=0
-#      not; a closed laptop lid still sleeps it). Its log is ~/.build-mojo/mac/loop.log, and the
-#      clones' Tart's clone.log (slot 2's: loop-2.log and clone-2.log). launchd starts it again
+#      not; a closed laptop lid still sleeps it). Its log is ~/.build-mojo/mac/loop.log, each slot's
+#      loop-K.log, and its clones' Tart's clone-K.log. launchd starts it again
 #      whenever it stops (its KeepAlive), and nothing else does; while it's down, the jobs routed to
 #      this Mac wait for it.
 #
@@ -419,11 +418,6 @@ usage() { sed -n '2,/^set -eu/p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'; exit 2;
 now() { date +%s; }
 log() { say "$(date '+%F %T'): $*"; }
 
-# (gone with the organization step: the projects files say whose jobs a Mac takes)
-for v in BUILD_MOJO_REPO BUILD_MOJO_MAC_TRUSTED; do
-    eval "set_v=\${$v+set}"
-    [ -z "$set_v" ] || die "$v is gone: the Macs serve the projects in build-mojo's projects/*.json, at the organization (BUILD_MOJO_ORG, $ORG by default), and those files say who's trusted; unset it"
-done
 case $ORG in
     '' | -* | *[!A-Za-z0-9-]*) die "BUILD_MOJO_ORG: a GitHub organization's login, as MojoKata, not '$ORG'" ;;
 esac
@@ -1429,11 +1423,9 @@ nap() {
 }
 
 # The golden VM this script made, recorded in its state folder as it clones it: it configures,
-# resizes, stops and deletes no other, as a VM of the same name may be someone else's. GOLDEN records
-# that golden_make made or found it; READY, that its setup finished and it shut down cleanly, so the
-# loop clones it.
+# resizes, stops and deletes no other, as a VM of the same name may be someone else's. READY records
+# that its setup finished and it shut down cleanly, so the loop clones it.
 OWNED=$STATE/vm
-GOLDEN=$STATE/golden
 READY=$STATE/ready
 # On Fusion, BY_HAND records that what you do once in the golden VM's window (step 3) is done, as
 # its SSH took the image's password.
@@ -1445,8 +1437,7 @@ ORG_RECORD=$STATE/org
 MAC_ID_FILE=$STATE/mac-id
 ours() { [ -f "$OWNED" ] && [ "$(cat "$OWNED")" = "$VM" ]; }
 by_hand_done() { [ "$(cat "$BY_HAND" 2>/dev/null)" = "$VM" ]; }
-golden_made() { ours && [ "$(cat "$GOLDEN" 2>/dev/null)" = "$VM" ]; }
-golden_ok() { golden_made && [ "$(cat "$READY" 2>/dev/null)" = "$VM" ] && { [ "$BACKEND" = tart ] || { snapshot_ok && vmx_on_net "$(vmx "$VM")"; }; }; }
+golden_ok() { ours && [ "$(cat "$READY" 2>/dev/null)" = "$VM" ] && { [ "$BACKEND" = tart ] || { snapshot_ok && vmx_on_net "$(vmx "$VM")"; }; }; }
 # Fusion's golden VM's snapshot, which its clones link to (step 6)
 snapshot_ok() { [ -x "$VMRUN" ] && fusion listSnapshots "$(vmx "$VM")" 2>/dev/null | grep -qxF "$SNAPSHOT"; }
 # The golden VM stopped from outside: Tart's by tart, Fusion's asked to shut down by VMware Tools first
@@ -1479,13 +1470,7 @@ claim() {
     same_vm
     same_org
     if vm_exists "$VM" && ! ours; then
-        # made by this script before it kept the record: its LaunchAgent runs it, and its key reached it
-        if [ -f "$KEY" ] && [ -f "$STATE/known_hosts" ] && [ -f "$AGENT_PLIST" ] &&
-            grep -qF "<string>$VM</string>" "$AGENT_PLIST"; then
-            echo "$VM" > "$OWNED"
-        else
-            die "a VM $VM is there that this script didn't make, which it won't configure: set BUILD_MOJO_VM to another name"
-        fi
+        die "a VM $VM is there that this script didn't make, which it won't configure: set BUILD_MOJO_VM to another name"
     fi
     mkdir -p "$STATE"
     echo "$ORG" > "$ORG_RECORD"
@@ -1783,13 +1768,12 @@ hold() {
 # by a symbolic link, $STATE/slot-K.lock, naming the PID that holds it: made whole or not at all (ln
 # fails when it's there), so two can't take one, and taken from a PID that has gone.
 #
-# A slot's own files: slot 1's have the names they had before there were slots, so a Mac set up
-# then has the same; slot 2's end in -2. The clone it made, by name, until it's deleted ($CLONE);
+# A slot's own files, slot K's ending in -K: the clone it made, by name, until it's deleted ($CLONE);
 # its runners ($RUNNERS, above); what it's doing, for --status ($PHASE); touched whenever it sees
 # its runner online on GitHub ($HEALTHY); its log, and its clones' Tart's or vmrun's ($LOOP_LOG,
-# $CLONE_LOG); and its clones' names, $BUILD_MOJO_VM-job-<time>, -2 after them in slot 2's. The
+# $CLONE_LOG); and its clones' names, $BUILD_MOJO_VM-job-<time>-K. The
 # loop's process for slot K, while it runs, records its PID ($SLOT_PIDF, slot-K.pid), for --status.
-slot_suffix() { if [ "$1" = 1 ]; then echo ''; else echo "-$1"; fi; }
+slot_suffix() { echo "-$1"; }
 slot_files() {
     SLOT=$1
     SLOT_SUFFIX=$(slot_suffix "$1")
@@ -2046,7 +2030,7 @@ one_job() {
 # The loop (step 7): a process for each slot, 1 to $RUNNER_COUNT (each the script again, as
 # --slot=K), started again if it stops; launchd's SIGTERM passed on to them, and waited for, so each
 # deletes its clone. They stay in the loop's process group: launchd's SIGKILL, past ExitTimeOut,
-# kills them too. Slot 1's log is the loop's own, slot 2's loop-2.log.
+# kills them too. Slot K's log is loop-K.log; the loop's own, loop.log.
 loop() {
     echo $$ > "$LOOP_PID"
     if [ "$AWAKE" = 1 ]; then caffeinate -i -w $$ & fi
@@ -2054,6 +2038,7 @@ loop() {
         log "stopping"; slots_stop; rm -f "$LOOP_PID"; exit 0' TERM INT HUP
     if [ "$RUNNER_COUNT" -gt 1 ]; then log "$RUNNER_COUNT clones at once, each in its slot (BUILD_MOJO_RUNNER_COUNT)"; fi
     while :; do
+        if [ -f "$STATE/loop.log" ] && [ "$(wc -c < "$STATE/loop.log")" -gt 1000000 ]; then : > "$STATE/loop.log"; fi
         k=1
         while [ "$k" -le "$RUNNER_COUNT" ]; do
             eval "pid=\${SLOT_PID_$k:-}"
@@ -2070,11 +2055,7 @@ loop() {
     done
 }
 slot_start() {
-    if [ "$1" = 1 ]; then
-        BUILD_MOJO_RUNNER_COUNT=$RUNNER_COUNT sh "$0" --slot=1 &
-    else
-        BUILD_MOJO_RUNNER_COUNT=$RUNNER_COUNT sh "$0" "--slot=$1" >> "$STATE/loop$(slot_suffix "$1").log" 2>&1 &
-    fi
+    BUILD_MOJO_RUNNER_COUNT=$RUNNER_COUNT sh "$0" "--slot=$1" >> "$STATE/loop$(slot_suffix "$1").log" 2>&1 &
     eval "SLOT_PID_$1=\$!"
 }
 slots_stop() {
@@ -2741,7 +2722,6 @@ golden_make_tart() {
         echo "$VM" > "$OWNED"
         if [ -n "$pulled" ]; then echo "$IMAGE" > "$STATE/image"; fi
     fi
-    echo "$VM" > "$GOLDEN"
     "$TART" set "$VM" --cpu "$CPUS" --memory "$MEMORY" --display "$DISPLAY_SIZE"
     now_gb=$("$TART" get "$VM" --format json | jq -r '.Disk | tostring | split(".")[0]')
     if [ "$DISK" -gt "$now_gb" ]; then "$TART" set "$VM" --disk-size "$DISK"; fi
@@ -2849,7 +2829,6 @@ golden_make_fusion() {
         fusion_vmx "$VM" > "$f.new" && vmx_net "$f.new" && mv "$f.new" "$f"
         echo "$VM" > "$OWNED"
     fi
-    echo "$VM" > "$GOLDEN"
     if snapshot_ok; then
         fusion deleteSnapshot "$f" "$SNAPSHOT" || die "vmrun deleteSnapshot failed (above)"
     fi
@@ -3040,15 +3019,15 @@ setup() {
     deadline=$(($(now) + 900))
     until loop_running && slots_healthy; do
         [ "$(now)" -lt "$deadline" ] ||
-            die "the loop's runner isn't online after 15 minutes ($STATE/loop.log)"
+            die "the loop's runner isn't online after 15 minutes ($STATE/loop-1.log)"
         sleep 20
     done
     if [ "$(group_kind)" = default ]; then say "Note: $DEFAULT_ONLY"; fi
     say "a clone's runner is online in $ORG, $(group_said), labelled $(runner_labels): the $CHIP Mac jobs of $(mac_repos "$SET_UP") that the routing action sends to those labels run here, each in its own clone"
     if [ "$RUNNER_COUNT" -gt 1 ]; then
-        say "$RUNNER_COUNT clones at once, each in its slot, with its own log (slot 2's: $STATE/loop-2.log); mac/runner.sh --status shows each"
+        say "$RUNNER_COUNT clones at once, each in its slot, with its own log ($STATE/loop-1.log, loop-2.log); mac/runner.sh --status shows each"
     fi
-    say "a project added or changed in projects/ needs mac/runner.sh run again, for the golden VM's guard and the runners' labels; while this Mac is down, its jobs wait for it (the loop's log: $STATE/loop.log)"
+    say "a project added or changed in projects/ needs mac/runner.sh run again, for the golden VM's guard and the runners' labels; while this Mac is down, its jobs wait for it (the loop's logs: $STATE/loop.log, and each slot's, loop-1.log)"
 }
 
 # What --probe checks in its clone, as admin: what step 5 put in it, and the grants as the jobs'
@@ -3328,7 +3307,7 @@ status() {
         k=$((k + 1))
     done
     echo "runners: $n of $RUNNER_COUNT healthy now"
-    # each slot of the loop's, and one a --probe has; slot 1 as it was before there were slots
+    # each slot of the loop's, and one a --probe has; with one, slot 1's unprefixed
     k=1
     while [ "$k" -le "$SLOTS" ]; do
         slot_files "$k"

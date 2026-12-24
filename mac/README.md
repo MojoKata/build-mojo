@@ -58,7 +58,7 @@ shuts down, so it never runs beside a clone (macOS lets a Mac run two macOS VMs 
 
 **The loop**, a LaunchAgent of yours, `com.mojokata.build-mojo.mac.runner`, from your login on and
 again whenever it stops, over and over: clones the golden VM (`tart clone`, to
-`build-mojo-mac-job-<time>`) and starts it headless; once it has an IP and SSH (5 minutes each, else it
+`build-mojo-mac-job-<time>-1`) and starts it headless; once it has an IP and SSH (5 minutes each, else it
 didn't boot), asks GitHub for a just-in-time runner for one job (the REST API's
 ["Create configuration for a just-in-time runner for an organization"](https://docs.github.com/en/rest/actions/self-hosted-runners#create-configuration-for-a-just-in-time-runner-for-an-organization):
 in the runner group `build-mojo`, named for this Mac's ID and the clone, labelled `self-hosted`,
@@ -71,7 +71,7 @@ clone. A clone whose runner is online with no job for an hour (`BUILD_MOJO_JIT_I
 replaced by a fresh one, and so is one whose job runs past an hour (`BUILD_MOJO_JOB_LIMIT`), whose
 runner never comes online within 10 minutes, or goes offline for 5 (the Mac slept, say, and GitHub
 gave up on the job); a failure waits a minute more each time, up to 10. Its log is
-`~/.build-mojo/mac/loop.log`. Nothing a job does reaches a later one: the guard, the grants and
+`~/.build-mojo/mac/loop-1.log` (each slot's its own, below, "Two runners at once"). Nothing a job does reaches a later one: the guard, the grants and
 everything else come from the golden VM each time, which no job runs in.
 
 **The runner updates itself** past its pin: when GitHub has a newer one, a clone's runner downloads
@@ -115,8 +115,8 @@ into the loop's LaunchAgent, as it does `BUILD_MOJO_ORG`, where it stays when
 at once, and the golden VM counts while it runs. So every VM the script runs holds one of two
 *slots* while it's there (`~/.build-mojo/mac/slot-1.lock`, `slot-2.lock`): each of the loop's clones,
 `--probe`'s, and the golden VM, which holds both while it's set up, so it never runs beside a clone.
-Slot 1's files are the loop's as they were before (`clone`, `runners`, `loop.log`, `clone.log`);
-slot 2's end in `-2` (`loop-2.log`), as do its clones' names. `--probe` takes the slot the loop
+Each slot's files end in its number (`clone-1`, `runners-1`, `loop-1.log`, `clone-1.log`; slot 2's
+`-2`), as do its clones' names; the loop's own log is `loop.log`. `--probe` takes the slot the loop
 doesn't use, or with two waits for the first one free: a slot gives it up between jobs, and at once
 when its runner has no job. Each clone keeps `BUILD_MOJO_VM_CPUS` and `BUILD_MOJO_VM_MEMORY`, so two
 want twice those: setting it up warns (and goes on) when the Mac's memory is under twice the VM's
@@ -229,11 +229,9 @@ backups, read) and in the environment of every program the loop starts. Setting 
 gh lists the organization's runner groups by its own login (not only by a `GH_TOKEN` of the shell
 it runs in), then that it makes a just-in-time runner in the group (one for the check, with a label
 no job asks for, deleted at once), and stops with what to do when it can't. When the token
-expires, the loop gets no runner (`~/.build-mojo/mac/loop.log`: "GitHub gave no just-in-time
+expires, the loop gets no runner (`~/.build-mojo/mac/loop-1.log`: "GitHub gave no just-in-time
 runner"): make another and sign in with it again.
 
-`BUILD_MOJO_REPO` and `BUILD_MOJO_MAC_TRUSTED`, from before the organization step, are refused, as
-the projects files say all they said.
 
 ## The projects on a Mac
 

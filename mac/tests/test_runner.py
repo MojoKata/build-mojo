@@ -175,7 +175,7 @@ STUBS = {
         "case $* in\n"
         '    "print gui/"*/com.mojokata.build-mojo.mac.runner) [ -f "$STUB_DIR/loop-on" ] || exit 1; printf "\\tpid = 4242\\n" ;;\n'
         '    "bootstrap gui/"*/com.mojokata.build-mojo.mac.runner.plist)\n'
-        '        touch "$STUB_DIR/loop-on" "$HOME/.build-mojo/mac/healthy" ;;\n'
+        '        touch "$STUB_DIR/loop-on" "$HOME/.build-mojo/mac/healthy-1" ;;\n'
         '    "bootout gui/"*/com.mojokata.build-mojo.mac.runner) rm -f "$STUB_DIR/loop-on" ;;\n'
         '    "print gui/"*/*) exit 1 ;;\n'
         '    "bootstrap system "*)\n'
@@ -514,7 +514,7 @@ class MacRunner(unittest.TestCase):
             f.write(f'displayName = "build-mojo-mac"\nethernet0.connectionType = "{connection}"\n')
             if vnet is not None:
                 f.write(f'ethernet0.vnet = "{vnet}"\n')
-        for record in ("vm", "golden", "ready", "by-hand"):
+        for record in ("vm", "ready", "by-hand"):
             with open(os.path.join(self.state, record), "w") as f:
                 f.write(VM + "\n")
         for f in ("id_ed25519", "id_ed25519.pub", "known_hosts"):
@@ -582,7 +582,7 @@ class MacRunner(unittest.TestCase):
         self.assertIn("ARCH='x86_64'", checks)
         self.assertIn("RUNNER_ARCH='x64'", checks)
         self.assertFalse(os.path.exists(os.path.dirname(clone)))
-        self.assertFalse(os.path.exists(os.path.join(self.state, "clone")))
+        self.assertFalse(os.path.exists(os.path.join(self.state, "clone-1")))
 
     def test_the_loop_runs_no_job_on_fusion_until_isolated(self):
         # the LaunchDaemon not installed
@@ -931,21 +931,26 @@ class MacRunner(unittest.TestCase):
         self.assertNotIn("sh -s net-remove", self.calls("sudo"))
 
     def loop_until(self, said, **more):
-        """The loop, run until it says SAID (or 30 seconds), then stopped: what it said."""
+        """The loop, run until it, or its slot 1, says SAID (or 30 seconds), then stopped: what they said."""
         err = os.path.join(self.tmp.name, "loop.err")
         env = self.env("intel")
         env.update(more)
         with open(err, "w") as out:
             loop = subprocess.Popen(["sh", SCRIPT, "--loop"], env=env, stdout=out, stderr=out,
                                     stdin=subprocess.DEVNULL)
+        slot1 = os.path.join(self.state, "loop-1.log")
+        old = len(read(slot1)) if os.path.exists(slot1) else 0
+
+        def logs():
+            return read(err) + (read(slot1)[old:] if os.path.exists(slot1) else "")
         try:
             deadline = time.monotonic() + 30
-            while time.monotonic() < deadline and said not in read(err):
+            while time.monotonic() < deadline and said not in logs():
                 time.sleep(0.2)
         finally:
             loop.send_signal(signal.SIGTERM)  # its trap stops its nap and deletes any clone
             loop.wait(timeout=30)
-        return read(err)
+        return logs()
 
     def test_the_loop_runs_jobs_on_fusion_once_isolated(self):
         self.pf_installed()
@@ -1045,11 +1050,6 @@ class MacRunner(unittest.TestCase):
             out = self.run_script("arm", "--status", BUILD_MOJO_ORG=bad)
             self.assertEqual(out.returncode, 1, bad)
             self.assertIn(f"BUILD_MOJO_ORG: a GitHub organization's login, as MojoKata, not '{bad}'", out.stderr)
-        # what a Mac set up for one repository read: gone, and refused rather than left unread
-        for gone in ("BUILD_MOJO_REPO", "BUILD_MOJO_MAC_TRUSTED"):
-            out = self.run_script("arm", "--status", **{gone: "MojoKata/HudKata"})
-            self.assertEqual(out.returncode, 1, gone)
-            self.assertIn(f"{gone} is gone: the Macs serve the projects in build-mojo's projects/*.json", out.stderr)
         self.assertEqual(self.calls("gh"), [])
 
     def test_a_mac_serves_one_organization_until_removed(self):
@@ -1162,7 +1162,7 @@ class MacRunner(unittest.TestCase):
         self.assertIn(" -F runner_group_id=1 ", check)
         self.forget()
         loop, err = self.start_loop(STUB_JIT="1")
-        self.until(lambda: "waiting for a job" in (self.record("phase") or ""), "slot 1's runner waiting")
+        self.until(lambda: "waiting for a job" in (self.record("phase-1") or ""), "slot 1's runner waiting")
         self.stop_loop(loop)
         jit = next(c for c in self.calls("gh") if "generate-jitconfig" in c)
         self.assertIn(" -F runner_group_id=1 ", jit)
@@ -1244,7 +1244,7 @@ class MacRunner(unittest.TestCase):
         # the checkout's projects changed since: the loop goes by what the golden VM was set up with
         os.remove(os.path.join(self.projects, "other.json"))
         loop, err = self.start_loop(STUB_JIT="1")
-        self.until(lambda: "waiting for a job" in (self.record("phase") or ""), "slot 1's runner waiting")
+        self.until(lambda: "waiting for a job" in (self.record("phase-1") or ""), "slot 1's runner waiting")
         self.stop_loop(loop)
         jit = [c for c in self.calls("gh") if "generate-jitconfig" in c]
         self.assertIn(" -f labels[]=self-hosted -f labels[]=macOS -f labels[]=X64 -f labels[]=hudkata-mac-intel "
@@ -1357,7 +1357,7 @@ class MacRunner(unittest.TestCase):
             "101": {"name": "intel-0a1b2c3d-build-mojo-mac-job-1", "status": "online", "busy": True},
             "102": {"name": "intel-0a1b2c3d-build-mojo-mac-job-2-2", "status": "online", "busy": False}}}
         self.set_github(state)
-        self.write(os.path.join(self.state, "runners"), "101\n")
+        self.write(os.path.join(self.state, "runners-1"), "101\n")
         self.write(os.path.join(self.state, "runners-2"), "102\n")
         out = self.run_script("intel", "--stop")
         self.assertEqual(out.returncode, 1)
@@ -1452,12 +1452,12 @@ class MacRunner(unittest.TestCase):
     def test_one_runner_is_the_default_with_the_files_as_before(self):
         self.pf_installed()
         loop, err = self.start_loop(STUB_JIT="1")
-        self.until(lambda: "waiting for a job" in (self.record("phase") or "")
-                   and os.path.exists(os.path.join(self.state, "healthy")), "slot 1's runner online")
-        clone = self.record("clone")
-        self.assertRegex(clone, rf"^{VM}-job-\d{{8}}-\d{{6}}$")
-        self.assertEqual(self.record("runners"), "101")
-        self.assertIn(f"{clone}: runner 101, waiting for a job", self.record("phase"))
+        self.until(lambda: "waiting for a job" in (self.record("phase-1") or "")
+                   and os.path.exists(os.path.join(self.state, "healthy-1")), "slot 1's runner online")
+        clone = self.record("clone-1")
+        self.assertRegex(clone, rf"^{VM}-job-\d{{8}}-\d{{6}}-1$")
+        self.assertEqual(self.record("runners-1"), "101")
+        self.assertIn(f"{clone}: runner 101, waiting for a job", self.record("phase-1"))
         # no second slot, and the slot held by the loop's one slot process, not the loop itself
         for f in ("clone-2", "runners-2", "phase-2", "healthy-2", "loop-2.log", "slot-2.lock", "slot-2.pid"):
             self.assertFalse(os.path.lexists(os.path.join(self.state, f)), f)
@@ -1481,7 +1481,7 @@ class MacRunner(unittest.TestCase):
         self.stop_loop(loop)
         self.assertIn(f"-T fusion deleteVM {self.state_vmx(clone)}", self.calls("vmrun"))
         self.assertIn("api -X DELETE orgs/MojoKata/actions/runners/101", self.calls("gh"))
-        for f in ("clone", "runners", "slot-1.lock", "slot-1.pid"):
+        for f in ("clone-1", "runners-1", "slot-1.lock", "slot-1.pid"):
             self.assertFalse(os.path.lexists(os.path.join(self.state, f)), f)
 
     def state_vmx(self, name):
@@ -1491,18 +1491,20 @@ class MacRunner(unittest.TestCase):
         self.pf_installed()
         loop, err = self.start_loop(STUB_JIT="1", BUILD_MOJO_RUNNER_COUNT="2")
         self.until(lambda: all("waiting for a job" in (self.record(f"phase{s}") or "")
-                               and os.path.exists(os.path.join(self.state, f"healthy{s}")) for s in ("", "-2")),
+                               and os.path.exists(os.path.join(self.state, f"healthy{s}")) for s in ("-1", "-2")),
                    "both slots' runners online")
-        one, two = self.record("clone"), self.record("clone-2")
-        self.assertRegex(one, rf"^{VM}-job-\d{{8}}-\d{{6}}$")
+        one, two = self.record("clone-1"), self.record("clone-2")
+        self.assertRegex(one, rf"^{VM}-job-\d{{8}}-\d{{6}}-1$")
         self.assertRegex(two, rf"^{VM}-job-\d{{8}}-\d{{6}}-2$")
         # each slot its clone, its runner, its phase, its log, and its own process holding it
-        self.assertEqual((self.record("runners"), self.record("runners-2")), ("101", "102"))
-        self.assertIn(f"{one}: runner 101", self.record("phase"))
+        self.assertEqual((self.record("runners-1"), self.record("runners-2")), ("101", "102"))
+        self.assertIn(f"{one}: runner 101", self.record("phase-1"))
         self.assertIn(f"{two}: runner 102", self.record("phase-2"))
         self.assertIn(f"{two}: booting", read(os.path.join(self.state, "loop-2.log")))
-        self.assertNotIn(two, read(err))
-        self.assertIn(f"{one}: booting", read(err))
+        self.assertNotIn(two, read(os.path.join(self.state, "loop-1.log")))
+        self.assertIn(f"{one}: booting", read(os.path.join(self.state, "loop-1.log")))
+        # the loop's own log has neither's
+        self.assertNotIn("booting", read(err))
         holders = {self.holder(1), self.holder(2)}
         self.assertEqual(len(holders), 2)
         self.assertNotIn(str(loop.pid), holders)
@@ -1527,7 +1529,7 @@ class MacRunner(unittest.TestCase):
             self.assertIn(f"-T fusion deleteVM {self.state_vmx(name)}", vmrun)
         for rid in ("101", "102"):
             self.assertIn(f"api -X DELETE orgs/MojoKata/actions/runners/{rid}", self.calls("gh"))
-        for f in ("clone", "clone-2", "runners", "runners-2", "slot-1.lock", "slot-2.lock", "slot-1.pid", "slot-2.pid"):
+        for f in ("clone-1", "clone-2", "runners-1", "runners-2", "slot-1.lock", "slot-2.lock", "slot-1.pid", "slot-2.pid"):
             self.assertFalse(os.path.lexists(os.path.join(self.state, f)), f)
 
     def test_other_counts_are_refused(self):
@@ -1614,7 +1616,7 @@ class MacRunner(unittest.TestCase):
     def slot_state(self, slot, pid=None, online_ago=None, clone=False):
         """Slot SLOT of the loop's as --status reads it: its process's PID, its runner last seen
         online ONLINE_AGO seconds ago, and a clone."""
-        suffix = "" if slot == 1 else f"-{slot}"
+        suffix = f"-{slot}"
         if pid is not None:
             self.write(os.path.join(self.state, f"slot-{slot}.pid"), f"{pid}\n")
         if online_ago is not None:
@@ -1628,6 +1630,7 @@ class MacRunner(unittest.TestCase):
     def test_status_says_each_runners_health(self):
         self.golden_ready()
         loop_log = os.path.join(self.state, "loop.log")
+        slot_log = os.path.join(self.state, "loop-1.log")
         not_running = f"the loop isn't running (launchctl print gui/{os.getuid()}/com.mojokata.build-mojo.mac.runner)"
         # one runner: the loop not running
         self.assertEqual(self.health(), ["runners: 0 of 1 healthy now", f"NOT healthy: {not_running}"])
@@ -1642,10 +1645,10 @@ class MacRunner(unittest.TestCase):
         # its process running, no clone, its runner last online 11 minutes ago
         slot1 = self.live_pid()
         self.slot_state(1, pid=slot1.pid, online_ago=660)
-        self.assertEqual(self.health()[1], f"NOT healthy: it has no clone ({loop_log})")
+        self.assertEqual(self.health()[1], f"NOT healthy: it has no clone ({slot_log})")
         # with a clone, its runner still not online in the last 10 minutes
         self.slot_state(1, clone=True)
-        self.assertEqual(self.health()[1], f"NOT healthy: its runner wasn't online in the last 10 minutes ({loop_log})")
+        self.assertEqual(self.health()[1], f"NOT healthy: its runner wasn't online in the last 10 minutes ({slot_log})")
         # online 9 minutes ago: healthy
         self.slot_state(1, online_ago=540)
         self.assertEqual(self.health(), [
@@ -1672,7 +1675,7 @@ class MacRunner(unittest.TestCase):
 
     def test_stop_takes_down_every_slot(self):
         self.golden_ready()
-        names = {"": f"{VM}-job-20261224-010101", "-2": f"{VM}-job-20261224-010102-2"}
+        names = {"-1": f"{VM}-job-20261224-010101-1", "-2": f"{VM}-job-20261224-010102-2"}
         for suffix, name in names.items():
             vmx = self.state_vmx(name)
             os.makedirs(os.path.dirname(vmx))
@@ -1680,7 +1683,7 @@ class MacRunner(unittest.TestCase):
             with open(os.path.join(self.stub_dir, "running"), "a") as f:
                 f.write(vmx + "\n")
             self.write(os.path.join(self.state, "clone" + suffix), name + "\n")
-            self.write(os.path.join(self.state, "runners" + suffix), ("101" if not suffix else "102") + "\n")
+            self.write(os.path.join(self.state, "runners" + suffix), ("101" if suffix == "-1" else "102") + "\n")
         # slot 1's from a loop that's gone (killed past launchd's ExitTimeOut, say)
         gone = subprocess.Popen(["true"])
         gone.wait()
@@ -1696,7 +1699,7 @@ class MacRunner(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.dirname(self.state_vmx(name))))
         for rid in ("101", "102"):
             self.assertIn(f"api -X DELETE orgs/MojoKata/actions/runners/{rid}", self.calls("gh"))
-        for f in ("clone", "clone-2", "runners", "runners-2", "slot-1.lock", "slot-2.lock"):
+        for f in ("clone-1", "clone-2", "runners-1", "runners-2", "slot-1.lock", "slot-2.lock"):
             self.assertFalse(os.path.lexists(os.path.join(self.state, f)), f)
 
     def test_stop_and_remove_leave_a_probes_clone(self):
@@ -1759,16 +1762,16 @@ class MacRunner(unittest.TestCase):
     def test_an_idle_slot_gives_way_to_a_waiting_probe(self):
         self.pf_installed()
         loop, err = self.start_loop(STUB_JIT="1", BUILD_MOJO_RUNNER_COUNT="2")
-        self.until(lambda: all("waiting for a job" in (self.record(f"phase{s}") or "") for s in ("", "-2")),
+        self.until(lambda: all("waiting for a job" in (self.record(f"phase{s}") or "") for s in ("-1", "-2")),
                    "both slots' runners waiting for a job")
         probe = self.run_script("intel", "--probe", STUB_JIT="1")
         self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
         self.assertIn("wait  a free slot", probe.stdout)
         self.assertIn("ok    the probe: every step ok", probe.stdout)
-        logs = read(err) + read(os.path.join(self.state, "loop-2.log"))
+        logs = read(os.path.join(self.state, "loop-1.log")) + read(os.path.join(self.state, "loop-2.log"))
         self.assertIn("its runner has no job: it gives way", logs)
         # the slot it gave way in has a clone of the loop's again
-        self.until(lambda: self.record("clone") and self.record("clone-2"), "both slots' clones again")
+        self.until(lambda: self.record("clone-1") and self.record("clone-2"), "both slots' clones again")
         self.stop_loop(loop)
 
 
