@@ -10,10 +10,10 @@
 #
 #     mac/runner.sh            set it up, or again after a change (the projects files' too): each
 #                              step below checks first
-#     mac/runner.sh --status   the golden VM, its projects, the loop, its clones and runners, and
-#                              each runner's health: its slot's process running, and its runner
-#                              online on GitHub in the last 10 minutes; the newest diagnostics
-#                              bundle (step 7, f)
+#     mac/runner.sh --status   a table of the golden VM, its projects, the network, the loop, its
+#                              clones and runners, and each runner's health: its slot's process
+#                              running, and its runner online on GitHub in the last 10 minutes; the
+#                              newest diagnostics bundle (step 7, f); a problem marked
 #     mac/runner.sh --stop     the loop stopped, its clones and their runners deleted (the jobs that
 #                              the routing sends to this Mac wait for it meanwhile)
 #     mac/runner.sh --remove   the same, then this Mac's runners in the organization, the golden VM
@@ -2138,6 +2138,27 @@ slots_take() {
         sleep 5
     done
 }
+# The PID of a setup run that has the golden VM, holding every slot (mac/runner.sh, or a --probe
+# setting it up), if one does
+golden_setup() {
+    gs_k=1 gs_p=
+    while [ "$gs_k" -le "$SLOTS" ]; do
+        gs_h=$(slot_holder "$gs_k")
+        [ -n "$gs_h" ] || return 1
+        if [ -z "$gs_p" ]; then gs_p=$gs_h; elif [ "$gs_h" != "$gs_p" ]; then return 1; fi
+        gs_k=$((gs_k + 1))
+    done
+    echo "$gs_p"
+}
+# Why no clone starts beside the golden VM while it runs, for the loop's log and --probe: a setup
+# run's, or one started by hand (or left running by a setup run that stopped)
+golden_running() {
+    if gr_p=$(golden_setup) && [ "$gr_p" != "$$" ]; then
+        echo "the golden VM $VM is running, as a setup run (PID $gr_p) sets it up: no clone beside it until it's done"
+    else
+        echo "the golden VM $VM is running, started by hand (or left so by a setup run that stopped): no clone starts until it's shut down (from inside it)"
+    fi
+}
 # Who else holds the slots, for what's said while waiting for one
 slots_held() {
     k=1 sh_out=
@@ -2561,7 +2582,7 @@ slot_loop() {
             slot_release "$SLOT"
             nap 300; continue
         elif vm_running "$VM"; then
-            log "the golden VM is running (mac/runner.sh setting it up?): no clone beside it"
+            log "$(golden_running)"
             slot_release "$SLOT"
             nap 30; continue
         elif ! isolated_within 180; then
@@ -3913,7 +3934,7 @@ probe() {
         slot_files "$mine"
         report ok "the golden VM $VM: set up (steps 3 to 6), shut down, ready"
     fi
-    vm_running "$VM" && die "the golden VM is running (mac/runner.sh setting it up?): no clone beside it"
+    if vm_running "$VM"; then die "$(golden_running)"; fi
     name=$(clone_name)
     echo "$name" > "$CLONE"
     # the slot given back once its clone is deleted, else kept, so nothing takes its place
@@ -3969,112 +3990,247 @@ probe() {
     report ok "the probe: every step ok"
 }
 
+# --- --status: a table --------------------------------------------------------------------------
+# A section's heading, then a row for each fact: its field, 14 wide, and its value from column 17,
+# wrapped at spaces onto lines of its own indented to the value, so no line is 100 columns or more
+# ($HOME as ~). A problem's value starts with a marker, ✖, and a warning's with ⚠ (! for both where
+# the locale isn't UTF-8: LC_ALL, else LC_CTYPE, else LANG), which says it without colour too; on a
+# terminal, and with no NO_COLOR, problems are red, warnings yellow and headings bold.
+st_style() {
+    case ${LC_ALL:-${LC_CTYPE:-${LANG:-}}} in
+        *[Uu][Tt][Ff]-8* | *[Uu][Tt][Ff]8*) ST_BAD=$(printf '\342\234\226') ST_WARN=$(printf '\342\232\240') ;;
+        *) ST_BAD='!' ST_WARN='!' ;;
+    esac
+    if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+        ST_RED=$(printf '\033[31m') ST_YELLOW=$(printf '\033[33m') ST_BOLD=$(printf '\033[1m') ST_OFF=$(printf '\033[0m')
+    else
+        ST_RED='' ST_YELLOW='' ST_BOLD='' ST_OFF=''
+    fi
+    ST_ANY=
+}
+heading() {
+    if [ -n "$ST_ANY" ]; then echo; fi
+    ST_ANY=1
+    printf '%s%s%s\n' "$ST_BOLD" "$1" "$ST_OFF"
+}
+# row FIELD VALUE [bad|warn]; subrow, the same in a slot's block (slot_rows), indented 2 more; and
+# subheading, a slot's block's heading
+row() { st_row '  ' 14 "$@"; }
+subrow() { st_row '    ' 12 "$@"; }
+subheading() { printf '  %s%s%s\n' "$ST_BOLD" "$1" "$ST_OFF"; }
+st_row() {
+    case ${5:-} in
+        bad) sw_m=$ST_BAD sw_c=$ST_RED ;;
+        warn) sw_m=$ST_WARN sw_c=$ST_YELLOW ;;
+        *) sw_m='' sw_c='' ;;
+    esac
+    printf '%s\n' "$4" | awk -v lead="$1$(printf "%-$2s" "$3") " -v m="$sw_m" -v c="$sw_c" -v off="$ST_OFF" '
+        function out(l) {
+            if (first) printf "%s%s%s%s%s\n", lead, c, (m != "" ? m " " : ""), l, (c != "" ? off : "")
+            else printf "%s%s%s%s\n", ind, c, l, (c != "" ? off : "")
+            first = 0
+        }
+        { s = s (NR > 1 ? " " : "") $0 }
+        END {
+            h = ENVIRON["HOME"] "/"
+            if (h != "/") { t = ""; while ((i = index(s, h)) > 0) { t = t substr(s, 1, i - 1) "~/"; s = substr(s, i + length(h)) } s = t s }
+            ind = sprintf("%" (length(lead) + (m != "" ? 2 : 0)) "s", "")
+            w = 99 - length(ind)
+            first = 1
+            # (split at each space, so a run of them, as around a command to copy, stays)
+            n = split(s, a, / /)
+            line = ""; words = 0
+            for (i = 1; i <= n; i++) {
+                wd = a[i]
+                if (words == 0 && wd == "" && !first) continue
+                while (length(wd) > w) { if (words) out(line); line = ""; words = 0; out(substr(wd, 1, w)); wd = substr(wd, w + 1) }
+                if (words == 0) { line = wd; words = 1 }
+                else if (length(line) + 1 + length(wd) <= w) { line = line " " wd; words++ }
+                else { out(line); line = wd; words = (wd != "") }
+            }
+            if (words || first) out(line)
+        }'
+}
+# A time as --status shows it: the time of day, its date too when that isn't today ("%F %T" in)
+st_when() {
+    case $1 in "$(date +%F) "*) echo "${1#* }" ;; *) echo "$1" ;; esac
+}
+# A file's time, so
+st_mtime() { st_when "$(stat -f '%Sm' -t '%F %T' "$1")"; }
+
+# slot_rows ROW HOLDER: the slot's rows, by ROW (row or subrow): the PID holding it (HOLDER), its clone, its runners on GitHub, what
+# it did last, and when its runner was last online
+slot_rows() {
+    sr_row=$1 sr_held=$2
+    if [ -n "$sr_held" ]; then "$sr_row" "held by" "PID $sr_held"; fi
+    sr_c=
+    if [ -f "$CLONE" ]; then
+        sr_c=$(cat "$CLONE")
+        if vm_running "$sr_c"; then
+            "$sr_row" clone "$sr_c, at $(vm_ip "$sr_c" || echo "no IP yet")"
+        else
+            "$sr_row" clone "$sr_c, not running"
+        fi
+    else
+        "$sr_row" clone "none"
+    fi
+    for sr_id in $(cat "$RUNNERS" 2>/dev/null || true); do
+        if sr_s=$(runner_state "$sr_id" 2>/dev/null); then
+            case $sr_s in
+                "online true") "$sr_row" "runner $sr_id" "online, busy" ;;
+                "online false") "$sr_row" "runner $sr_id" "online, idle" ;;
+                gone) "$sr_row" "runner $sr_id" "gone from GitHub" ;;
+                *) "$sr_row" "runner $sr_id" "${sr_s% *}" ;;
+            esac
+        else
+            "$sr_row" "runner $sr_id" "GitHub didn't answer" warn
+        fi
+    done
+    if [ -f "$PHASE" ]; then
+        sr_p=$(cat "$PHASE")
+        sr_t=$(printf '%s' "$sr_p" | cut -c 1-19) sr_w=$(printf '%s' "$sr_p" | cut -c 21-)
+        if [ -n "$sr_c" ]; then sr_w=${sr_w#"$sr_c: "}; fi
+        "$sr_row" last "$(st_when "$sr_t")  $sr_w"
+    fi
+    if [ -f "$HEALTHY" ]; then "$sr_row" "last online" "$(st_mtime "$HEALTHY")"; fi
+}
+
 status() {
     same_org
+    st_style
+    heading "build-mojo on this Mac"
     if [ "$BACKEND" = fusion ]; then
-        if [ -x "$VMRUN" ]; then echo "the Mac: Intel; VMware Fusion $(fusion_version): $VMRUN"; else echo "the Mac: Intel; VMware Fusion: not at $FUSION_APP (it's yours to install)"; fi
+        if [ -x "$VMRUN" ]; then row Mac "Intel, VMware Fusion $(fusion_version) ($FUSION_APP)"
+        else row Mac "Intel; VMware Fusion isn't at $FUSION_APP: it's yours to install (BUILD_MOJO_FUSION_APP names another place)" bad; fi
     else
-        echo "the Mac: $CHIP; Tart $TART_VERSION: $TART"
+        row Mac "$CHIP, Tart $TART_VERSION ($TART)"
     fi
-    echo "the organization: $ORG, $(group_said); this Mac: $MAC_NAME$([ ! -s "$MAC_ID_FILE" ] || echo ", its runners named $(cat "$MAC_ID_FILE")-<clone>")"
+    if [ "$(group_kind)" = default ]; then
+        row organization "$ORG, its Default runner group: GitHub allowed no group of the script's own, so every repository in $ORG can target the runners' labels, and the guard in the VM is the only barrier" warn
+    else
+        row organization "$ORG, runner group $GROUP_NAME"
+    fi
+    if [ -s "$MAC_ID_FILE" ]; then row "runners' name" "$(cat "$MAC_ID_FILE")-<clone>"
+    else row "runners' name" "none yet: setting it up names them for this Mac, $MAC_NAME, and an ID of its own"; fi
     if [ -d "$SET_UP" ]; then
         r=$(mac_repos "$SET_UP")
-        echo "the projects the golden VM was set up with that list this Mac: ${r:-none}; its runners' labels: $(runner_labels)"
+        if [ -n "$r" ]; then row projects "$(printf '%s' "$r" | sed 's/ /, /g')"
+        else row projects "none of the golden VM's lists this Mac, $MAC_NAME: mac/runner.sh sets it up with the projects files" bad; fi
+        row labels "$(runner_labels | sed 's/ /, /g')"
     else
-        echo "the golden VM has no projects files yet (mac/runner.sh sets it up with them)"
+        row projects "the golden VM has no projects files yet: mac/runner.sh sets it up with them" bad
     fi
     if [ -n "$PROJECTS" ]; then
         c=$(projects_changed)
-        if [ -n "$c" ]; then echo "projects/ differs from what the golden VM has ($c): mac/runner.sh sets it up again with them"; fi
+        if [ -n "$c" ]; then row "projects files" "projects/ differs from the golden VM's ($c): mac/runner.sh sets it up again with them" warn; fi
     fi
     if ! vm_exists "$VM"; then
-        echo "no golden VM $VM"
+        row "golden VM" "$VM: none yet (mac/runner.sh makes it)" bad
     elif ! ours; then
-        echo "VM $VM: not this script's, which leaves it alone"
+        row "golden VM" "$VM: not this script's, which leaves it alone (BUILD_MOJO_VM names another)" bad
     else
+        gk=
         if golden_ok; then g=ready
-        elif [ "$BACKEND" = fusion ] && ! by_hand_done; then g="waiting for what you do in its window (mac/runner.sh says what)"
-        elif [ "$BACKEND" = fusion ] && ! vmx_on_net "$(vmx "$VM")"; then g="not on build-mojo's network in Fusion, ${VNET:-not made yet}, as the script makes it (mac/runner.sh says what to do)"
-        else g="not set up (mac/runner.sh)"; fi
-        echo "golden VM $VM: $g, $(vm_running "$VM" && echo running || echo "shut down")"
+        elif [ "$BACKEND" = fusion ] && ! by_hand_done; then g="waiting for what you do in its window (mac/runner.sh says what)" gk=warn
+        elif [ "$BACKEND" = fusion ] && ! vmx_on_net "$(vmx "$VM")"; then g="not on build-mojo's network in Fusion, ${VNET:-not made yet}, as the script makes it (mac/runner.sh says what to do)" gk=bad
+        else g="not set up (mac/runner.sh)" gk=bad; fi
+        if ! vm_running "$VM"; then
+            row "golden VM" "$VM: $g, shut down" "$gk"
+        elif gr=$(golden_setup) && [ "$gr" != "$$" ]; then
+            row "golden VM" "$VM: $g, running, as a setup run (PID $gr) sets it up" "$gk"
+        else
+            row "golden VM" "$VM: $([ "$g" = ready ] || echo "$g, ")running; no clone starts until it's shut down (from inside it)" bad
+        fi
         # what the projects' jobs need, from each one's repository, against what the golden VM has
         if [ -n "$PROJECTS" ]; then
             if ! needs_get "$STATE/needs.x"; then
-                echo "what the projects' jobs need: $NEEDS_PROBLEM (setting it up stops on it)"
+                row "job needs" "$NEEDS_PROBLEM (setting it up stops on it)" bad
             elif needs_baked "$STATE/needs.x"; then
-                echo "what the projects' jobs need, as the golden VM has it: $(needs_said "$STATE/needs.x")"
+                row "job needs" "$(needs_said "$STATE/needs.x")"
             else
-                needs_stale "$STATE/needs.x"
+                row "job needs" "$(needs_stale "$STATE/needs.x")" warn
             fi
             rm -rf "${STATE:?}/needs.x"
         fi
     fi
+
+    heading network
     if [ "$BACKEND" = fusion ]; then
-        if [ -z "$VNET" ]; then echo "build-mojo's network in Fusion: none yet (mac/runner.sh makes it)"
-        elif net_ok; then echo "Fusion's host-only network $VNET, build-mojo's own, $NET_SUBNET/24"
-        else echo "Fusion's host-only network $VNET, build-mojo's own, $NET_SUBNET/24: NOT as setting it up wrote it: $WHY"; fi
-        for st_x in $(net_strays); do echo "Fusion's networking file: $(net_stray_said "$st_x")"; done
-        if pf_installed; then echo "LaunchDaemon $PF_LABEL: installed ($PF_PROGRAM; its log, $PF_LOG)"; else echo "LaunchDaemon $PF_LABEL: not installed as this script installs it"; fi
+        if [ -z "$VNET" ]; then row Fusion "build-mojo's network: none yet (mac/runner.sh makes it)" bad
+        elif net_ok; then row Fusion "$VNET, $NET_SUBNET/24, build-mojo's own"
+        else row Fusion "$VNET, $NET_SUBNET/24, build-mojo's own: NOT as setting it up wrote it: $WHY" bad; fi
+        for st_x in $(net_strays); do row networking "$(net_stray_said "$st_x")" warn; done
         if isolated; then
-            echo "the network: isolated by pf, the anchor $PF_ANCHOR $([ "$PF_IF" = none ] && echo "(no interface until a VM runs)" || echo "on $PF_IF") for Fusion's host-only network $VNET, $PF_NET, its NAT on $PF_EXT, loaded as of $(($(now) - PF_AT)) seconds ago"
+            row pf "isolated: anchor $PF_ANCHOR $([ "$PF_IF" = none ] && echo "(no interface until a VM runs)" || echo "on $PF_IF") for $VNET, $PF_NET, NAT on $PF_EXT, loaded $(($(now) - PF_AT)) s ago"
         else
-            echo "the network: NOT isolated: $(not_isolated)"
+            row pf "NOT isolated: $(not_isolated)" bad
         fi
-    elif isolated; then echo "the network: Softnet $SOFTNET_VERSION, $SOFTNET"
-    else echo "the network: Softnet not at $SOFTNET as setup installs it"; fi
-    if loop_running; then echo "the loop, $AGENT: running"; elif loop_loaded; then echo "the loop, $AGENT: loaded, not running"; else echo "the loop, $AGENT: not loaded"; fi
+        if pf_installed; then row LaunchDaemon "$PF_LABEL, installed ($PF_PROGRAM; its log, $PF_LOG)"
+        else row LaunchDaemon "$PF_LABEL: not installed as this script installs it (mac/runner.sh installs it)" bad; fi
+    elif isolated; then row Softnet "$SOFTNET_VERSION, $SOFTNET"
+    else row Softnet "$(not_isolated)" bad; fi
+
+    heading loop
     case $COUNT_FROM in
-        default) from="the default" ;;
-        BUILD_MOJO_RUNNER_COUNT) from="BUILD_MOJO_RUNNER_COUNT, this shell's$(c=$(agent_env BUILD_MOJO_RUNNER_COUNT); [ -z "$c" ] || [ "$c" = "$RUNNER_COUNT" ] || echo "; the loop's LaunchAgent has $c")" ;;
-        *) from="BUILD_MOJO_RUNNER_COUNT, as the loop's LaunchAgent has it" ;;
+        default) from="the default; BUILD_MOJO_RUNNER_COUNT 1 or 2" ;;
+        BUILD_MOJO_RUNNER_COUNT) from="BUILD_MOJO_RUNNER_COUNT, this shell's$(c=$(agent_env BUILD_MOJO_RUNNER_COUNT); [ -z "$c" ] || [ "$c" = "$RUNNER_COUNT" ] || echo "; the loop's LaunchAgent has $c"); 1 or 2" ;;
+        *) from="BUILD_MOJO_RUNNER_COUNT, as the loop's LaunchAgent has it; 1 or 2" ;;
     esac
-    echo "clones at once: $RUNNER_COUNT ($from; 1 or 2)"
-    n=0 k=1
+    at_once="$RUNNER_COUNT clone$([ "$RUNNER_COUNT" = 1 ] || echo s) at once ($from)"
+    if loop_running; then row loop "running, $at_once"
+    elif loop_loaded; then row loop "loaded, not running (launchctl print gui/$(id -u)/$AGENT), $at_once" bad
+    else row loop "not loaded ($AGENT: mac/runner.sh starts it), $at_once" bad; fi
+    # each slot of the loop's, and one a --probe has: with one, slot 1's rows in the loop's own
+    n=0 k=1 why=
     while [ "$k" -le "$RUNNER_COUNT" ]; do
-        if slot_health "$k" > /dev/null; then n=$((n + 1)); fi
+        if slot_health "$k" > /dev/null; then n=$((n + 1)); else why=$(slot_health "$k") || true; fi
         k=$((k + 1))
     done
-    echo "runners: $n of $RUNNER_COUNT healthy now"
-    # each slot of the loop's, and one a --probe has; with one, slot 1's unprefixed
-    k=1
-    while [ "$k" -le "$SLOTS" ]; do
+    one=1 k=2
+    if [ "$RUNNER_COUNT" != 1 ]; then one=; fi
+    while [ -n "$one" ] && [ "$k" -le "$SLOTS" ]; do
         slot_files "$k"
-        h=$(slot_holder "$k")
-        if [ "$k" -le "$RUNNER_COUNT" ] || [ -f "$CLONE" ] || [ -n "$h" ]; then
-            if [ "$RUNNER_COUNT" = 1 ] && [ "$k" = 1 ]; then pre=; else pre="slot $k: "; fi
-            if [ "$k" -le "$RUNNER_COUNT" ]; then echo "${pre}$(slot_health "$k")"; fi
-            if [ -n "$h" ] && { [ -n "$pre" ] || ! loop_running; }; then echo "${pre}held by PID $h"; fi
-            if [ -f "$PHASE" ]; then echo "  ${pre}last: $(cat "$PHASE")"; fi
-            if [ -f "$CLONE" ]; then
-                c=$(cat "$CLONE")
-                if vm_running "$c"; then echo "${pre}clone $c: running at $(vm_ip "$c" || echo "no IP yet")"; else echo "${pre}clone $c: not running"; fi
-            else
-                echo "${pre}no clone"
-            fi
-            ids=$(cat "$RUNNERS" 2>/dev/null || true)
-            for id in $ids; do
-                echo "${pre}runner $id on GitHub: $(runner_state "$id" 2>/dev/null || echo "GitHub didn't answer")"
-            done
-            if [ -f "$HEALTHY" ]; then echo "${pre}a clone's runner last online: $(stat -f '%Sm' -t '%F %T' "$HEALTHY")"; fi
-        fi
+        if [ -f "$CLONE" ] || [ -n "$(slot_holder "$k")" ]; then one=; fi
         k=$((k + 1))
     done
-    slot_files 1
+    if [ "$n" = "$RUNNER_COUNT" ]; then row healthy "$n of $RUNNER_COUNT runners"
+    elif [ "$RUNNER_COUNT" = 1 ]; then row healthy "$n of 1 runners: ${why#NOT healthy: }" warn
+    else row healthy "$n of $RUNNER_COUNT runners" warn; fi
+    if [ -n "$one" ]; then
+        slot_files 1
+        h=$(slot_holder 1)
+        if [ -n "$h" ] && loop_running; then h=; fi
+        slot_rows row "$h"
+    fi
     # the diagnostics bundles (step 7, f): the newest, and how many are kept
     case $KEEP_FROM in
-        default) from="the default" ;;
-        BUILD_MOJO_DIAG_KEEP) from="BUILD_MOJO_DIAG_KEEP, this shell's$(c=$(agent_env BUILD_MOJO_DIAG_KEEP); [ -z "$c" ] || [ "$c" = "$DIAG_KEEP" ] || echo "; the loop's LaunchAgent has $c")" ;;
-        *) from="BUILD_MOJO_DIAG_KEEP, as the loop's LaunchAgent has it" ;;
+        default) from= ;;
+        BUILD_MOJO_DIAG_KEEP) from=" (BUILD_MOJO_DIAG_KEEP, this shell's$(c=$(agent_env BUILD_MOJO_DIAG_KEEP); [ -z "$c" ] || [ "$c" = "$DIAG_KEEP" ] || echo "; the loop's LaunchAgent has $c"))" ;;
+        *) from=" (BUILD_MOJO_DIAG_KEEP, as the loop's LaunchAgent has it)" ;;
     esac
     # shellcheck disable=SC2010 # by their times, the newest first (the clones' names have no newline)
     b=$(ls -t "$DIAG" 2>/dev/null | grep '\.tgz$' | head -n 1) || b=
     if [ "$DIAG_KEEP" = 0 ]; then
-        echo "diagnostics bundles: none made ($from, 0)"
+        row bundles "none made: BUILD_MOJO_DIAG_KEEP is 0$(printf '%s' "$from" | sed 's/(BUILD_MOJO_DIAG_KEEP, /(/')"
     elif [ -n "$b" ]; then
-        echo "diagnostics bundles: the newest $DIAG/$b, made $(stat -f '%Sm' -t '%F %T' "$DIAG/$b"); the newest $DIAG_KEEP kept ($from)"
+        row bundles "the newest $DIAG/$b, made $(st_mtime "$DIAG/$b"); the newest $DIAG_KEEP kept$from"
     else
-        echo "diagnostics bundles: none yet in $DIAG (one for each clone whose runner ran a job, the newest $DIAG_KEEP kept: $from)"
+        row bundles "none yet; the newest $DIAG_KEEP kept$from, in $DIAG"
     fi
+    if [ -z "$one" ]; then
+        k=1
+        while [ "$k" -le "$SLOTS" ]; do
+            slot_files "$k"
+            h=$(slot_holder "$k")
+            if [ "$k" -le "$RUNNER_COUNT" ] || [ -f "$CLONE" ] || [ -n "$h" ]; then
+                if [ "$k" -le "$RUNNER_COUNT" ]; then subheading "slot $k"; else subheading "slot $k, not the loop's (a --probe's)"; fi
+                if [ "$k" -le "$RUNNER_COUNT" ] && ! slot_health "$k" > /dev/null; then subrow health "$(slot_health "$k" | sed 's/^NOT healthy: //')" warn; fi
+                slot_rows subrow "$h"
+            fi
+            k=$((k + 1))
+        done
+    fi
+    slot_files 1
 }
 
 stop() {
