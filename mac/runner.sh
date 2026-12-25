@@ -2356,7 +2356,8 @@ b=$(sysctl -n kern.boottime | sed -n 's/^{ sec = \([0-9]*\),.*/\1/p')
 for d in /Library/Logs/DiagnosticReports "$HOME/Library/Logs/DiagnosticReports"; do
     if [ -d "$d" ]; then sudo -n find "$d" -type f -exec stat -f '%m %N' {} +; fi
 done | awk -v b="${b:-0}" '$1 >= b + 0 { sub(/^[0-9]+ /, ""); print }' > "$t/crash-reports.txt"
-sudo -n tar -czf - -C "$t" crash-reports.txt -T "$t/crash-reports.txt"
+# -T before any file's name: macOS's tar reads its options up to the first, -C aside
+sudo -n tar -czf - -T "$t/crash-reports.txt" -C "$t" crash-reports.txt
 EOF
 }
 # The system log from a minute before the job's start ($1, its epoch seconds) to now, gzipped
