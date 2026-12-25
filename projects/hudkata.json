@@ -1,7 +1,7 @@
 {
   "repo": "MojoKata/HudKata",
   "trusted": ["dongryphon", "donclaudio777"],
-  "macs": ["intel"],
+  "macs": ["apple-silicon", "intel"],
   "labels": {
     "apple-silicon": ["self-hosted", "hudkata-mac"],
     "intel": ["self-hosted", "hudkata-mac-intel"]
