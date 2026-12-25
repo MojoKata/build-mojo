@@ -35,7 +35,7 @@ with `gh` logged in by the organization's token in build-mojo's own gh folder (b
 
 ```sh
 mac/runner.sh            # set it up, or again after a change (its header says each step)
-mac/runner.sh --status   # the golden VM, its projects, the loop, its clones and runners, each one's health
+mac/runner.sh --status   # the golden VM, its projects, the loop, its clones and runners, each one's health, the newest diagnostics bundle
 mac/runner.sh --stop     # the loop and its clones gone (the jobs routed here wait for it)
 mac/runner.sh --remove   # the same, then the golden VM, Softnet (Intel: the pf anchor) and the script's Tart gone
 mac/runner.sh --probe    # the golden VM set up (or the one there), then a clone checked
@@ -74,6 +74,28 @@ gave up on the job); a failure waits a minute more each time, up to 10. Its log 
 `~/.build-mojo/mac/loop-1.log` (each slot's its own, below, "Two runners at once"). Nothing a job does reaches a later one: the guard, the grants and
 everything else come from the golden VM each time, which no job runs in.
 
+**Diagnostics bundles.** A clone is deleted after its job, and what the job left in its VM with it,
+so before the loop deletes a clone whose runner ran a job (however the job ended, the loop stopping
+too), it saves a bundle of it, `~/.build-mojo/mac/diag/<clone>.tgz` (the folder yours alone, 700,
+its files 600). From the clone, over SSH: its crash reports since it booted (the system's and
+admin's `DiagnosticReports`), the system log from a minute before the job's start (`log show
+--style compact`, gzipped), the runner's own logs (its `_diag` and its LaunchAgent's output, never
+its configuration or credentials), and its state at the end: uptime, who's logged in (`who`,
+`last`), its processes by name, its displays (`system_profiler SPDisplaysDataType`). Each of those
+has a time limit (a minute, the log two), as a wedged VM may never answer, and one that fails or
+runs out doesn't stop the next. From the Mac, kept when the VM is already dead or unreachable (and
+all there is when the loop stops during a job): Fusion's `vmware.log` of the clone, the slot's
+`clone-1.log`, and its `loop-1.log`'s lines that name the clone. Nothing about a bundle keeps the
+clone from being deleted or the loop from going on; a clone whose runner never ran a job leaves
+none. The VM's own archives stay archives inside it, never unpacked on the Mac. **A bundle holds the
+job's output** (its steps' logs, in which the runner masks the job's secrets) and stays on the Mac:
+nothing sends it anywhere. The newest 10 are kept, the older deleted (`BUILD_MOJO_DIAG_KEEP`, 0 to
+999; 0 makes none and keeps none). Setting it up writes it into the loop's LaunchAgent, where it
+stays when `mac/runner.sh` runs again without it, as `BUILD_MOJO_RUNNER_COUNT` does. `--status`
+names the newest bundle and when it was made, or says there's none; `--remove` deletes them with the
+rest of `~/.build-mojo/mac`. `tar -xzf` one into a folder of its own to read it: `bundle.txt` says
+what each part is and how its step went, and `errors.txt` what a step's commands said.
+
 **The runner updates itself** past its pin: when GitHub has a newer one, a clone's runner downloads
 it from GitHub and restarts on it before its job, a download the script's SHA-256 doesn't check, so
 the pin is only the version it starts from. The script leaves that on, as a runner kept back
@@ -88,10 +110,54 @@ laptop asleep, the loop stopped, `--stop`) they wait for it, and GitHub fails th
 Nothing on the Mac changes that: to send a project's jobs to GitHub's runners instead, take the Mac
 out of the project's `macs` by a commit to build-mojo (its README, "The projects"), which the next
 run reads. launchd starts the loop again whenever it stops (its LaunchAgent's `KeepAlive`), and
-nothing else does. `--status` says how many of the loop's runners are healthy now (`runners: 1 of 1
-healthy now`), and for each, healthy (its slot's process running, and its runner online on GitHub in
-the last 10 minutes, more than a clone's start takes) or not, and why: the loop or its slot not
-running, no clone, or its runner not online in that time.
+nothing else does. `--status` says how many of the loop's runners are healthy now (`healthy  ✓ 1 of 1
+runners`), and of one that isn't, why: the loop or its slot not running, no clone, or its runner not
+online on GitHub in the last 10 minutes (more than a clone's start takes). It names the newest
+diagnostics bundle (above), and when it was made.
+
+**`--status` is a table**: a section each for this Mac, the network and the loop, and a row for
+each fact: its field, a mark, and its value. A row that's fine is brief, one line; a warning's or
+a problem's says what's needed to fix it (a log's path, the command, a setting of this shell's
+that the loop's LaunchAgent doesn't have), wrapped onto lines of its own under its text so no line
+reaches 100 columns. The marks are each one column wide in any terminal, and none is an emoji
+(`⚠` and `✖` are, and some terminals draw them two columns wide): `✓` fine, `!` a warning, `✗` a
+problem, or `+`, `!` and `x` where the locale isn't UTF-8. A check is only on a row that's fine by
+itself: in a slot that isn't healthy, its rows that are part of why (no clone, what it did last,
+its runner last online over 10 minutes ago) carry its warning, and only the PID holding it, a clone
+running, a runner online (or gone, its job done) and an online in the last 10 minutes keep theirs. On a terminal (not with `NO_COLOR` set,
+nor when its output is piped or saved) the check is green, a warning yellow, a problem red, and the
+headings bold. `~` is your home folder, and times are the time of day (with the date when it isn't
+today). With two clones at once, the loop's section ends with a block for each slot, as it does
+for a `--probe`'s. On an Intel Mac, say:
+
+```
+build-mojo on this Mac
+  Mac            ✓ Intel, VMware Fusion 13.6.2
+  organization   ✓ MojoKata, runner group build-mojo
+  runners' name  ✓ intel-7ed125c5-<clone>
+  projects       ✓ HudKata
+  labels         ✓ self-hosted, macOS, X64, hudkata-mac-intel
+  golden VM      ✓ build-mojo-mac: ready, shut down
+  job needs      ✓ hudkata: rust-toolchain.toml, cargo-llvm-cov 0.9.4
+
+network
+  Fusion         ✓ vmnet77, 172.22.0.0/24, build-mojo's own
+  pf             ✓ isolated, NAT on en0, loaded 23 s ago
+  LaunchDaemon   ✓ installed
+
+loop
+  loop           ✓ running, 1 clone at once
+  healthy        ✓ 1 of 1 runners
+  clone          ✓ build-mojo-mac-job-20261225-094652-1, at 172.22.0.130
+  runner 1120    ✓ online, busy
+  last           ✓ 09:47:10  runner 1120 running a job
+  last online    ✓ 09:47:30
+  bundles        ✓ none yet; the newest 10 kept, in ~/.build-mojo/mac/diag
+```
+
+The golden VM running when no setup run has it (started by hand, say, or left so by one that
+stopped) is a problem there, `build-mojo-mac: running; no clone starts until it's shut down (from
+inside it)`, which the loop's log and `--probe` say too: shut it down from inside it.
 
 **What it costs the Mac:** each job's cold start, a minute or two before its first step: the clone
 (seconds, as APFS copies on write), macOS booting and logging in, the runner registering, and the
@@ -100,7 +166,8 @@ already (below, "Job needs on a Mac"), and restores its cache from GitHub as on 
 (`BUILD_MOJO_VM_CPUS`, `BUILD_MOJO_VM_MEMORY` in MB), busy only during a job. Disk: the golden VM, a
 100 GB disk (`BUILD_MOJO_VM_DISK`) filled only as far as macOS and its tools fill it, plus one clone at
 a time (two with `BUILD_MOJO_RUNNER_COUNT=2`, below), which takes only what its job writes (its toolchain, its build) and gives it back when it's
-deleted, on top of the image Tart keeps in `~/.tart` (about 27 GB to download, more on disk). The
+deleted, on top of the image Tart keeps in `~/.tart` (about 27 GB to download, more on disk), and
+the newest diagnostics bundles (above, `BUILD_MOJO_DIAG_KEEP`), each as large as its job's logs. The
 loop keeps the Mac from sleeping when idle (`caffeinate -i`; its display still sleeps;
 `BUILD_MOJO_VM_AWAKE=0` lets the Mac sleep, and the jobs wait for it). A laptop's closed lid still
 sleeps it: `--stop` first, or the job running then is likely lost and the ones started meanwhile
@@ -163,8 +230,8 @@ the job before it, and only the network above. The VMs' SSH takes the script's o
 that key is in, so the image's documented `admin`/`admin` gets no one in over the network.
 
 **Turning it off:** `mac/runner.sh --stop` (back on with `mac/runner.sh`), or
-`--remove` to take it all away, `~/.build-mojo/mac` with it (and `~/.build-mojo`, if nothing else is
-in it); Tart itself stays if it was yours. The script records the golden VM
+`--remove` to take it all away, `~/.build-mojo/mac` with it, its diagnostics bundles too (and
+`~/.build-mojo`, if nothing else is in it); Tart itself stays if it was yours. The script records the golden VM
 it clones (`~/.build-mojo/mac/vm`) and configures, resizes, stops or deletes no other, stopping
 at a VM of that name it didn't make (`BUILD_MOJO_VM` names another), and deletes only the clones and
 runners it made; `--remove` deletes the image from Tart's cache only if that clone pulled it, not
@@ -425,8 +492,8 @@ Fusion's `vmnet-cli --configure` writes its DHCP's file, and Fusion's networking
 Fusion refuses it, the script stops with Fusion's message, and the file is as it was. Its lines are
 recorded (`~/.build-mojo/mac/network`), and every run after uses that network alone: if its lines
 are gone or changed (Fusion's Settings > Network, say), the script stops and says so, and the loop
-runs no job, as it never takes over a network someone else changed. `--status` names it (`Fusion's
-host-only network vmnet77, build-mojo's own, 172.22.0.0/24`), and `--remove` takes it out of the
+runs no job, as it never takes over a network someone else changed. `--status` names it (`Fusion
+vmnet77, 172.22.0.0/24, build-mojo's own`), and `--remove` takes it out of the
 file, with its folder, and restarts Fusion's networking.
 
 *When the networking file needs a cleanup.* What the script won't touch, it leaves for you, and

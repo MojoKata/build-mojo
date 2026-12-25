@@ -10,13 +10,15 @@
 #
 #     mac/runner.sh            set it up, or again after a change (the projects files' too): each
 #                              step below checks first
-#     mac/runner.sh --status   the golden VM, its projects, the loop, its clones and runners, and
-#                              each runner's health: its slot's process running, and its runner
-#                              online on GitHub in the last 10 minutes
+#     mac/runner.sh --status   a table of the golden VM, its projects, the network, the loop, its
+#                              clones and runners, and each runner's health: its slot's process
+#                              running, and its runner online on GitHub in the last 10 minutes; the
+#                              newest diagnostics bundle (step 7, f); each row marked
 #     mac/runner.sh --stop     the loop stopped, its clones and their runners deleted (the jobs that
 #                              the routing sends to this Mac wait for it meanwhile)
 #     mac/runner.sh --remove   the same, then this Mac's runners in the organization, the golden VM
-#                              and the image (if the script made the one and pulled the other),
+#                              and the image (if the script made the one and pulled the other), the
+#                              diagnostics bundles (with the rest of ~/.build-mojo/mac),
 #                              Softnet, its key and the script's Tart deleted (on Intel, the pf
 #                              anchor, its NAT and its LaunchDaemon in Softnet's place, and
 #                              build-mojo's network in Fusion); the runner group stays, as others'
@@ -153,7 +155,7 @@
 #   7. The loop, a LaunchAgent of yours, com.mojokata.build-mojo.mac.runner, a copy of this script in
 #      ~/.build-mojo/mac run from your login on and again whenever it stops: a process for each of
 #      its slots, $BUILD_MOJO_RUNNER_COUNT (two runners at once, above), each over and over, holding
-#      its slot from before a. to after f.:
+#      its slot from before a. to after g.:
 #      a. `tart clone` of the golden VM to a throwaway name, $BUILD_MOJO_VM-job-<time>-K (its slot,
 #         K);
 #      b. the clone started headless, on Softnet (the network, below);
@@ -167,11 +169,27 @@
 #         runner is online with no job for $BUILD_MOJO_JIT_IDLE minutes (60: a fresh clone then), its
 #         job passes $BUILD_MOJO_JOB_LIMIT minutes (60), it never comes online within 10 minutes, or it
 #         goes offline for 5 (the Mac slept, say, and GitHub gave up on the job);
-#      f. the runner deleted on GitHub if it's still there, so no job lands on it, then the clone
+#      f. when its runner was seen running a job, however it ended (the loop stopping too), the
+#         clone's diagnostics bundle, ~/.build-mojo/mac/diag/<clone>.tgz (the folder 700, its files
+#         600), the newest $BUILD_MOJO_DIAG_KEEP kept (10; 0: none made, none kept) and the older
+#         deleted. From the clone, over SSH: its crash reports since it booted (the system's and
+#         admin's DiagnosticReports, by sudo), the system log from a minute before the job's start
+#         (log show, compact, gzipped), the runner's logs (its _diag and its LaunchAgent's output,
+#         never its configuration or credentials) and its state at the end (its uptime, who's logged
+#         in, its processes by name, its displays), each step within a time limit (60 seconds, the
+#         log 120), as the VM may be wedged, and none stopping the next. From the Mac, kept when the
+#         VM is dead or unreachable (and alone when the loop stops): Fusion's vmware.log of the clone,
+#         the slot's clone-K.log, and its loop-K.log's lines that name the clone. The VM's archives
+#         stay archives in it, never unpacked on the Mac. It holds the job's output (its step logs,
+#         which the runner masks secrets in), and it stays on the Mac: nothing sends it anywhere.
+#         Nothing in it keeps the clone from being deleted, nor the loop from going on;
+#      g. the runner deleted on GitHub if it's still there, so no job lands on it, then the clone
 #         stopped and deleted, and again from a. A failure waits a minute more each time, up to 10.
 #      The Mac is kept from sleeping when idle while the loop runs (caffeinate -i; BUILD_MOJO_VM_AWAKE=0
 #      not; a closed laptop lid still sleeps it). Its log is ~/.build-mojo/mac/loop.log, each slot's
-#      loop-K.log, and its clones' Tart's clone-K.log. launchd starts it again
+#      loop-K.log, and its clones' Tart's clone-K.log. Setting it up writes BUILD_MOJO_DIAG_KEEP into
+#      the loop's LaunchAgent, where it stays until setting it up again names another, as
+#      BUILD_MOJO_RUNNER_COUNT does; --status names the newest bundle. launchd starts it again
 #      whenever it stops (its KeepAlive), and nothing else does; while it's down, the jobs routed to
 #      this Mac wait for it.
 #
@@ -279,7 +297,7 @@
 #      build-mojo-ready, which each clone is linked to: a clone takes only what its job writes.
 #   7. a. `vmrun clone ... linked -snapshot=build-mojo-ready`; b. `vmrun start ... nogui`; c. then the
 #      pf anchor for the clone's network, and the clone's checks of it (the network, above), before
-#      its runner; f. `vmrun stop ... hard`, then `vmrun deleteVM`.
+#      its runner; g. `vmrun stop ... hard`, then `vmrun deleteVM`.
 # Fusion has no Softnet: its clones are on a host-only network, NATed by the Mac and kept off its
 # local network and its own services by the pf anchor (the network, above). While that can't be
 # shown, setting it up stops once the golden VM is ready, the loop runs no job, and --probe and
@@ -404,16 +422,26 @@ ISO=$FUSION_VMS/install-macos.iso
 # The loop's LaunchAgent, by its label
 AGENT=com.mojokata.build-mojo.mac.runner
 AGENT_PLIST=$HOME/Library/LaunchAgents/$AGENT.plist
-# How many clones the loop keeps at once, each with its runner (two runners at once, above):
-# BUILD_MOJO_RUNNER_COUNT, else what the loop's LaunchAgent has (setting it up writes it there),
-# else 1
-agent_count() {
-    sed -n 's|^ *<key>BUILD_MOJO_RUNNER_COUNT</key><string>\(.*\)</string>$|\1|p' "$AGENT_PLIST" 2>/dev/null | head -n 1
+# A setting's value as the loop's LaunchAgent has it, by its variable's name (setting it up writes it there)
+agent_env() {
+    sed -n "s|^ *<key>$1</key><string>\\(.*\\)</string>\$|\\1|p" "$AGENT_PLIST" 2>/dev/null | head -n 1
 }
+# How many clones the loop keeps at once, each with its runner (two runners at once, above):
+# BUILD_MOJO_RUNNER_COUNT, else what the loop's LaunchAgent has, else 1
 RUNNER_COUNT=${BUILD_MOJO_RUNNER_COUNT:-}
 COUNT_FROM=BUILD_MOJO_RUNNER_COUNT
-if [ -z "$RUNNER_COUNT" ]; then RUNNER_COUNT=$(agent_count) COUNT_FROM="the loop's LaunchAgent, $AGENT_PLIST,"; fi
+if [ -z "$RUNNER_COUNT" ]; then RUNNER_COUNT=$(agent_env BUILD_MOJO_RUNNER_COUNT) COUNT_FROM="the loop's LaunchAgent, $AGENT_PLIST,"; fi
 if [ -z "$RUNNER_COUNT" ]; then RUNNER_COUNT=1 COUNT_FROM=default; fi
+# How many diagnostics bundles the loop keeps, the newest (step 7, f): BUILD_MOJO_DIAG_KEEP,
+# else what the loop's LaunchAgent has, else 10; 0, none made. Each step of a bundle's in the VM has
+# DIAG_LIMIT seconds (the system log's twice that); BUILD_MOJO_DIAG_LIMIT is the tests' stand-in
+# for 60, and nothing else's.
+DIAG=$STATE/diag
+DIAG_KEEP=${BUILD_MOJO_DIAG_KEEP:-}
+KEEP_FROM=BUILD_MOJO_DIAG_KEEP
+if [ -z "$DIAG_KEEP" ]; then DIAG_KEEP=$(agent_env BUILD_MOJO_DIAG_KEEP) KEEP_FROM="the loop's LaunchAgent, $AGENT_PLIST,"; fi
+if [ -z "$DIAG_KEEP" ]; then DIAG_KEEP=10 KEEP_FROM=default; fi
+DIAG_LIMIT=${BUILD_MOJO_DIAG_LIMIT:-60}
 # The network (above), as Softnet's rules (its `softnet --help`): what the VM may and may not reach
 NET_ALLOW='in proto tcp @host port 22,out proto udp @host port 53,out proto tcp @host port 53'
 NET_BLOCK='out @host,out 10.0.0.0/8,out 172.16.0.0/12,out 192.168.0.0/16,out 169.254.0.0/16,out 100.64.0.0/10,out 224.0.0.0/4'
@@ -462,6 +490,14 @@ esac
 case $RUNNER_COUNT in
     1 | 2) ;;
     *) die "BUILD_MOJO_RUNNER_COUNT ($COUNT_FROM): 1 or 2 clones at once, not '$RUNNER_COUNT': macOS's licence lets a Mac run two macOS VMs at once, and the golden VM counts while it runs, so setting it up and the loop never run more than two together" ;;
+esac
+case $DIAG_KEEP in
+    [0-9] | [1-9][0-9] | [1-9][0-9][0-9]) ;;
+    *) die "BUILD_MOJO_DIAG_KEEP ($KEEP_FROM): how many diagnostics bundles the loop keeps, 0 to 999 (0: none made), not '$DIAG_KEEP'" ;;
+esac
+case $DIAG_LIMIT in
+    [1-9] | [1-9][0-9] | [1-9][0-9][0-9]) ;;
+    *) die "BUILD_MOJO_DIAG_LIMIT: seconds, 1 to 999, not '$DIAG_LIMIT'" ;;
 esac
 # (pf_program writes them into its program, in single quotes)
 case $PF_ROOT$NETWORKING$FUSION_APP in
@@ -2102,6 +2138,27 @@ slots_take() {
         sleep 5
     done
 }
+# The PID of a setup run that has the golden VM, holding every slot (mac/runner.sh, or a --probe
+# setting it up), if one does
+golden_setup() {
+    gs_k=1 gs_p=
+    while [ "$gs_k" -le "$SLOTS" ]; do
+        gs_h=$(slot_holder "$gs_k")
+        [ -n "$gs_h" ] || return 1
+        if [ -z "$gs_p" ]; then gs_p=$gs_h; elif [ "$gs_h" != "$gs_p" ]; then return 1; fi
+        gs_k=$((gs_k + 1))
+    done
+    echo "$gs_p"
+}
+# Why no clone starts beside the golden VM while it runs, for the loop's log and --probe: a setup
+# run's, or one started by hand (or left running by a setup run that stopped)
+golden_running() {
+    if gr_p=$(golden_setup) && [ "$gr_p" != "$$" ]; then
+        echo "the golden VM $VM is running, as a setup run (PID $gr_p) sets it up: no clone beside it until it's done"
+    else
+        echo "the golden VM $VM is running, started by hand (or left so by a setup run that stopped): no clone starts until it's shut down (from inside it)"
+    fi
+}
 # Who else holds the slots, for what's said while waiting for one
 slots_held() {
     k=1 sh_out=
@@ -2171,8 +2228,10 @@ session_up() {
 }
 
 # One clone, for one job (step 7, a to e), in the slot this process holds: fails when it didn't get
-# as far as a runner online
+# as far as a runner online. JOB is its job's start, once its runner is seen running one (none: no
+# job), which its diagnostics bundle (below) reads
 one_job() {
+    job=
     name=$(clone_name)
     echo "$name" > "$CLONE"
     phase "$name: cloned from $VM"
@@ -2254,6 +2313,189 @@ one_job() {
     done
 }
 
+# --- the diagnostics bundles (step 7, f) --------------------------------------------------------
+# within SECONDS IN OUT ERR COMMAND...: COMMAND, its stdin IN, its output to OUT and its errors added
+# to ERR, ended (it and what it started) once it has run SECONDS, as macOS has no timeout(1); its exit
+# status, or 124 when it was ended. WITHIN is its PID while it runs, which the slot's trap ends
+WITHIN=
+within() {
+    w_s=$1 w_in=$2 w_out=$3 w_err=$4
+    shift 4
+    rm -f "$w_out.rc"
+    { w_rc=0; "$@" < "$w_in" > "$w_out" 2>> "$w_err" || w_rc=$?; echo "$w_rc" > "$w_out.rc"; } &
+    WITHIN=$!
+    w_t=$(($(now) + w_s))
+    until [ -f "$w_out.rc" ]; do
+        if [ "$(now)" -ge "$w_t" ]; then within_end; rm -f "$w_out.rc"; return 124; fi
+        sleep 1
+    done
+    wait "$WITHIN" 2>/dev/null || true
+    WITHIN=
+    w_rc=$(cat "$w_out.rc" 2>/dev/null) || w_rc=1
+    rm -f "$w_out.rc"
+    case $w_rc in [0-9] | [0-9][0-9] | [0-9][0-9][0-9]) return "$w_rc" ;; *) return 1 ;; esac
+}
+within_end() {
+    [ -n "$WITHIN" ] || return 0
+    pkill -TERM -P "$WITHIN" 2>/dev/null || true
+    kill -TERM "$WITHIN" 2>/dev/null || true
+    wait "$WITHIN" 2>/dev/null || true
+    WITHIN=
+}
+
+# What the bundle's steps run in the VM, each by sh as admin, sudo -n for what's root's (the
+# provisioning gives admin passwordless sudo), its output what the Mac keeps. Archives of the VM's
+# stay archives in the bundle, never unpacked on the Mac.
+# The crash reports since the clone booted, the system's and admin's, and their list
+diag_crashes() {
+    cat <<'EOF'
+# build-mojo-diag: the crash reports since the clone booted
+t=$(mktemp -d -t build-mojo-diag) || exit 1
+trap 'rm -rf "$t"' EXIT
+b=$(sysctl -n kern.boottime | sed -n 's/^{ sec = \([0-9]*\),.*/\1/p')
+for d in /Library/Logs/DiagnosticReports "$HOME/Library/Logs/DiagnosticReports"; do
+    if [ -d "$d" ]; then sudo -n find "$d" -type f -exec stat -f '%m %N' {} +; fi
+done | awk -v b="${b:-0}" '$1 >= b + 0 { sub(/^[0-9]+ /, ""); print }' > "$t/crash-reports.txt"
+sudo -n tar -czf - -C "$t" crash-reports.txt -T "$t/crash-reports.txt"
+EOF
+}
+# The system log from a minute before the job's start ($1, its epoch seconds) to now, gzipped
+diag_system_log() {
+    cat <<'EOF'
+# build-mojo-diag: the system log from a minute before the job's start
+t=$(mktemp -d -t build-mojo-diag) || exit 1
+trap 'rm -rf "$t"' EXIT
+s=$(date -r "$1" '+%Y-%m-%d %H:%M:%S') || exit 1
+{ sudo -n log show --start "$s" --style compact; echo "$?" > "$t/rc"; } | gzip -c
+exit "$(cat "$t/rc")"
+EOF
+}
+# The runner's own logs, its _diag (each job's step logs too, which the runner masks secrets in) and
+# its LaunchAgent's output; never its configuration (.runner, .credentials*, the just-in-time one)
+diag_runner_logs() {
+    cat <<'EOF'
+# build-mojo-diag: the runner's logs
+cd "$HOME" || exit 1
+set --
+for d in build-mojo-runner/_diag Library/Logs/build-mojo-runner; do
+    if [ -d "$d" ]; then set -- "$@" "$d"; fi
+done
+[ "$#" -gt 0 ] || { echo "neither ~/build-mojo-runner/_diag nor ~/Library/Logs/build-mojo-runner is there" >&2; exit 1; }
+tar -czf - --exclude '.runner*' --exclude '.credentials*' --exclude '*jitconfig*' --exclude '.env' --exclude '.path' "$@"
+EOF
+}
+# The VM's state at the end: its time, its uptime, who's logged in and was, who has its console, its
+# processes by name (not their arguments, which may hold a job's secrets), its displays
+diag_vm_state() {
+    cat <<'EOF'
+# build-mojo-diag: the VM's state at the end
+show() { echo "== $*"; sh -c "$*" 2>&1; echo; }
+show date
+show uptime
+show who
+show 'last -20'
+show 'stat -f %Su /dev/console'
+show 'ps -axo user,pid,ppid,lstart,comm'
+show 'system_profiler SPDisplaysDataType'
+EOF
+}
+
+# diag_step WHAT FILE SECONDS SCRIPT [ARG]: SCRIPT's text, a function's above, run in the clone with
+# ARG, its output to FILE in the bundle, within SECONDS; how it went to the bundle's bundle.txt, its
+# errors to errors.txt
+diag_step() {
+    echo "== $1" >> "$DM_DIR/errors.txt"
+    "$4" > "$DM_PART/step.sh"
+    dst_rc=0
+    within "$3" "$DM_PART/step.sh" "$DM_DIR/$2" "$DM_DIR/errors.txt" vm_ssh sh -s ${5:+"$5"} || dst_rc=$?
+    case $dst_rc in
+        0) echo "$1: $2" ;;
+        124) echo "$1: not done within $3 seconds, ended (what it had: $2)" ;;
+        *) echo "$1: failed, exit status $dst_rc (errors.txt; what it had: $2)" ;;
+    esac >> "$DM_DIR/bundle.txt"
+}
+
+# diag_save all|mac: once a clone's job has ended (JOB, as one_job left it, its start), before the
+# clone is deleted, its diagnostics bundle, $DIAG/<clone>.tgz (files 600, in a folder 700), unless
+# DIAG_KEEP is 0; then each bundle past the newest DIAG_KEEP deleted (with 0, every one). From the
+# clone over SSH, each step within its time limit and none stopping the next: the crash reports since
+# it booted, the system log from a minute before the job's start, the runner's logs, and its state at
+# the end. From the Mac, kept when the VM is dead or unreachable: Fusion's vmware.log of the clone,
+# its Tart's or vmrun's log (clone-K.log), and the slot's log lines that name it. With mac (the slot
+# stopping, by its trap), the Mac's alone, and a bundle the trap stopped is finished so. It never
+# fails the loop: what failed is in the bundle, or the slot's log, and the clone is deleted after it.
+DM_CLONE='' DM_JOB=''
+diag_save() {
+    ds_mode=$1
+    if [ -n "$DM_CLONE" ]; then
+        # a bundle being made when the trap came: what it has, finished with the Mac's side
+        within_end
+        echo "the slot stopped while this was made: what it had, then the Mac's side" >> "$DM_DIR/bundle.txt"
+        ds_mode=rest
+    elif [ -n "${job:-}" ] && [ "$DIAG_KEEP" -gt 0 ] && [ -f "$CLONE" ]; then
+        DM_CLONE=$(cat "$CLONE") DM_JOB=$job
+        DM_PART=$DIAG/part$SLOT_SUFFIX
+        DM_DIR=$DM_PART/$DM_CLONE
+    else
+        job=
+        diag_prune
+        return 0
+    fi
+    job=
+    ds_umask=$(umask)
+    umask 077
+    diag_make "$ds_mode" || log "$DM_CLONE: no diagnostics bundle in $DIAG (above)"
+    umask "$ds_umask"
+    DM_CLONE=
+    rm -rf "${DM_PART:?}"
+    diag_prune
+}
+# diag_make all|mac|rest: the bundle, from the clone and the Mac, or the Mac alone, or the rest of
+# one stopped (its Mac's side)
+diag_make() {
+    if [ "$1" != rest ]; then
+        # the slot's own folder for it, anything a stopped one left there deleted
+        mkdir -p "$DIAG" && chmod 700 "$DIAG" && rm -rf "${DM_PART:?}" && mkdir -p "$DM_DIR" || return 1
+        if [ "$1" = all ]; then phase "$DM_CLONE: its diagnostics bundle"; fi
+        {
+            echo "the clone: $DM_CLONE, slot $SLOT, on $BACKEND ($CHIP), its IP ${IP:-none}"
+            echo "its job: seen running from $DM_JOB to $(now) (seconds since 1970; the loop's log, loop.log here, has their times)"
+            echo "the bundle: made $(date '+%F %T %z')"
+        } > "$DM_DIR/bundle.txt"
+        if [ "$1" = mac ]; then
+            echo "from the clone: nothing, as the slot stopped" >> "$DM_DIR/bundle.txt"
+        elif vm_alive "$DM_CLONE" "$TART_PID"; then
+            diag_step "the crash reports since the clone booted" crash-reports.tgz "$DIAG_LIMIT" diag_crashes
+            diag_step "the system log from a minute before the job's start" system-log.txt.gz $((DIAG_LIMIT * 2)) \
+                diag_system_log $((DM_JOB - 60))
+            diag_step "the runner's logs" runner-logs.tgz "$DIAG_LIMIT" diag_runner_logs
+            diag_step "the VM's state at the end" vm-state.txt "$DIAG_LIMIT" diag_vm_state
+        else
+            echo "from the clone: nothing, as the VM had stopped" >> "$DM_DIR/bundle.txt"
+        fi
+    fi
+    [ -d "$DM_DIR" ] || return 1
+    # the Mac's side
+    if [ "$BACKEND" = fusion ]; then
+        dm_v=$(dirname "$(vmx "$DM_CLONE")")/vmware.log
+        if cp "$dm_v" "$DM_DIR/vmware.log" 2>/dev/null; then echo "Fusion's log of the clone: vmware.log"; else echo "Fusion's log of the clone: none at $dm_v"; fi
+    fi >> "$DM_DIR/bundle.txt"
+    if cp "$CLONE_LOG" "$DM_DIR/" 2>/dev/null; then echo "the slot's $([ "$BACKEND" = fusion ] && echo vmrun || echo Tart) log: ${CLONE_LOG##*/}"; else echo "the slot's ${CLONE_LOG##*/}: none"; fi >> "$DM_DIR/bundle.txt"
+    grep -F "$DM_CLONE" "$LOOP_LOG" > "$DM_DIR/loop.log" 2>/dev/null || true
+    echo "the slot's log lines that name the clone: loop.log" >> "$DM_DIR/bundle.txt"
+    tar -czf "$DM_PART/bundle.tgz" -C "$DM_PART" "$DM_CLONE" && chmod 600 "$DM_PART/bundle.tgz" &&
+        mv "$DM_PART/bundle.tgz" "$DIAG/$DM_CLONE.tgz" || return 1
+    log "$DM_CLONE: its diagnostics bundle, $DIAG/$DM_CLONE.tgz"
+}
+# The bundles past the newest DIAG_KEEP deleted
+diag_prune() {
+    [ -d "$DIAG" ] || return 0
+    # shellcheck disable=SC2010 # by their times, the newest first (the clones' names have no newline)
+    ls -t "$DIAG" | grep '\.tgz$' | tail -n +"$((DIAG_KEEP + 1))" | while IFS= read -r dp_f; do
+        rm -f "$DIAG/${dp_f:?}"
+    done
+}
+
 # The loop (step 7): a process for each slot, 1 to $RUNNER_COUNT (each the script again, as
 # --slot=K), started again if it stops; launchd's SIGTERM passed on to them, and waited for, so each
 # deletes its clone. They stay in the loop's process group: launchd's SIGKILL, past ExitTimeOut,
@@ -2305,11 +2547,13 @@ slot_loop() {
     slot_files "$SLOT_ARG"
     mkdir -p "$STATE"
     echo $$ > "$SLOT_PIDF"
-    # (no second signal ends it while it deletes its clone)
+    # (no second signal ends it while it deletes its clone; a clone's job, or its bundle, left: the
+    # bundle from the Mac's side, before the clone goes)
     trap 'trap "" TERM INT HUP; if [ -n "$NAP" ]; then kill "$NAP" 2>/dev/null || true; fi
-        log "stopping"; if slot_mine "$SLOT" && clone_down; then slot_release "$SLOT"; fi
+        log "stopping"; diag_save mac || true; if slot_mine "$SLOT" && clone_down; then slot_release "$SLOT"; fi
         rm -f "$SLOT_PIDF"; exit 0' TERM INT HUP
     SSH_STRICT=yes # a clone has the golden VM's host key
+    diag_prune
     fails=0 why=
     while :; do
         for f in "$LOOP_LOG" "$CLONE_LOG"; do
@@ -2338,7 +2582,7 @@ slot_loop() {
             slot_release "$SLOT"
             nap 300; continue
         elif vm_running "$VM"; then
-            log "the golden VM is running (mac/runner.sh setting it up?): no clone beside it"
+            log "$(golden_running)"
             slot_release "$SLOT"
             nap 30; continue
         elif ! isolated_within 180; then
@@ -2351,9 +2595,11 @@ slot_loop() {
             nap 300; continue
         elif one_job; then
             fails=0
+            diag_save all || true
             clone_down || fails=1
         else
             fails=$((fails + 1))
+            diag_save all || true
             clone_down || true
         fi
         # the slot kept while its clone couldn't be deleted, so no other VM takes its place
@@ -2393,6 +2639,7 @@ agent_plist() {
         <key>BUILD_MOJO_JIT_IDLE</key><string>$IDLE</string>
         <key>BUILD_MOJO_JOB_LIMIT</key><string>$JOB_LIMIT</string>
         <key>BUILD_MOJO_RUNNER_COUNT</key><string>$RUNNER_COUNT</string>
+        <key>BUILD_MOJO_DIAG_KEEP</key><string>$DIAG_KEEP</string>
         <key>GH_CONFIG_DIR</key><string>$(xml "$GH_CONFIG_DIR")</string>
     </dict>
 $3
@@ -3687,7 +3934,7 @@ probe() {
         slot_files "$mine"
         report ok "the golden VM $VM: set up (steps 3 to 6), shut down, ready"
     fi
-    vm_running "$VM" && die "the golden VM is running (mac/runner.sh setting it up?): no clone beside it"
+    if vm_running "$VM"; then die "$(golden_running)"; fi
     name=$(clone_name)
     echo "$name" > "$CLONE"
     # the slot given back once its clone is deleted, else kept, so nothing takes its place
@@ -3743,96 +3990,267 @@ probe() {
     report ok "the probe: every step ok"
 }
 
+# --- --status: a table --------------------------------------------------------------------------
+# A section's heading, then a row for each fact: its field, 14 wide, its mark, and its value from
+# column 19, wrapped at spaces onto lines of their own indented to it, so no line is 100 columns or
+# more ($HOME as ~). A row that's fine is brief; one with a problem or a warning says what's needed
+# to fix it. The marks, each one column wide in any terminal: fine ✓ (U+2713), a warning !, a
+# problem ✗ (U+2717), none of them emoji (⚠ and ✖ are, and some terminals draw them two wide);
+# where the locale isn't UTF-8 (LC_ALL, else LC_CTYPE, else LANG), + ! x. On a terminal, with no
+# NO_COLOR, the check is green, a warning's value yellow, a problem's red, and headings bold.
+st_style() {
+    case ${LC_ALL:-${LC_CTYPE:-${LANG:-}}} in
+        *[Uu][Tt][Ff]-8* | *[Uu][Tt][Ff]8*) ST_OK=$(printf '\342\234\223') ST_WARN='!' ST_BAD=$(printf '\342\234\227') ;;
+        *) ST_OK='+' ST_WARN='!' ST_BAD='x' ;;
+    esac
+    if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+        ST_GREEN=$(printf '\033[32m') ST_RED=$(printf '\033[31m') ST_YELLOW=$(printf '\033[33m')
+        ST_BOLD=$(printf '\033[1m') ST_OFF=$(printf '\033[0m')
+    else
+        ST_GREEN='' ST_RED='' ST_YELLOW='' ST_BOLD='' ST_OFF=''
+    fi
+    ST_ANY=
+}
+heading() {
+    if [ -n "$ST_ANY" ]; then echo; fi
+    ST_ANY=1
+    printf '%s%s%s\n' "$ST_BOLD" "$1" "$ST_OFF"
+}
+# row FIELD VALUE [warn|bad]; subrow, the same in a slot's block (slot_rows), indented 2 more; and
+# subheading, a slot's block's heading
+row() { st_row '  ' 14 "$@"; }
+subrow() { st_row '    ' 12 "$@"; }
+subheading() { printf '  %s%s%s\n' "$ST_BOLD" "$1" "$ST_OFF"; }
+st_row() {
+    case ${5:-} in
+        bad) sw_m=$ST_RED$ST_BAD$ST_OFF sw_c=$ST_RED ;;
+        warn) sw_m=$ST_YELLOW$ST_WARN$ST_OFF sw_c=$ST_YELLOW ;;
+        *) sw_m=$ST_GREEN$ST_OK$ST_OFF sw_c='' ;;
+    esac
+    sw_lead="$1$(printf "%-$2s" "$3") "
+    printf '%s\n' "$4" | awk -v lead="$sw_lead$sw_m " -v w=$((99 - ${#sw_lead} - 2)) -v ind=$((${#sw_lead} + 2)) \
+        -v c="$sw_c" -v off="$ST_OFF" '
+        function out(l) {
+            printf "%s%s%s%s\n", (first ? lead : sprintf("%" ind "s", "")), c, l, (c != "" ? off : "")
+            first = 0
+        }
+        { s = s (NR > 1 ? " " : "") $0 }
+        END {
+            h = ENVIRON["HOME"] "/"
+            if (h != "/") { t = ""; while ((i = index(s, h)) > 0) { t = t substr(s, 1, i - 1) "~/"; s = substr(s, i + length(h)) } s = t s }
+            first = 1
+            # (split at each space, so a run of them, as around a command to copy, stays)
+            n = split(s, a, / /)
+            line = ""; words = 0
+            for (i = 1; i <= n; i++) {
+                wd = a[i]
+                if (words == 0 && wd == "" && !first) continue
+                while (length(wd) > w) { if (words) out(line); line = ""; words = 0; out(substr(wd, 1, w)); wd = substr(wd, w + 1) }
+                if (words == 0) { line = wd; words = 1 }
+                else if (length(line) + 1 + length(wd) <= w) { line = line " " wd; words++ }
+                else { out(line); line = wd; words = (wd != "") }
+            }
+            if (words || first) out(line)
+        }'
+}
+# A time as --status shows it: the time of day, its date too when that isn't today ("%F %T" in);
+# st_mtime FILE [short], a file's, short without its seconds
+st_when() {
+    case $1 in "$(date +%F) "*) echo "${1#* }" ;; *) echo "$1" ;; esac
+}
+st_mtime() {
+    if [ -n "${2:-}" ]; then st_when "$(stat -f '%Sm' -t '%F %H:%M' "$1")"; else st_when "$(stat -f '%Sm' -t '%F %T' "$1")"; fi
+}
+# A setting this shell has (VAR, its value) that isn't what the loop's LaunchAgent has, as a warning
+# for its row: the two, and how the loop gets this one; none when they're the same, or either isn't set
+st_differs() {
+    sd_a=$(agent_env "$1")
+    eval "sd_set=\${$1:-}"
+    if [ -n "$sd_set" ] && [ -n "$sd_a" ] && [ "$sd_a" != "$2" ]; then
+        echo "; this shell's $1, $2, isn't the loop's LaunchAgent's, $sd_a (mac/runner.sh with it writes it there)"
+    fi
+}
+
+# slot_rows ROW HOLDER [warn]: the slot's rows, by ROW (row or subrow): the PID holding it (HOLDER),
+# its clone, its runners on GitHub, what it did last, and when its runner was last online. With warn
+# (the slot isn't healthy), a row that's part of why is a warning too: no clone, what it did last,
+# its runner last online over 10 minutes ago; a row fine by itself (the PID, a clone running, a
+# runner online or gone, online in the last 10 minutes) keeps its check
+slot_rows() {
+    sr_row=$1 sr_held=$2 sr_k=${3:-}
+    if [ -n "$sr_held" ]; then "$sr_row" "held by" "PID $sr_held"; fi
+    sr_c=
+    if [ -f "$CLONE" ]; then
+        sr_c=$(cat "$CLONE")
+        if vm_running "$sr_c"; then
+            "$sr_row" clone "$sr_c, at $(vm_ip "$sr_c" || echo "no IP yet")"
+        else
+            "$sr_row" clone "$sr_c, not running (the slot's log, $LOOP_LOG)" warn
+        fi
+    else
+        "$sr_row" clone "none" "$sr_k"
+    fi
+    for sr_id in $(cat "$RUNNERS" 2>/dev/null || true); do
+        if sr_s=$(runner_state "$sr_id" 2>/dev/null); then
+            case $sr_s in
+                "online true") "$sr_row" "runner $sr_id" "online, busy" ;;
+                "online false") "$sr_row" "runner $sr_id" "online, idle" ;;
+                gone) "$sr_row" "runner $sr_id" "gone from GitHub" ;;
+                *) "$sr_row" "runner $sr_id" "${sr_s% *} (the slot's log, $LOOP_LOG)" warn ;;
+            esac
+        else
+            "$sr_row" "runner $sr_id" "GitHub didn't answer for it" warn
+        fi
+    done
+    if [ -f "$PHASE" ]; then
+        sr_p=$(cat "$PHASE")
+        sr_t=$(printf '%s' "$sr_p" | cut -c 1-19) sr_w=$(printf '%s' "$sr_p" | cut -c 21-)
+        if [ -n "$sr_c" ]; then sr_w=${sr_w#"$sr_c: "}; fi
+        "$sr_row" last "$(st_when "$sr_t")  $sr_w" "$sr_k"
+    fi
+    if [ -f "$HEALTHY" ]; then
+        if fresh "$HEALTHY" 600; then "$sr_row" "last online" "$(st_mtime "$HEALTHY")"
+        else "$sr_row" "last online" "$(st_mtime "$HEALTHY"), over 10 minutes ago" warn; fi
+    fi
+}
+
 status() {
     same_org
+    st_style
+    heading "build-mojo on this Mac"
     if [ "$BACKEND" = fusion ]; then
-        if [ -x "$VMRUN" ]; then echo "the Mac: Intel; VMware Fusion $(fusion_version): $VMRUN"; else echo "the Mac: Intel; VMware Fusion: not at $FUSION_APP (it's yours to install)"; fi
+        if [ -x "$VMRUN" ]; then row Mac "Intel, VMware Fusion $(fusion_version)"
+        else row Mac "Intel; VMware Fusion isn't at $FUSION_APP: it's yours to install (BUILD_MOJO_FUSION_APP names another place)" bad; fi
+    elif [ -x "$TART" ]; then
+        row Mac "$CHIP, Tart $TART_VERSION"
     else
-        echo "the Mac: $CHIP; Tart $TART_VERSION: $TART"
+        row Mac "$CHIP; Tart $TART_VERSION isn't at $TART: mac/runner.sh installs it" bad
     fi
-    echo "the organization: $ORG, $(group_said); this Mac: $MAC_NAME$([ ! -s "$MAC_ID_FILE" ] || echo ", its runners named $(cat "$MAC_ID_FILE")-<clone>")"
+    if [ "$(group_kind)" = default ]; then
+        row organization "$ORG, its Default runner group: GitHub allowed no group of the script's own, so every repository in $ORG can target the runners' labels, and the guard in the VM is the only barrier" warn
+    else
+        row organization "$ORG, runner group $GROUP_NAME"
+    fi
+    if [ -s "$MAC_ID_FILE" ]; then row "runners' name" "$(cat "$MAC_ID_FILE")-<clone>"
+    else row "runners' name" "none yet: setting it up names them for this Mac, $MAC_NAME, and an ID of its own" warn; fi
     if [ -d "$SET_UP" ]; then
         r=$(mac_repos "$SET_UP")
-        echo "the projects the golden VM was set up with that list this Mac: ${r:-none}; its runners' labels: $(runner_labels)"
+        if [ -n "$r" ]; then row projects "$(printf '%s' "$r" | sed 's|[^ ]*/||g; s/ /, /g')"
+        else row projects "none of the golden VM's lists this Mac, $MAC_NAME: mac/runner.sh sets it up with the projects files" bad; fi
+        # the projects' labels alone when all of them don't fit on a line (config.sh's own are always there)
+        l=$(runner_labels | sed 's/ /, /g')
+        if [ "${#l}" -gt 80 ]; then l="$(mac_labels "$SET_UP" | tr '\n' ' ' | sed 's/ $//; s/ /, /g'), with $(printf '%s' "$BASE_LABELS" | sed 's/ /, /g')"; fi
+        row labels "$l"
     else
-        echo "the golden VM has no projects files yet (mac/runner.sh sets it up with them)"
+        row projects "the golden VM has no projects files yet: mac/runner.sh sets it up with them" bad
     fi
     if [ -n "$PROJECTS" ]; then
         c=$(projects_changed)
-        if [ -n "$c" ]; then echo "projects/ differs from what the golden VM has ($c): mac/runner.sh sets it up again with them"; fi
+        if [ -n "$c" ]; then row "projects files" "projects/ differs from the golden VM's ($c): mac/runner.sh sets it up again with them" warn; fi
     fi
     if ! vm_exists "$VM"; then
-        echo "no golden VM $VM"
+        row "golden VM" "$VM: none yet (mac/runner.sh makes it)" bad
     elif ! ours; then
-        echo "VM $VM: not this script's, which leaves it alone"
+        row "golden VM" "$VM: not this script's, which leaves it alone (BUILD_MOJO_VM names another)" bad
     else
+        gk=
         if golden_ok; then g=ready
-        elif [ "$BACKEND" = fusion ] && ! by_hand_done; then g="waiting for what you do in its window (mac/runner.sh says what)"
-        elif [ "$BACKEND" = fusion ] && ! vmx_on_net "$(vmx "$VM")"; then g="not on build-mojo's network in Fusion, ${VNET:-not made yet}, as the script makes it (mac/runner.sh says what to do)"
-        else g="not set up (mac/runner.sh)"; fi
-        echo "golden VM $VM: $g, $(vm_running "$VM" && echo running || echo "shut down")"
+        elif [ "$BACKEND" = fusion ] && ! by_hand_done; then g="waiting for what you do in its window (mac/runner.sh says what)" gk=warn
+        elif [ "$BACKEND" = fusion ] && ! vmx_on_net "$(vmx "$VM")"; then g="not on build-mojo's network in Fusion, ${VNET:-not made yet}, as the script makes it (mac/runner.sh says what to do)" gk=bad
+        else g="not set up (mac/runner.sh)" gk=bad; fi
+        if ! vm_running "$VM"; then
+            row "golden VM" "$VM: $g, shut down" "$gk"
+        elif gr=$(golden_setup) && [ "$gr" != "$$" ]; then
+            row "golden VM" "$VM: $g, running, as a setup run (PID $gr) sets it up" "$gk"
+        else
+            row "golden VM" "$VM: $([ "$g" = ready ] || echo "$g, ")running; no clone starts until it's shut down (from inside it)" bad
+        fi
         # what the projects' jobs need, from each one's repository, against what the golden VM has
         if [ -n "$PROJECTS" ]; then
             if ! needs_get "$STATE/needs.x"; then
-                echo "what the projects' jobs need: $NEEDS_PROBLEM (setting it up stops on it)"
+                row "job needs" "$NEEDS_PROBLEM (setting it up stops on it)" bad
             elif needs_baked "$STATE/needs.x"; then
-                echo "what the projects' jobs need, as the golden VM has it: $(needs_said "$STATE/needs.x")"
+                row "job needs" "$(needs_said "$STATE/needs.x")"
             else
-                needs_stale "$STATE/needs.x"
+                row "job needs" "$(needs_stale "$STATE/needs.x")" warn
             fi
             rm -rf "${STATE:?}/needs.x"
         fi
     fi
+
+    heading network
     if [ "$BACKEND" = fusion ]; then
-        if [ -z "$VNET" ]; then echo "build-mojo's network in Fusion: none yet (mac/runner.sh makes it)"
-        elif net_ok; then echo "Fusion's host-only network $VNET, build-mojo's own, $NET_SUBNET/24"
-        else echo "Fusion's host-only network $VNET, build-mojo's own, $NET_SUBNET/24: NOT as setting it up wrote it: $WHY"; fi
-        for st_x in $(net_strays); do echo "Fusion's networking file: $(net_stray_said "$st_x")"; done
-        if pf_installed; then echo "LaunchDaemon $PF_LABEL: installed ($PF_PROGRAM; its log, $PF_LOG)"; else echo "LaunchDaemon $PF_LABEL: not installed as this script installs it"; fi
+        if [ -z "$VNET" ]; then row Fusion "build-mojo's network: none yet (mac/runner.sh makes it)" bad
+        elif net_ok; then row Fusion "$VNET, $NET_SUBNET/24, build-mojo's own"
+        else row Fusion "$VNET, $NET_SUBNET/24, build-mojo's own: NOT as setting it up wrote it: $WHY" bad; fi
+        for st_x in $(net_strays); do row networking "$(net_stray_said "$st_x")" warn; done
         if isolated; then
-            echo "the network: isolated by pf, the anchor $PF_ANCHOR $([ "$PF_IF" = none ] && echo "(no interface until a VM runs)" || echo "on $PF_IF") for Fusion's host-only network $VNET, $PF_NET, its NAT on $PF_EXT, loaded as of $(($(now) - PF_AT)) seconds ago"
+            row pf "isolated, NAT on $PF_EXT, loaded $(($(now) - PF_AT)) s ago"
         else
-            echo "the network: NOT isolated: $(not_isolated)"
+            row pf "NOT isolated: $(not_isolated) (the LaunchDaemon's log, $PF_LOG; sudo pfctl -a $PF_ANCHOR -s rules shows the anchor's rules)" bad
         fi
-    elif isolated; then echo "the network: Softnet $SOFTNET_VERSION, $SOFTNET"
-    else echo "the network: Softnet not at $SOFTNET as setup installs it"; fi
-    if loop_running; then echo "the loop, $AGENT: running"; elif loop_loaded; then echo "the loop, $AGENT: loaded, not running"; else echo "the loop, $AGENT: not loaded"; fi
-    case $COUNT_FROM in
-        default) from="the default" ;;
-        BUILD_MOJO_RUNNER_COUNT) from="BUILD_MOJO_RUNNER_COUNT, this shell's$(c=$(agent_count); [ -z "$c" ] || [ "$c" = "$RUNNER_COUNT" ] || echo "; the loop's LaunchAgent has $c")" ;;
-        *) from="BUILD_MOJO_RUNNER_COUNT, as the loop's LaunchAgent has it" ;;
-    esac
-    echo "clones at once: $RUNNER_COUNT ($from; 1 or 2)"
-    n=0 k=1
+        if pf_installed; then row LaunchDaemon "installed"
+        else row LaunchDaemon "$PF_LABEL isn't installed as this script installs it ($PF_PLIST, $PF_PROGRAM, root's): mac/runner.sh installs it (its log, $PF_LOG)" bad; fi
+    elif isolated; then row Softnet "$SOFTNET_VERSION, installed"
+    else row Softnet "$(not_isolated)" bad; fi
+
+    heading loop
+    at_once="$RUNNER_COUNT clone$([ "$RUNNER_COUNT" = 1 ] || echo s) at once"
+    cd_said=$(st_differs BUILD_MOJO_RUNNER_COUNT "$RUNNER_COUNT")
+    if loop_running; then row loop "running, $at_once$cd_said" "$([ -z "$cd_said" ] || echo warn)"
+    elif loop_loaded; then row loop "loaded, not running, $at_once (launchctl print gui/$(id -u)/$AGENT; its log, $STATE/loop.log)$cd_said" bad
+    else row loop "not loaded, $at_once ($AGENT: mac/runner.sh starts it)$cd_said" bad; fi
+    # each slot of the loop's, and one a --probe has: with one, slot 1's rows in the loop's own
+    n=0 k=1 why=
     while [ "$k" -le "$RUNNER_COUNT" ]; do
-        if slot_health "$k" > /dev/null; then n=$((n + 1)); fi
+        if slot_health "$k" > /dev/null; then n=$((n + 1)); else why=$(slot_health "$k") || true; fi
         k=$((k + 1))
     done
-    echo "runners: $n of $RUNNER_COUNT healthy now"
-    # each slot of the loop's, and one a --probe has; with one, slot 1's unprefixed
-    k=1
-    while [ "$k" -le "$SLOTS" ]; do
+    one=1 k=2
+    if [ "$RUNNER_COUNT" != 1 ]; then one=; fi
+    while [ -n "$one" ] && [ "$k" -le "$SLOTS" ]; do
         slot_files "$k"
-        h=$(slot_holder "$k")
-        if [ "$k" -le "$RUNNER_COUNT" ] || [ -f "$CLONE" ] || [ -n "$h" ]; then
-            if [ "$RUNNER_COUNT" = 1 ] && [ "$k" = 1 ]; then pre=; else pre="slot $k: "; fi
-            if [ "$k" -le "$RUNNER_COUNT" ]; then echo "${pre}$(slot_health "$k")"; fi
-            if [ -n "$h" ] && { [ -n "$pre" ] || ! loop_running; }; then echo "${pre}held by PID $h"; fi
-            if [ -f "$PHASE" ]; then echo "  ${pre}last: $(cat "$PHASE")"; fi
-            if [ -f "$CLONE" ]; then
-                c=$(cat "$CLONE")
-                if vm_running "$c"; then echo "${pre}clone $c: running at $(vm_ip "$c" || echo "no IP yet")"; else echo "${pre}clone $c: not running"; fi
-            else
-                echo "${pre}no clone"
-            fi
-            ids=$(cat "$RUNNERS" 2>/dev/null || true)
-            for id in $ids; do
-                echo "${pre}runner $id on GitHub: $(runner_state "$id" 2>/dev/null || echo "GitHub didn't answer")"
-            done
-            if [ -f "$HEALTHY" ]; then echo "${pre}a clone's runner last online: $(stat -f '%Sm' -t '%F %T' "$HEALTHY")"; fi
-        fi
+        if [ -f "$CLONE" ] || [ -n "$(slot_holder "$k")" ]; then one=; fi
         k=$((k + 1))
     done
+    if [ "$n" = "$RUNNER_COUNT" ]; then row healthy "$n of $RUNNER_COUNT runners"
+    elif [ "$RUNNER_COUNT" = 1 ]; then row healthy "$n of 1 runners: ${why#NOT healthy: }" warn
+    else row healthy "$n of $RUNNER_COUNT runners" warn; fi
+    if [ -n "$one" ]; then
+        slot_files 1
+        h=$(slot_holder 1)
+        if [ -n "$h" ] && loop_running; then h=; fi
+        slot_rows row "$h" "$([ "$n" = 1 ] || echo warn)"
+    fi
+    # the diagnostics bundles (step 7, f): the newest, and how many are kept
+    kd_said=$(st_differs BUILD_MOJO_DIAG_KEEP "$DIAG_KEEP")
+    # shellcheck disable=SC2010 # by their times, the newest first (the clones' names have no newline)
+    b=$(ls -t "$DIAG" 2>/dev/null | grep '\.tgz$' | head -n 1) || b=
+    if [ "$DIAG_KEEP" = 0 ]; then
+        row bundles "none made (BUILD_MOJO_DIAG_KEEP is 0)$kd_said" "$([ -z "$kd_said" ] || echo warn)"
+    elif [ -n "$b" ]; then
+        # (its path, which names it, so the row fits on a line)
+        row bundles "$DIAG/$b, $(st_mtime "$DIAG/$b" short); $DIAG_KEEP kept$kd_said" "$([ -z "$kd_said" ] || echo warn)"
+    else
+        row bundles "none yet; the newest $DIAG_KEEP kept, in $DIAG$kd_said" "$([ -z "$kd_said" ] || echo warn)"
+    fi
+    if [ -z "$one" ]; then
+        k=1
+        while [ "$k" -le "$SLOTS" ]; do
+            slot_files "$k"
+            h=$(slot_holder "$k")
+            if [ "$k" -le "$RUNNER_COUNT" ] || [ -f "$CLONE" ] || [ -n "$h" ]; then
+                if [ "$k" -le "$RUNNER_COUNT" ]; then subheading "slot $k"; else subheading "slot $k, not the loop's (a --probe's)"; fi
+                sk=
+                if [ "$k" -le "$RUNNER_COUNT" ] && ! slot_health "$k" > /dev/null; then
+                    sk=warn
+                    subrow health "$(slot_health "$k" | sed 's/^NOT healthy: //')" warn
+                fi
+                slot_rows subrow "$h" "$sk"
+            fi
+            k=$((k + 1))
+        done
+    fi
     slot_files 1
 }
 

@@ -12,7 +12,8 @@ token that isn't an owner's classic one);
 it answers 403 to, as for a token without that repository's administration; "no_groups", that
 making a runner group is refused, with a 403 naming the plan (a plan that allows no group but the Default one), or "post_error",
 with that 403's message instead; "default_locked", that the Default group can't be changed. With $STUB_JIT, a clone's just-in-time runner is
-given (the token check's always is). "contents", {"OWNER/NAME": {"BRANCH": {"PATH": text}}}: a
+given (the token check's always is); with $STUB_JIT_JOB=1 too, it is seen running a job (busy) the
+first time it's asked for, idle after, and with $STUB_JIT_JOB=running, running one until the end. "contents", {"OWNER/NAME": {"BRANCH": {"PATH": text}}}: a
 repository's files, as GET repos/OWNER/NAME/contents/PATH?ref=BRANCH gives them, raw with gh's
 -H 'Accept: application/vnd.github.raw+json' (else only its type and path; a file not there, a 404)."""
 
@@ -169,13 +170,19 @@ def answer(state, method, path, fields, headers=()):
                 rid = 900 + len(runners)
             runners[str(rid)] = {"name": name, "status": "online", "busy": False,
                                  "labels": many("labels"), "group": one.get("runner_group_id")}
+            if "-token-check-" not in name:
+                if os.environ.get("STUB_JIT_JOB") == "1":
+                    runners[str(rid)]["job"] = True
+                elif os.environ.get("STUB_JIT_JOB") == "running":
+                    runners[str(rid)]["busy"] = True
             return {"runner": {"id": rid, "name": name}, "encoded_jit_config": f"jitconfig-{rid}"}
         if len(rest) == 3:
             r = runners.get(rest[2])
             if r is None:
                 fail(404, "Not Found")
             if method == "GET":
-                return dict(r, id=int(rest[2]))
+                job = r.pop("job", False)
+                return dict(r, id=int(rest[2]), busy=r["busy"] or job)
             if method == "DELETE":
                 if r["busy"]:
                     fail(422, f"Bad request - Runner \"{r['name']}\" is still running a job")

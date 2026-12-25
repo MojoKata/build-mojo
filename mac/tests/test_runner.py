@@ -9,8 +9,10 @@ the Mac, the guard and the projects files given to the golden VM, and no reposit
 written), the job needs (each project's .build-mojo/project.json, read for the projects that list
 the Mac, checked strictly, given to the golden VM by rustup and, as a build user without sudo, cargo
 only when they change, the crates' binaries copied out unless one shadows a command, on the jobs'
-PATH from the runner's .env, and said by --status and --probe), and the loop's slots (BUILD_MOJO_RUNNER_COUNT: one or
-two clones at once, each its own, and --probe's beside them), against stand-ins for macOS's, gh's
+PATH from the runner's .env, and said by --status and --probe), the loop's slots (BUILD_MOJO_RUNNER_COUNT: one or
+two clones at once, each its own, and --probe's beside them), and the diagnostics bundles (one for
+each clone whose runner ran a job, its steps in the VM each within its limit, the Mac's side kept
+without them, the newest BUILD_MOJO_DIAG_KEEP kept, --status and --remove), against stand-ins for macOS's, gh's
 (fake_gh.py, GitHub's API as a state file), ssh's, pf's and Fusion's commands that log how they're
 called. $TEST_SH names the shell that `sh` is for the script (bash or dash; the system's sh when not
 set). What the commands do on a Mac is for the owner's Mac to show (`--probe`)."""
@@ -18,10 +20,12 @@ set). What the commands do on a Mac is for the owner's Mac to show (`--probe`)."
 import hashlib
 import json
 import os
+import pty
 import re
 import shutil
 import signal
 import subprocess
+import tarfile
 import tempfile
 import time
 import unittest
@@ -206,14 +210,22 @@ STUBS = {
     # what it's given on stdin is kept; the probe's checks in the clone answer for themselves
     "ssh": (
         # asked without a key, as the check that sshd takes its key alone asks, it refuses as a
-        # key-only sshd does; with $STUB_JIT, a clone's runner never exits
+        # key-only sshd does; with $STUB_JIT, a clone's runner never exits, but with $STUB_JIT_JOB=1,
+        # once it has run its job (fake_gh.py)
         'case " $* " in *" PubkeyAuthentication=no "*)\n'
         '    echo "admin@stand-in: Permission denied (publickey)." >&2; exit 255 ;;\n'
-        '    *build-mojo-jit-done*) [ -z "${STUB_JIT:-}" ] || exit 1 ;;\n'
+        '    *build-mojo-jit-done*) [ -z "${STUB_JIT:-}" ] || [ "${STUB_JIT_JOB:-}" = 1 ] || exit 1 ;;\n'
         'esac\n'
         # (each its own file, as two slots' clones are reached at once)
         'n=$(ls "$STUB_DIR" | grep -c "^ssh-stdin" || true)-$$\n'
         'if [ ! -t 0 ]; then cat > "$STUB_DIR/ssh-stdin-$n"; fi\n'
+        # a diagnostics bundle's step: what it is, and its arguments; with $STUB_DIAG_FAIL, the VM
+        # unreachable, and with $STUB_DIAG_HANG, the VM wedged
+        'if head -n 1 "$STUB_DIR/ssh-stdin-$n" 2>/dev/null | grep -q "^# build-mojo-diag: "; then\n'
+        '    if [ -n "${STUB_DIAG_FAIL:-}" ]; then echo "ssh: connect to host 172.22.0.128 port 22: Operation timed out" >&2; exit 255; fi\n'
+        '    if [ -n "${STUB_DIAG_HANG:-}" ]; then exec sleep 30; fi\n'
+        '    sed -n "1s/^# build-mojo-diag: /stand-in for /p" "$STUB_DIR/ssh-stdin-$n"; echo "its command: $*"; exit 0\n'
+        'fi\n'
         # with $STUB_PROVISION_FAIL, the golden VM's provisioning fails
         'if [ -n "${STUB_PROVISION_FAIL:-}" ] && grep -q vmware-resolutionSet "$STUB_DIR/ssh-stdin-$n" 2>/dev/null; then exit 1; fi\n'
         'if grep -q "build-mojo-provision: the end" "$STUB_DIR/ssh-stdin-$n" 2>/dev/null; then\n'
@@ -306,7 +318,7 @@ STUBS = {
         '    list) echo "Total running VMs: $(wc -l < "$run")"; cat "$run" ;;\n'
         '    listSnapshots) echo "Total snapshots: 1"; echo build-mojo-ready ;;\n'
         '    clone) mkdir -p "$(dirname "$3")"; echo \'displayName = "clone"\' > "$3" ;;\n'
-        '    start) cp "$2" "$STUB_DIR/started.vmx"; echo "$2" >> "$run" ;;\n'
+        '    start) cp "$2" "$STUB_DIR/started.vmx"; echo "$2" >> "$run"; echo "vmx| stand-in: powered on" > "$(dirname "$2")/vmware.log" ;;\n'
         '    getGuestIPAddress) grep -qxF "$2" "$run" && echo 172.22.0.128 ||'
         ' { echo "Error: The virtual machine is not powered on"; exit 255; } ;;\n'
         '    stop) grep -vxF "$2" "$run" > "$run.new" || true; mv "$run.new" "$run" ;;\n'
@@ -335,6 +347,41 @@ STUBS = {
 def read(path):
     with open(path) as f:
         return f.read()
+
+
+# Each row's mark: fine, a warning, a problem; in a UTF-8 locale, and not
+MARKS = ("\u2713", "!", "\u2717", "+", "x")
+OK = ("\u2713", "+")
+
+
+def table(text):
+    """--status's rows, each (section, slot, field, mark, value): its section's heading, its slot's
+    block's ("slot 2", or None), its field, its mark, and its value with its wrapped lines joined;
+    its colours dropped."""
+    rows, section, slot = [], None, None
+    for line in re.sub(r"\x1b\[[0-9;]*m", "", text).splitlines():
+        if not line.strip():
+            continue
+        if not line.startswith(" "):
+            section, slot = line, None
+        elif line.startswith(" " * 19):
+            s, f, m, v = rows[-1]
+            rows[-1] = (s, f, m, v + " " + line.strip())
+        elif re.match(r"^  slot \d", line):
+            slot = line.strip()
+        else:
+            sub = line[2] == " "
+            field = line[4:16].strip() if sub else line[2:16].strip()
+            assert line[16] == " " and line[18] == " " and line[17] in MARKS, line
+            rows.append(((section, slot if sub else None), field, line[17], line[19:]))
+    return [(s[0], s[1], f, m, v) for (s, f, m, v) in rows]
+
+
+def flat(text):
+    """--status's rows as lines, "FIELD: VALUE" (a slot's "slot K: FIELD: VALUE"), a warning's or a
+    problem's mark before its value, each line between newlines."""
+    return "\n" + "".join(f"{slot + ': ' if slot else ''}{field}: {'' if mark in OK else mark + ' '}{value}\n"
+                           for (_, slot, field, mark, value) in table(text))
 
 
 # GitHub as the tests start it: MojoKata's Default runner group, as GitHub makes it (for every
@@ -501,10 +548,16 @@ class MacRunner(unittest.TestCase):
         self.write(self.pf_status, "\n".join(lines) + "\n")
 
     def network(self):
-        """--status's line for the network."""
+        """--status's row for the network: Fusion's pf."""
         out = self.run_script("intel", "--status")
         self.assertEqual(out.returncode, 0, out.stderr)
-        return next(l for l in out.stdout.splitlines() if l.startswith("the network: "))
+        return next(l for l in flat(out.stdout).splitlines() if l.startswith("pf: "))
+
+    def status_flat(self, chip="intel", **more):
+        """--status's rows (flat)."""
+        out = self.run_script(chip, "--status", **more)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        return flat(out.stdout)
 
     def calls(self, tool):
         if not os.path.exists(self.log):
@@ -545,20 +598,19 @@ class MacRunner(unittest.TestCase):
         shutil.copytree(self.projects, os.path.join(self.state, "projects"))
 
     def test_apple_silicon_is_tarts_and_intel_fusions(self):
-        arm = self.run_script("arm", "--status")
-        self.assertEqual(arm.returncode, 0, arm.stderr)
-        self.assertIn("the Mac: Apple silicon; Tart 2.43.0", arm.stdout)
-        self.assertIn("the organization: MojoKata, its runner group build-mojo; this Mac: apple-silicon\n", arm.stdout)
+        arm = self.status_flat("arm")
+        self.assertIn("\nMac: Apple silicon, Tart 2.43.0\n", arm)
+        self.assertIn("\norganization: MojoKata, runner group build-mojo\n", arm)
+        self.assertIn("\nrunners' name: ! none yet: setting it up names them for this Mac, apple-silicon,", arm)
+        self.assertIn("\nSoftnet: x ", arm)
         self.assertEqual(self.calls("vmrun"), [])
-        intel = self.run_script("intel", "--status")
-        self.assertEqual(intel.returncode, 0, intel.stderr)
-        self.assertIn("the Mac: Intel; VMware Fusion 25H2", intel.stdout)
-        self.assertIn("the network: NOT isolated", intel.stdout)
-        self.assertIn("this Mac: intel\n", intel.stdout)
+        intel = self.status_flat()
+        self.assertIn("\nMac: Intel, VMware Fusion 25H2\n", intel)
+        self.assertIn("\npf: x NOT isolated", intel)
+        self.assertIn("for this Mac, intel,", intel)
 
     def test_rosetta_is_still_apple_silicon(self):
-        status = self.run_script("rosetta", "--status")
-        self.assertIn("the Mac: Apple silicon; Tart", status.stdout)
+        self.assertIn("\nMac: Apple silicon, Tart", self.status_flat("rosetta"))
         probe = self.run_script("rosetta", "--probe")
         self.assertEqual(probe.returncode, 1)
         self.assertIn("FAIL  this shell runs under Rosetta", probe.stdout)
@@ -724,9 +776,7 @@ class MacRunner(unittest.TestCase):
         self.assertIn("block drop in quick on en1 inet from 172.22.0.0/24 to any\n", rules)
         self.assertIn("block return in quick on ! lo0 inet from 172.22.0.0/24 to { 172.22.0.1, 17.5.7.8 }\n", rules)
         self.assertNotIn("bridge100", rules)
-        out = self.run_script("intel", "--status", STUB_ROUTE_IF="en1")
-        self.assertIn("isolated by pf, the anchor com.apple/build-mojo on bridge102 for Fusion's host-only network "
-                      "vmnet77, 172.22.0.0/24, its NAT on en1", out.stdout)
+        self.assertIn("\npf: isolated, NAT on en1, loaded ", self.status_flat(STUB_ROUTE_IF="en1"))
         # the default route back on en0, which the daemon hasn't caught up with yet
         self.assertIn("NAT is on en1, and the Mac's default route is on en0 now", self.network())
         # no interface with the gateway, as when no VM runs: the rules that need none
@@ -736,8 +786,7 @@ class MacRunner(unittest.TestCase):
         self.assertIn(", on none; its NAT on en0\n", rules)
         self.assertNotIn(" on bridge", rules)
         self.assertIn("pass in quick on ! lo0 inet from 172.22.0.0/24 to any keep state\n", rules)
-        self.assertIn("(no interface until a VM runs) for Fusion's host-only network vmnet77, 172.22.0.0/24",
-                      self.network())
+        self.assertTrue(self.network().startswith("pf: isolated, NAT on en0, loaded "), self.network())
         # its subnet changed in Fusion's networking file: the daemon refuses it, not follows it
         self.write(self.networking, read(self.networking).replace("172.22.0.0", "172.22.9.0"))
         self.assertEqual(self.daemon().returncode, 1)
@@ -758,7 +807,7 @@ class MacRunner(unittest.TestCase):
             self.assertEqual(self.daemon().returncode, 0)
             self.assertIn("-a com.apple/build-mojo -f -", self.calls("pfctl"), gone)
             self.assertEqual("-E" in self.calls("pfctl"), "pf-enabled" in gone, gone)
-            self.assertIn("isolated by pf", self.network())
+            self.assertIn("pf: isolated, ", self.network())
         # no networking file: the daemon and the status say so, and the clones aren't isolated
         os.remove(self.networking)
         self.assertEqual(self.daemon().returncode, 1)
@@ -798,9 +847,9 @@ class MacRunner(unittest.TestCase):
         rules = read(os.path.join(self.stub_dir, "anchor.loaded"))
         self.assertNotIn("nat on", rules)
         self.assertEqual(self.status()["nat"], "none")
-        out = self.run_script("intel", "--status", STUB_NO_ROUTE="1")
-        self.assertIn("NOT isolated", out.stdout)
-        self.assertIn("the Mac has no default route, so no NAT carries the VMs to the internet", out.stdout)
+        out = self.status_flat(STUB_NO_ROUTE="1")
+        self.assertIn("NOT isolated", out)
+        self.assertIn("the Mac has no default route, so no NAT carries the VMs to the internet", out)
         # the main ruleset without Apple's nat-anchor, so the anchor's NAT can't take effect: an
         # error, and forwarding off again
         self.assertEqual(self.daemon(STUB_NO_NAT_ANCHOR="1").returncode, 1)
@@ -808,12 +857,11 @@ class MacRunner(unittest.TestCase):
         self.assertEqual(self.forwarding(), "0")
         self.assertEqual(self.daemon().returncode, 0)
         self.assertEqual(self.forwarding(), "1")
-        self.assertIn("isolated by pf", self.network())
+        self.assertIn("pf: isolated, ", self.network())
 
     def test_isolated_only_on_a_fresh_status_for_the_network_now(self):
         self.pf_installed()
-        self.assertIn("the network: isolated by pf, the anchor com.apple/build-mojo on bridge100 for Fusion's "
-                      "host-only network vmnet77, 172.22.0.0/24, its NAT on en0", self.network())
+        self.assertTrue(self.network().startswith("pf: isolated, NAT on en0, loaded "), self.network())
         original = read(self.pf_status)
         for key, value, why in (
             # (" seconds old" with any age at 200 or more: a slow runner adds a second or two)
@@ -833,7 +881,7 @@ class MacRunner(unittest.TestCase):
             self.assertIn("NOT isolated", line, key)
             self.assertIn(why, line, key)
             self.write(self.pf_status, original)
-        self.assertIn("isolated by pf", self.network())
+        self.assertIn("pf: isolated, ", self.network())
         # the network changed since the LaunchDaemon's last run: its bridge another
         self.write(os.path.join(self.stub_dir, "ifconfig"), IFCONFIG.replace("bridge100", "bridge102"))
         self.assertIn("rules are on bridge100, and Fusion's vmnet77 is on bridge102 now", self.network())
@@ -843,9 +891,9 @@ class MacRunner(unittest.TestCase):
         self.write(self.pf_program, program + "# changed\n")
         self.assertIn("isn't installed as this script installs it", self.network())
         self.write(self.pf_program, program)
-        out = self.run_script("intel", "--status", STUB_UID="501")
-        self.assertIn("the network: NOT isolated", out.stdout)
-        self.assertIn("isn't installed as this script installs it", out.stdout)
+        out = self.status_flat(STUB_UID="501")
+        self.assertIn("\npf: x NOT isolated", out)
+        self.assertIn("isn't installed as this script installs it", out)
         # in a folder others can change, as /usr/local is yours with Homebrew
         os.chmod(os.path.join(self.root, "Library/Application Support"), 0o775)
         self.assertIn("isn't installed as this script installs it", self.network())
@@ -857,8 +905,8 @@ class MacRunner(unittest.TestCase):
         # its adapter changed by hand, onto Fusion's NAT: neither --probe nor setting it up moves it,
         # and each stops before it changes anything
         self.golden_ready(connection="nat", vnet=None)
-        self.assertIn("golden VM build-mojo-mac: not on build-mojo's network in Fusion, vmnet77, as the script makes it",
-                      self.run_script("intel", "--status").stdout)
+        self.assertIn("\ngolden VM: x build-mojo-mac: not on build-mojo's network in Fusion, vmnet77, as the script makes it",
+                      self.status_flat())
         for args in (("--probe",), ()):
             self.forget()
             out = self.run_script("intel", *args)
@@ -899,8 +947,7 @@ class MacRunner(unittest.TestCase):
         vmnet78 = os.path.join(self.tmp.name, "vmnet78", "dhcpd.conf")
         self.assertIn("option routers 172.22.4.1;\n", read(vmnet78))
         self.assertEqual(read(self.dhcpd_vmnet1), DHCPD_VMNET1)
-        self.assertIn("\nFusion's host-only network vmnet78, build-mojo's own, 172.22.4.0/24\n",
-                      self.run_script("intel", "--status").stdout)
+        self.assertIn("\nFusion: vmnet78, 172.22.4.0/24, build-mojo's own\n", self.status_flat())
         # once: a second run uses it, and makes no other
         self.forget()
         self.run_script("intel", "--probe")
@@ -929,8 +976,8 @@ class MacRunner(unittest.TestCase):
         self.assertIn("mac/runner.sh: warning: vmnet77 in Fusion's networking file looks like a network of "
                       "build-mojo's that no run recorded", out.stderr)
         self.assertIn(said, out.stderr)
-        self.assertIn("\nFusion's networking file: vmnet77 in Fusion's networking file looks like a network of "
-                      "build-mojo's that no run recorded", self.run_script("intel", "--status").stdout)
+        self.assertIn("\nnetworking: ! vmnet77 in Fusion's networking file looks like a network of "
+                      "build-mojo's that no run recorded", self.status_flat())
         self.assertTrue(read(self.networking).startswith(before))
 
     def test_fusion_refusing_the_network_changes_nothing(self):
@@ -945,8 +992,7 @@ class MacRunner(unittest.TestCase):
         self.assertFalse(os.path.exists(self.net_record))
         self.assertFalse(os.path.exists(os.path.dirname(self.dhcpd)))
         self.assertFalse(os.path.exists(self.pf_plist))
-        self.assertIn("build-mojo's network in Fusion: none yet (mac/runner.sh makes it)",
-                      self.run_script("intel", "--status").stdout)
+        self.assertIn("\nFusion: x build-mojo's network: none yet (mac/runner.sh makes it)\n", self.status_flat())
 
     def cleanup(self, n, lines):
         """What the script says of vmnet N's LINES left in Fusion's networking file, a cleanup by hand."""
@@ -979,7 +1025,7 @@ class MacRunner(unittest.TestCase):
                 self.assertIn(f"build-mojo's network vmnet77 {why}", out.stdout + out.stderr, args)
                 self.assertIn(then, out.stdout + out.stderr, args)
                 self.assertNotIn("net-make", " ".join(self.calls("sudo")))
-            status = self.run_script("intel", "--status").stdout
+            status = self.status_flat()
             self.assertIn("NOT as setting it up wrote it", status)
             self.assertIn(then, status)
             self.assertIn("NOT isolated", self.network())
@@ -1140,12 +1186,8 @@ class MacRunner(unittest.TestCase):
         self.assertIn("your own gh login for that account may now be this token", out.stderr)
 
     def test_the_organization_is_a_setting(self):
-        default = self.run_script("arm", "--status")
-        self.assertEqual(default.returncode, 0, default.stderr)
-        self.assertIn("the organization: MojoKata, its runner group build-mojo", default.stdout)
-        other = self.run_script("intel", "--status", BUILD_MOJO_ORG="Example-Org")
-        self.assertEqual(other.returncode, 0, other.stderr)
-        self.assertIn("the organization: Example-Org, its runner group build-mojo", other.stdout)
+        self.assertIn("\norganization: MojoKata, runner group build-mojo\n", self.status_flat("arm"))
+        self.assertIn("\norganization: Example-Org, runner group build-mojo\n", self.status_flat(BUILD_MOJO_ORG="Example-Org"))
         for bad in ("Mojo Kata", "-x", "a/b", "a;b"):
             out = self.run_script("arm", "--status", BUILD_MOJO_ORG=bad)
             self.assertEqual(out.returncode, 1, bad)
@@ -1256,8 +1298,8 @@ class MacRunner(unittest.TestCase):
         self.assertIn("in MojoKata, its Default runner group (GitHub allowed no group of the script's own: every "
                       "repository in MojoKata can target the runners' labels, and the guard in the VM is the only "
                       "barrier), labelled", out.stderr)
-        self.assertIn("the organization: MojoKata, its Default runner group (GitHub allowed no group of the script's own",
-                      self.run_script("intel", "--status").stdout)
+        self.assertIn("\norganization: ! MojoKata, its Default runner group: GitHub allowed no group of the script's own, "
+                      "so every repository in MojoKata can target the runners' labels", self.status_flat())
         # the token's check and the loop's runners there
         check = next(c for c in self.calls("gh") if "token-check" in c and "generate-jitconfig" in c)
         self.assertIn(" -F runner_group_id=1 ", check)
@@ -1286,7 +1328,7 @@ class MacRunner(unittest.TestCase):
         self.assertFalse(any(c.startswith("api orgs/MojoKata ") for c in self.calls("gh")), self.calls("gh"))
         self.assertIn("the runner group build-mojo, made in MojoKata", out.stderr)
         self.assertNotIn("Default runner group", out.stderr)
-        self.assertIn("the organization: MojoKata, its runner group build-mojo;", self.run_script("intel", "--status").stdout)
+        self.assertIn("\norganization: MojoKata, runner group build-mojo\n", self.status_flat())
         # the Free plan and the group refused: the Default group, as for any plan
         shutil.rmtree(self.state)
         self.forget()
@@ -1353,11 +1395,11 @@ class MacRunner(unittest.TestCase):
         self.assertIn(" -f labels[]=self-hosted -f labels[]=macOS -f labels[]=X64 -f labels[]=hudkata-mac-intel "
                       "-f labels[]=other-mac-intel ", jit[0] + " ")
         self.assertNotIn("third-mac", jit[0])
-        status = self.run_script("intel", "--status")
-        self.assertIn("the projects the golden VM was set up with that list this Mac: MojoKata/HudKata MojoKata/Other; "
-                      "its runners' labels: self-hosted macOS X64 hudkata-mac-intel other-mac-intel", status.stdout)
-        self.assertIn("projects/ differs from what the golden VM has (other.json): mac/runner.sh sets it up again",
-                      status.stdout)
+        status = self.status_flat()
+        self.assertIn("\nprojects: HudKata, Other\n"
+                      "labels: self-hosted, macOS, X64, hudkata-mac-intel, other-mac-intel\n", status)
+        self.assertIn("\nprojects files: ! projects/ differs from the golden VM's (other.json): mac/runner.sh sets it up again",
+                      status)
 
     def test_no_project_for_this_mac(self):
         self.project("hudkata", macs=[])
@@ -1395,7 +1437,7 @@ class MacRunner(unittest.TestCase):
         self.assertIn("a project added or changed in projects/ needs mac/runner.sh run again", out.stderr)
         self.assertEqual(read(os.path.join(self.state, "projects", "hudkata.json")),
                          read(os.path.join(self.projects, "hudkata.json")))
-        self.assertNotIn("projects/ differs", self.run_script("intel", "--status").stdout)
+        self.assertNotIn("projects/ differs", self.status_flat())
 
     def test_the_golden_vm_gets_the_rule_and_the_projects_and_its_guard_uses_them(self):
         self.project("other", repo="MojoKata/Other", macs=["apple-silicon"],
@@ -1661,15 +1703,12 @@ class MacRunner(unittest.TestCase):
         decoys = self.decoys()
         self.pf_installed()
         # set up before the script read them: no record
-        status = self.run_script("intel", "--status")
-        self.assertIn("the golden VM has no record of what the projects' jobs need (.build-mojo/project.json in each "
+        self.assertIn("\njob needs: ! the golden VM has no record of what the projects' jobs need (.build-mojo/project.json in each "
                       "one's repository; set up before the script read them): mac/runner.sh gives it them; meanwhile "
-                      "those jobs install what they need themselves, which is slower", status.stdout)
+                      "those jobs install what they need themselves, which is slower\n", self.status_flat())
         self.set_needs(NEEDS, TOOLCHAIN)
         self.assertEqual(self.run_script("intel").returncode, 0)
-        status = self.run_script("intel", "--status")
-        self.assertIn("what the projects' jobs need, as the golden VM has it: hudkata: rust-toolchain.toml, "
-                      "cargo-llvm-cov 0.9.4\n", status.stdout)
+        self.assertIn("\njob needs: hudkata: rust-toolchain.toml, cargo-llvm-cov 0.9.4\n", self.status_flat())
         self.forget()
         probe = self.run_script("intel", "--probe")
         self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
@@ -1727,7 +1766,7 @@ class MacRunner(unittest.TestCase):
         stale = ("what the projects' jobs need (.build-mojo/project.json in each one's repository) differs from what "
                  "the golden VM has (hudkata): mac/runner.sh gives it them; meanwhile those jobs install what they "
                  "need themselves, which is slower")
-        self.assertIn(stale + "\n", self.run_script("intel", "--status").stdout)
+        self.assertIn("\njob needs: ! " + stale + "\n", self.status_flat())
         self.forget()
         probe = self.run_script("intel", "--probe")
         self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
@@ -2061,13 +2100,14 @@ class MacRunner(unittest.TestCase):
         self.assertIn(" -F runner_group_id=7 ", jit[0])
         self.assertEqual(self.get_github()["runners"]["orgs/MojoKata"]["101"]["labels"],
                          ["self-hosted", "macOS", "X64", "hudkata-mac-intel"])
-        status = self.run_script("intel", "--status", STUB_JIT="1")
-        self.assertIn("clones at once: 1 (the default; 1 or 2)", status.stdout)
-        self.assertIn(f"\nclone {clone}: running at 172.22.0.128\n", status.stdout)
-        self.assertIn("\nrunner 101 on GitHub: online false\n", status.stdout)
-        self.assertIn("\nrunners: 1 of 1 healthy now\n", status.stdout)
-        self.assertIn("\nhealthy: its process runs, and its runner was online in the last 10 minutes\n", status.stdout)
-        self.assertNotIn("slot ", status.stdout)
+        out = self.run_script("intel", "--status", STUB_JIT="1")
+        status = flat(out.stdout)
+        self.assertIn("\nloop: x not loaded, 1 clone at once (", status)
+        self.assertIn("\nhealthy: 1 of 1 runners\n", status)
+        # (held by its slot's process, as the stand-in launchctl runs no loop)
+        self.assertIn(f"\nclone: {clone}, at 172.22.0.128\nrunner 101: online, idle\nlast: ", status)
+        self.assertIn(" runner 101, waiting for a job\nlast online: ", status)
+        self.assertNotIn("slot ", out.stdout)
         self.stop_loop(loop)
         self.assertIn(f"-T fusion deleteVM {self.state_vmx(clone)}", self.calls("vmrun"))
         self.assertIn("api -X DELETE orgs/MojoKata/actions/runners/101", self.calls("gh"))
@@ -2104,14 +2144,15 @@ class MacRunner(unittest.TestCase):
         self.assertTrue(any(f"name={mid}-{one} " in c for c in jit) and any(f"name={mid}-{two} " in c for c in jit), jit)
         started = [c.split()[3] for c in self.calls("vmrun") if c.split()[2:3] == ["start"]]
         self.assertEqual(sorted(started), sorted([self.state_vmx(one), self.state_vmx(two)]))
-        status = self.run_script("intel", "--status", STUB_JIT="1", BUILD_MOJO_RUNNER_COUNT="2")
-        self.assertIn("clones at once: 2 (BUILD_MOJO_RUNNER_COUNT, this shell's; 1 or 2)", status.stdout)
-        self.assertIn(f"slot 1: clone {one}: running", status.stdout)
-        self.assertIn(f"slot 2: clone {two}: running", status.stdout)
-        self.assertIn("slot 2: runner 102 on GitHub: online false", status.stdout)
-        self.assertIn("\nrunners: 2 of 2 healthy now\n", status.stdout)
-        for k in (1, 2):
-            self.assertIn(f"\nslot {k}: healthy: its process runs", status.stdout)
+        out = self.run_script("intel", "--status", STUB_JIT="1", BUILD_MOJO_RUNNER_COUNT="2")
+        status = flat(out.stdout)
+        self.assertIn("\nloop: x not loaded, 2 clones at once (", status)
+        self.assertIn(f"\nslot 1: clone: {one}, at 172.22.0.128\n", status)
+        self.assertIn(f"\nslot 2: clone: {two}, at 172.22.0.128\n", status)
+        self.assertIn("\nslot 2: runner 102: online, idle\n", status)
+        self.assertIn("\nhealthy: 2 of 2 runners\n", status)
+        self.assertNotIn("health: ", status)
+        self.assertIn("\n  slot 1\n    held by", out.stdout)
         # both taken down: each clone deleted, each runner deleted on GitHub, each slot free
         self.stop_loop(loop)
         vmrun = self.calls("vmrun")
@@ -2151,9 +2192,10 @@ class MacRunner(unittest.TestCase):
         self.assertIn("the loop clones it for 2 jobs at once", out.stderr)
         for p in plists:
             self.assertIn("<key>BUILD_MOJO_RUNNER_COUNT</key><string>2</string>", read(p), p)
-        status = self.run_script("intel", "--status")
-        self.assertIn("clones at once: 2 (BUILD_MOJO_RUNNER_COUNT, as the loop's LaunchAgent has it; 1 or 2)",
-                      status.stdout)
+        self.assertIn("\nloop: running, 2 clones at once\n", self.status_flat())
+        self.assertIn("\nloop: ! running, 1 clone at once; this shell's BUILD_MOJO_RUNNER_COUNT, 1, isn't the loop's "
+                      "LaunchAgent's, 2 (mac/runner.sh with it writes it there)\n",
+                      self.status_flat(BUILD_MOJO_RUNNER_COUNT="1"))
         # run again without it, it stays; with 1, it's one again, and no warning
         out = self.run_script("intel", STUB_MEMSIZE=str(32 << 30))
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
@@ -2163,8 +2205,7 @@ class MacRunner(unittest.TestCase):
         self.assertNotIn("warning", out.stderr)
         for p in plists:
             self.assertIn("<key>BUILD_MOJO_RUNNER_COUNT</key><string>1</string>", read(p), p)
-        self.assertIn("clones at once: 1 (BUILD_MOJO_RUNNER_COUNT, as the loop's LaunchAgent has it",
-                      self.run_script("intel", "--status").stdout)
+        self.assertIn(", 1 clone at once\n", self.status_flat())
         # with enough memory and cores, two warn of nothing
         out = self.run_script("intel", BUILD_MOJO_RUNNER_COUNT="2")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
@@ -2197,11 +2238,8 @@ class MacRunner(unittest.TestCase):
         self.assertIsNone(self.holder(2))
 
     def health(self, **more):
-        """--status's lines of runners' health: its summary, then a line for each slot's."""
-        out = self.run_script("intel", "--status", **more)
-        self.assertEqual(out.returncode, 0, out.stderr)
-        return [l for l in out.stdout.splitlines()
-                if re.match(r"^(runners: |(slot \d: )?(NOT )?healthy: )", l)]
+        """--status's rows of runners' health: its summary, then each slot's that isn't healthy."""
+        return [l for l in self.status_flat(**more).splitlines() if re.match(r"^(healthy: |slot \d: health: )", l)]
 
     def slot_state(self, slot, pid=None, online_ago=None, clone=False):
         """Slot SLOT of the loop's as --status reads it: its process's PID, its runner last seen
@@ -2219,49 +2257,226 @@ class MacRunner(unittest.TestCase):
 
     def test_status_says_each_runners_health(self):
         self.golden_ready()
-        loop_log = os.path.join(self.state, "loop.log")
-        slot_log = os.path.join(self.state, "loop-1.log")
+        loop_log = "~/.build-mojo/mac/loop.log"
+        slot_log = "~/.build-mojo/mac/loop-1.log"
         not_running = f"the loop isn't running (launchctl print gui/{os.getuid()}/com.mojokata.build-mojo.mac.runner)"
         # one runner: the loop not running
-        self.assertEqual(self.health(), ["runners: 0 of 1 healthy now", f"NOT healthy: {not_running}"])
+        self.assertEqual(self.health(), [f"healthy: ! 0 of 1 runners: {not_running}"])
         # the loop running, but not its slot's process (gone)
         open(os.path.join(self.stub_dir, "loop-on"), "w").close()
         gone = subprocess.Popen(["true"])
         gone.wait()
         self.slot_state(1, pid=gone.pid, online_ago=0)
         self.assertEqual(self.health(), [
-            "runners: 0 of 1 healthy now",
-            f"NOT healthy: its process isn't running, though the loop is, which starts it again ({loop_log})"])
+            f"healthy: ! 0 of 1 runners: its process isn't running, though the loop is, which starts it again ({loop_log})"])
         # its process running, no clone, its runner last online 11 minutes ago
         slot1 = self.live_pid()
         self.slot_state(1, pid=slot1.pid, online_ago=660)
-        self.assertEqual(self.health()[1], f"NOT healthy: it has no clone ({slot_log})")
+        self.assertEqual(self.health(), [f"healthy: ! 0 of 1 runners: it has no clone ({slot_log})"])
         # with a clone, its runner still not online in the last 10 minutes
         self.slot_state(1, clone=True)
-        self.assertEqual(self.health()[1], f"NOT healthy: its runner wasn't online in the last 10 minutes ({slot_log})")
+        self.assertEqual(self.health(), [
+            f"healthy: ! 0 of 1 runners: its runner wasn't online in the last 10 minutes ({slot_log})"])
         # online 9 minutes ago: healthy
         self.slot_state(1, online_ago=540)
-        self.assertEqual(self.health(), [
-            "runners: 1 of 1 healthy now",
-            "healthy: its process runs, and its runner was online in the last 10 minutes"])
+        self.assertEqual(self.health(), ["healthy: 1 of 1 runners"])
         # two runners: slot 2's process running, its runner never online, no clone
         slot2 = self.live_pid()
         self.slot_state(2, pid=slot2.pid)
         self.assertEqual(self.health(BUILD_MOJO_RUNNER_COUNT="2"), [
-            "runners: 1 of 2 healthy now",
-            "slot 1: healthy: its process runs, and its runner was online in the last 10 minutes",
-            f"slot 2: NOT healthy: it has no clone ({os.path.join(self.state, 'loop-2.log')})"])
+            "healthy: ! 1 of 2 runners",
+            "slot 2: health: ! it has no clone (~/.build-mojo/mac/loop-2.log)"])
         self.slot_state(2, online_ago=0, clone=True)
-        self.assertEqual(self.health(BUILD_MOJO_RUNNER_COUNT="2")[0], "runners: 2 of 2 healthy now")
+        self.assertEqual(self.health(BUILD_MOJO_RUNNER_COUNT="2"), ["healthy: 2 of 2 runners"])
         # the loop stopped, each slot's process with it
         os.remove(os.path.join(self.stub_dir, "loop-on"))
         for p in (slot1, slot2):
             p.kill()
             p.wait()
         self.assertEqual(self.health(BUILD_MOJO_RUNNER_COUNT="2"),
-                         ["runners: 0 of 2 healthy now"] + [f"slot {k}: NOT healthy: {not_running}" for k in (1, 2)])
+                         ["healthy: ! 0 of 2 runners"] + [f"slot {k}: health: ! {not_running}" for k in (1, 2)])
         # it asks GitHub nothing for it, and changes nothing there
         self.assertFalse(any(" -X " in c for c in self.calls("gh")), self.calls("gh"))
+
+    # --- --status's table ---------------------------------------------------------------------------
+
+    def tty_status(self, **more):
+        """--status with its output a terminal: what it wrote."""
+        env = self.env("intel")
+        env.update(more)
+        master, slave = pty.openpty()
+        p = subprocess.Popen(["sh", SCRIPT, "--status"], env=env, stdout=slave, stderr=subprocess.DEVNULL,
+                             stdin=subprocess.DEVNULL)
+        os.close(slave)
+        out = b""
+        while True:
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            out += chunk
+        os.close(master)
+        self.assertEqual(p.wait(timeout=60), 0)
+        return out.decode().replace("\r\n", "\n")
+
+    def test_status_is_a_table_its_long_values_wrapped_under_100_columns(self):
+        # no LaunchDaemon: the network's problem is a long one
+        self.golden_ready()
+        self.set_github(dict(GITHUB, groups=[DEFAULT]))
+        self.write(os.path.join(self.state, "group"), "default\n")
+        out = self.run_script("intel", "--status")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        lines = out.stdout.splitlines()
+        self.assertEqual([l for l in lines if l and not l.startswith(" ")], ["build-mojo on this Mac", "network", "loop"])
+        wrapped = 0
+        for l in lines:
+            self.assertLess(len(l), 100, l)
+            if l.startswith(" " * 19):
+                wrapped += 1
+            elif l.startswith("  "):
+                # a field, 14 wide, its mark, then its value from column 19
+                self.assertRegex(l, r"^  \S.{13} [+!x] \S", l)
+        self.assertGreater(wrapped, 3)
+        # a continuation line indented past the mark, to its row's text
+        pf = next(i for i, l in enumerate(lines) if l.startswith("  pf "))
+        self.assertTrue(lines[pf][17:].startswith("x NOT isolated: "), lines[pf])
+        self.assertTrue(lines[pf + 1].startswith(" " * 19) and lines[pf + 1][19] != " ", lines[pf + 1])
+        # at spaces: the value, its lines joined, is the message whole
+        self.assertIn("\norganization: ! MojoKata, its Default runner group: GitHub allowed no group of the script's "
+                      "own, so every repository in MojoKata can target the runners' labels, and the guard in the VM is "
+                      "the only barrier\n", flat(out.stdout))
+        # $HOME as ~
+        self.assertNotIn(self.home, out.stdout)
+        self.assertIn("~/.build-mojo/mac/diag", out.stdout)
+
+    def test_status_marks_every_row_by_the_locale_and_colours_only_a_terminal(self):
+        self.golden_ready()
+        utf8 = ("\u2713", "!", "\u2717")
+        for env, marks in (({}, ("+", "!", "x")), ({"LANG": "en_US.UTF-8"}, utf8),
+                           ({"LC_CTYPE": "en_US.utf8", "LANG": "C"}, utf8),
+                           ({"LC_ALL": "C", "LANG": "en_US.UTF-8"}, ("+", "!", "x"))):
+            out = self.run_script("intel", "--status", **env).stdout
+            rows = table(out)
+            got = {f: m for (_, _, f, m, _) in rows}
+            self.assertEqual((got["Fusion"], got["job needs"], got["pf"]), marks, env)
+            # every row has one, in its column, and the headings none
+            self.assertEqual(len(rows), len([l for l in out.splitlines() if l.startswith("  ") and l[2] != " "
+                                             and not l.startswith(" " * 19)]))
+            self.assertIn("\nnetwork\n", out)
+        # piped: plain; on a terminal: problems red, warnings yellow, headings bold; NO_COLOR: plain
+        self.assertNotIn("\x1b[", self.run_script("intel", "--status").stdout)
+        tty = self.tty_status()
+        self.assertIn("\x1b[1mbuild-mojo on this Mac\x1b[0m\n", tty)
+        self.assertRegex(tty, r"\n  pf             \x1b\[31mx\x1b\[0m \x1b\[31mNOT isolated: [^\n]*\x1b\[0m\n")
+        self.assertRegex(tty, r"\n  job needs      \x1b\[33m!\x1b\[0m \x1b\[33mthe golden VM [^\n]*\x1b\[0m\n")
+        self.assertIn("\n  Fusion         \x1b[32m+\x1b[0m vmnet77, 172.22.0.0/24, build-mojo's own\n", tty)
+        self.assertEqual(flat(tty), flat(self.run_script("intel", "--status").stdout))
+        self.assertNotIn("\x1b[", self.tty_status(NO_COLOR="1"))
+
+    def test_the_golden_vm_running_with_no_setup_run_is_a_problem_the_loop_says(self):
+        self.pf_installed()
+        with open(os.path.join(self.stub_dir, "running"), "a") as f:
+            f.write(self.golden + "\n")
+        by_hand = "build-mojo-mac: running; no clone starts until it's shut down (from inside it)"
+        self.assertIn(f"\ngolden VM: x {by_hand}\n", self.status_flat())
+        # held by a setup run, every slot its: not a problem
+        setup = self.live_pid()
+        for k in (1, 2):
+            self.hold(k, setup.pid)
+        self.assertIn(f"\ngolden VM: build-mojo-mac: ready, running, as a setup run (PID {setup.pid}) sets it up\n",
+                      self.status_flat())
+        for k in (1, 2):
+            os.remove(os.path.join(self.state, f"slot-{k}.lock"))
+        # the loop's slot, and --probe, say it plainly, and start no clone
+        plain = ("the golden VM build-mojo-mac is running, started by hand (or left so by a setup run that stopped): "
+                 "no clone starts until it's shut down (from inside it)")
+        self.forget()
+        self.assertIn(plain, self.loop_until("no clone starts"))
+        self.assertFalse(any(c.split()[2] == "clone" for c in self.calls("vmrun")), self.calls("vmrun"))
+        probe = self.run_script("intel", "--probe")
+        self.assertEqual(probe.returncode, 1)
+        self.assertIn("FAIL  " + plain, probe.stdout)
+
+    def test_status_with_two_slots_ends_with_a_block_for_each(self):
+        self.golden_ready()
+        open(os.path.join(self.stub_dir, "loop-on"), "w").close()
+        one, two = self.live_pid(), self.live_pid()
+        self.slot_state(1, pid=one.pid, online_ago=0, clone=True)
+        self.slot_state(2, pid=two.pid)
+        self.write(os.path.join(self.state, "phase-1"), f"2026-12-20 09:47:10 {VM}-job-20261224-010101-1: runner 101, "
+                                                         "running a job\n")
+        out = self.run_script("intel", "--status", BUILD_MOJO_RUNNER_COUNT="2")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        loop = out.stdout[out.stdout.index("\nloop\n"):]
+        self.assertIn("\n  healthy        ! 1 of 2 runners\n", loop)
+        self.assertIn("\n  bundles        + none yet;", loop)
+        self.assertLess(loop.index("  bundles"), loop.index("\n  slot 1\n"))
+        self.assertIn(f"\n  slot 1\n    clone        ! {VM}-job-20261224-010101-1, not running (the slot's log,\n"
+                      "                   ~/.build-mojo/mac/loop-1.log)\n"
+                      "    last         + 2026-12-20 09:47:10  runner 101, running a job\n"
+                      "    last online  + ", loop)
+        self.assertIn("\n  slot 2\n    health       ! it has no clone (~/.build-mojo/mac/loop-2.log)\n"
+                      "    clone        ! none\n", loop)
+        # with one, a --probe's slot gets its block too
+        self.hold(2, two.pid)
+        self.write(os.path.join(self.state, "clone-2"), f"{VM}-job-20261224-020202-2\n")
+        rows = table(self.run_script("intel", "--status").stdout)
+        self.assertIn(("loop", "slot 2, not the loop's (a --probe's)", "held by", "+", f"PID {two.pid}"), rows)
+        self.assertIn(("loop", "slot 1", "clone", "!", f"{VM}-job-20261224-010101-1, not running (the slot's log, "
+                       "~/.build-mojo/mac/loop-1.log)"), rows)
+
+    def test_no_check_in_an_unhealthy_slot_but_on_a_row_fine_by_itself(self):
+        # the rows fine by themselves, wherever they are: the PID holding the slot, a clone running
+        # (at its IP), a runner online or gone, and its runner online in the last 10 minutes
+        def fine(field, value):
+            return (field == "held by" or (field == "clone" and ", at " in value)
+                    or (field.startswith("runner ") and value in ("online, busy", "online, idle", "gone from GitHub"))
+                    or (field == "last online" and "over 10 minutes" not in value))
+        self.golden_ready()
+        open(os.path.join(self.stub_dir, "loop-on"), "w").close()
+        self.set_github(dict(GITHUB, runners={"orgs/MojoKata": {"101": {"name": "r", "status": "online", "busy": False,
+                                                                       "labels": [], "group": 7}}}))
+        one, two = self.live_pid(), self.live_pid()
+        # slot 1: its clone running, its runner online now, but not seen online for 11 minutes
+        name = f"{VM}-job-20261224-010101-1"
+        vmx = self.state_vmx(name)
+        os.makedirs(os.path.dirname(vmx))
+        self.write(vmx, 'displayName = "clone"\n')
+        self.write(os.path.join(self.stub_dir, "running"), vmx + "\n")
+        self.slot_state(1, pid=one.pid, online_ago=660, clone=True)
+        self.hold(1, one.pid)
+        self.write(os.path.join(self.state, "runners-1"), "101\n")
+        self.write(os.path.join(self.state, "phase-1"), f"2026-12-20 09:47:10 {name}: runner 101, waiting for a job\n")
+        # slot 2: no clone, its runner never online
+        self.slot_state(2, pid=two.pid)
+        self.write(os.path.join(self.state, "phase-2"), f"2026-12-20 09:50:00 {VM}-job-20261220-094000-2: booting\n")
+        rows = table(self.run_script("intel", "--status", BUILD_MOJO_RUNNER_COUNT="2").stdout)
+        blocks = {k: [(f, m, v) for (_, s, f, m, v) in rows if s == f"slot {k}"] for k in (1, 2)}
+        for k, block in blocks.items():
+            self.assertEqual(block[0][:2], ("health", "!"), block)
+            for f, m, v in block:
+                if m == "+":
+                    self.assertTrue(fine(f, v), (k, f, v))
+        marks = {k: {f: m for (f, m, _) in block} for k, block in blocks.items()}
+        self.assertEqual(marks[1], {"health": "!", "held by": "+", "clone": "+", "runner 101": "+", "last": "!",
+                                    "last online": "!"})
+        self.assertEqual(marks[2], {"health": "!", "clone": "!", "last": "!"})
+        # one slot, not healthy: the loop's own rows likewise
+        for f in ("runners-1",):
+            os.remove(os.path.join(self.state, f))
+        os.remove(os.path.join(self.state, "clone-1"))
+        os.remove(os.path.join(self.state, "slot-1.lock"))
+        rows = table(self.run_script("intel", "--status").stdout)
+        got = {f: m for (s, _, f, m, _) in rows if s == "loop"}
+        self.assertEqual((got["healthy"], got["clone"], got["last"], got["last online"]), ("!", "!", "!", "!"), rows)
+        # healthy between jobs, with no clone yet: its none is fine
+        self.slot_state(1, online_ago=0)
+        rows = table(self.run_script("intel", "--status").stdout)
+        got = {f: (m, v) for (s, _, f, m, v) in rows if s == "loop"}
+        self.assertEqual((got["healthy"], got["clone"], got["last"][0], got["last online"][0]),
+                         (("+", "1 of 1 runners"), ("+", "none"), "+", "+"))
 
     def test_stop_takes_down_every_slot(self):
         self.golden_ready()
@@ -2364,6 +2579,245 @@ class MacRunner(unittest.TestCase):
         self.until(lambda: self.record("clone-1") and self.record("clone-2"), "both slots' clones again")
         self.stop_loop(loop)
 
+    # --- the diagnostics bundles (step 7, f) ---------------------------------------------------------
+
+    def diag(self):
+        return os.path.join(self.state, "diag")
+
+    def bundles(self):
+        d = self.diag()
+        return sorted(f for f in os.listdir(d) if f.endswith(".tgz")) if os.path.isdir(d) else []
+
+    def bundle(self, name):
+        """A bundle's files, by their paths in it: their bytes."""
+        with tarfile.open(os.path.join(self.diag(), name)) as t:
+            return {m.name: t.extractfile(m).read() for m in t.getmembers() if m.isfile()}
+
+    def slot_log(self):
+        path = os.path.join(self.state, "loop-1.log")
+        return read(path) if os.path.exists(path) else ""
+
+    def jobs_loop(self, until, what, **more):
+        """The loop, each clone's runner running a job and exiting (STUB_JIT_JOB=1), until UNTIL(),
+        then stopped: what it and its slot said."""
+        loop, err = self.start_loop(STUB_JIT="1", STUB_JIT_JOB="1", **more)
+        self.until(until, what)
+        self.stop_loop(loop)
+        return read(err) + self.slot_log()
+
+    def diag_sent(self):
+        """What the bundles' steps sent the clones to run."""
+        return [read(os.path.join(self.stub_dir, f)) for f in sorted(os.listdir(self.stub_dir))
+                if f.startswith("ssh-stdin-") and read(os.path.join(self.stub_dir, f)).startswith("# build-mojo-diag: ")]
+
+    def old_bundles(self, n):
+        """N bundles of earlier clones, the oldest first, each 100 seconds older than the next."""
+        os.makedirs(self.diag(), mode=0o700, exist_ok=True)
+        names = [f"{VM}-job-2026120{k}-000000-1.tgz" for k in range(1, n + 1)]
+        t = time.time() - 1000
+        for k, name in enumerate(names):
+            self.write(os.path.join(self.diag(), name), "an earlier bundle\n")
+            os.utime(os.path.join(self.diag(), name), (t + 100 * k, t + 100 * k))
+        return names
+
+    def test_a_clone_whose_runner_ran_a_job_leaves_its_bundle_before_its_deleted(self):
+        self.pf_installed()
+        t0 = int(time.time())
+        said = self.jobs_loop(lambda: self.bundles(), "a bundle")
+        name = self.bundles()[0]
+        clone = name[:-len(".tgz")]
+        self.assertRegex(clone, rf"^{VM}-job-\d{{8}}-\d{{6}}-1$")
+        self.assertIn(f"{clone}: its diagnostics bundle, {self.diag()}/{name}", said)
+        self.assertEqual(os.stat(self.diag()).st_mode & 0o777, 0o700)
+        self.assertEqual(os.stat(os.path.join(self.diag(), name)).st_mode & 0o777, 0o600)
+        files = self.bundle(name)
+        self.assertEqual(sorted(files), sorted(f"{clone}/{f}" for f in (
+            "bundle.txt", "errors.txt", "crash-reports.tgz", "system-log.txt.gz", "runner-logs.tgz",
+            "vm-state.txt", "vmware.log", "clone-1.log", "loop.log")))
+        about = files[f"{clone}/bundle.txt"].decode()
+        self.assertIn(f"the clone: {clone}, slot 1, on fusion (Intel), its IP 172.22.0.128\n", about)
+        for line in ("the crash reports since the clone booted: crash-reports.tgz",
+                     "the system log from a minute before the job's start: system-log.txt.gz",
+                     "the runner's logs: runner-logs.tgz", "the VM's state at the end: vm-state.txt",
+                     "Fusion's log of the clone: vmware.log", "the slot's vmrun log: clone-1.log",
+                     "the slot's log lines that name the clone: loop.log"):
+            self.assertIn(line + "\n", about)
+        # each step from the clone, over SSH as admin (the stand-in says which it ran)
+        self.assertTrue(files[f"{clone}/crash-reports.tgz"].startswith(
+            b"stand-in for the crash reports since the clone booted\nits command: "))
+        self.assertTrue(files[f"{clone}/vm-state.txt"].startswith(b"stand-in for the VM's state at the end\n"))
+        self.assertTrue(files[f"{clone}/runner-logs.tgz"].startswith(b"stand-in for the runner's logs\n"))
+        # the system log from a minute before the job's start, in epoch seconds
+        log_cmd = files[f"{clone}/system-log.txt.gz"].decode()
+        self.assertTrue(log_cmd.startswith("stand-in for the system log from a minute before the job's start\n"))
+        since = int(re.search(r"admin@172\.22\.0\.128 sh -s (\d+)$", log_cmd.strip()).group(1))
+        self.assertTrue(t0 - 60 <= since <= time.time() - 60, (t0, since))
+        # from the Mac: the clone's vmware.log (so read before deleteVM took its folder), the slot's
+        # vmrun log, and the slot's lines for the clone
+        self.assertEqual(files[f"{clone}/vmware.log"], b"vmx| stand-in: powered on\n")
+        lines = files[f"{clone}/loop.log"].decode().splitlines()
+        self.assertTrue(lines and all(clone in l for l in lines), lines)
+        self.assertTrue(any(f"{clone}: runner 101 running a job" in l for l in lines), lines)
+        # what the clone ran: sudo for root's crash reports and the log; the runner's logs, not its
+        # configuration
+        sent = "".join(self.diag_sent())
+        self.assertIn('/Library/Logs/DiagnosticReports "$HOME/Library/Logs/DiagnosticReports"', sent)
+        self.assertIn("sudo -n log show --start \"$s\" --style compact", sent)
+        self.assertIn("for d in build-mojo-runner/_diag Library/Logs/build-mojo-runner; do", sent)
+        for x in (".runner*", ".credentials*", "*jitconfig*"):
+            self.assertIn(f"--exclude '{x}'", sent)
+        self.assertIn("system_profiler SPDisplaysDataType", sent)
+        # and the clone deleted after it
+        self.assertIn(f"-T fusion deleteVM {self.state_vmx(clone)}", self.calls("vmrun"))
+        self.assertFalse(os.path.exists(os.path.dirname(self.state_vmx(clone))))
+        # nothing of its making left
+        self.assertEqual([f for f in os.listdir(self.diag()) if not f.endswith(".tgz")], [])
+
+    def test_a_clone_with_no_job_leaves_no_bundle(self):
+        self.pf_installed()
+        loop, err = self.start_loop(STUB_JIT="1", BUILD_MOJO_JIT_IDLE="0")
+        self.until(lambda: self.slot_log().count("no job within 0 minutes: a fresh clone") >= 2, "two clones with no job")
+        self.stop_loop(loop)
+        self.assertGreaterEqual(len([c for c in self.calls("vmrun") if " deleteVM " in f" {c} "]), 2)
+        self.assertFalse(os.path.exists(self.diag()))
+        self.assertEqual(self.diag_sent(), [])
+        self.assertNotIn("diagnostics bundle", self.slot_log())
+
+    def test_the_newest_bundles_are_kept(self):
+        self.pf_installed()
+        old = self.old_bundles(4)
+        self.write(os.path.join(self.diag(), "notes"), "not a bundle\n")
+        self.jobs_loop(lambda: len(set(self.bundles()) - set(old)) >= 1, "a new bundle", BUILD_MOJO_DIAG_KEEP="2")
+        kept = self.bundles()
+        self.assertEqual(len(kept), 2, kept)
+        for name in old[:3]:
+            self.assertNotIn(name, kept)
+        self.assertTrue(set(kept) - set(old))
+        self.assertTrue(os.path.exists(os.path.join(self.diag(), "notes")))
+
+    def test_keep_0_makes_none_and_keeps_none(self):
+        self.pf_installed()
+        self.old_bundles(2)
+        said = self.jobs_loop(lambda: self.slot_log().count("its runner exited") >= 2, "two jobs",
+                              BUILD_MOJO_DIAG_KEEP="0")
+        self.assertEqual(self.bundles(), [])
+        self.assertEqual(self.diag_sent(), [])
+        self.assertNotIn("its diagnostics bundle", said)
+        self.assertGreaterEqual(len([c for c in self.calls("vmrun") if " deleteVM " in f" {c} "]), 2)
+
+    def test_the_macs_side_is_kept_when_ssh_fails(self):
+        self.pf_installed()
+        self.jobs_loop(lambda: self.bundles(), "a bundle", STUB_DIAG_FAIL="1")
+        name = self.bundles()[0]
+        clone = name[:-len(".tgz")]
+        files = self.bundle(name)
+        about = files[f"{clone}/bundle.txt"].decode()
+        self.assertEqual(about.count(": failed, exit status 255 (errors.txt; what it had: "), 4, about)
+        self.assertIn(b"ssh: connect to host 172.22.0.128 port 22: Operation timed out", files[f"{clone}/errors.txt"])
+        self.assertEqual(files[f"{clone}/vmware.log"], b"vmx| stand-in: powered on\n")
+        for f in ("clone-1.log", "loop.log"):
+            self.assertIn(f"{clone}/{f}", files)
+        self.assertIn(f"-T fusion deleteVM {self.state_vmx(clone)}", self.calls("vmrun"))
+
+    def test_a_wedged_vm_ends_each_step_at_its_limit(self):
+        self.pf_installed()
+        start = time.monotonic()
+        self.jobs_loop(lambda: self.bundles(), "a bundle", STUB_DIAG_HANG="1", BUILD_MOJO_DIAG_LIMIT="1")
+        # four steps of 1 or 2 seconds, not the stand-in's 30 each
+        self.assertLess(time.monotonic() - start, 45)
+        name = self.bundles()[0]
+        clone = name[:-len(".tgz")]
+        files = self.bundle(name)
+        about = files[f"{clone}/bundle.txt"].decode()
+        self.assertEqual(about.count(": not done within 1 seconds, ended (what it had: "), 3, about)
+        self.assertIn("the system log from a minute before the job's start: not done within 2 seconds, ended", about)
+        self.assertIn(f"{clone}/vmware.log", files)
+        self.assertIn(f"-T fusion deleteVM {self.state_vmx(clone)}", self.calls("vmrun"))
+        # the steps it ended are gone, not left running
+        left = []
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                with open(f"/proc/{pid}/environ", "rb") as f:
+                    if f"STUB_DIR={self.stub_dir}".encode() in f.read().split(b"\0"):
+                        left.append(pid)
+            except OSError:
+                pass
+        self.assertEqual(left, [])
+
+    def test_a_bundle_that_fails_leaves_the_clone_deleted_and_the_loop_going(self):
+        self.pf_installed()
+        # the folder for them can't be made
+        self.write(self.diag(), "a file in its place\n")
+        said = self.jobs_loop(lambda: self.slot_log().count("cloned from") >= 2, "a second clone")
+        self.assertIn(f"no diagnostics bundle in {self.diag()} (above)", said)
+        deleted = [c for c in self.calls("vmrun") if " deleteVM " in f" {c} "]
+        self.assertGreaterEqual(len(deleted), 1)
+        self.assertNotIn("again in 60 seconds", said)
+
+    def test_the_loop_stopping_during_a_job_keeps_the_macs_side(self):
+        self.pf_installed()
+        loop, err = self.start_loop(STUB_JIT="1", STUB_JIT_JOB="running")
+        self.until(lambda: "running a job" in (self.record("phase-1") or ""), "the runner running a job")
+        clone = self.record("clone-1")
+        self.stop_loop(loop)
+        self.assertEqual(self.bundles(), [f"{clone}.tgz"])
+        files = self.bundle(f"{clone}.tgz")
+        about = files[f"{clone}/bundle.txt"].decode()
+        self.assertIn("from the clone: nothing, as the slot stopped\n", about)
+        self.assertEqual(files[f"{clone}/vmware.log"], b"vmx| stand-in: powered on\n")
+        self.assertEqual(self.diag_sent(), [])
+        self.assertIn(f"-T fusion deleteVM {self.state_vmx(clone)}", self.calls("vmrun"))
+
+    def test_status_names_the_newest_bundle(self):
+        self.golden_ready()
+        self.assertIn("\nbundles: none yet; the newest 10 kept, in ~/.build-mojo/mac/diag\n", self.status_flat())
+        old = self.old_bundles(3)
+        newest = os.path.join(self.diag(), old[-1])
+        made = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.stat(newest).st_mtime))
+        if made.startswith(time.strftime("%Y-%m-%d ")):
+            made = made.split(" ")[1]
+        self.assertIn(f"\nbundles: ~/.build-mojo/mac/diag/{old[-1]}, {made}; 10 kept\n", self.status_flat())
+        self.assertIn("\nbundles: none made (BUILD_MOJO_DIAG_KEEP is 0)\n", self.status_flat(BUILD_MOJO_DIAG_KEEP="0"))
+
+    def test_setting_it_up_writes_keep_into_the_launchagent_where_it_sticks(self):
+        self.pf_installed()
+        plist = os.path.join(self.home, "Library", "LaunchAgents", "com.mojokata.build-mojo.mac.runner.plist")
+        out = self.run_script("intel")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("<key>BUILD_MOJO_DIAG_KEEP</key><string>10</string>", read(plist))
+        out = self.run_script("intel", BUILD_MOJO_DIAG_KEEP="3")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("<key>BUILD_MOJO_DIAG_KEEP</key><string>3</string>", read(plist))
+        out = self.run_script("intel")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("<key>BUILD_MOJO_DIAG_KEEP</key><string>3</string>", read(plist))
+        self.assertIn("\nbundles: none yet; the newest 3 kept, in ~/.build-mojo/mac/diag\n", self.status_flat())
+        # this shell's not the loop's: a warning, and how the loop gets it
+        self.assertIn("\nbundles: ! none yet; the newest 5 kept, in ~/.build-mojo/mac/diag; this shell's "
+                      "BUILD_MOJO_DIAG_KEEP, 5, isn't the loop's LaunchAgent's, 3 (mac/runner.sh with it writes it there)\n",
+                      self.status_flat(BUILD_MOJO_DIAG_KEEP="5"))
+        out = self.run_script("intel", BUILD_MOJO_DIAG_KEEP="0")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("<key>BUILD_MOJO_DIAG_KEEP</key><string>0</string>", read(plist))
+
+    def test_keep_and_the_limit_are_checked(self):
+        for bad in ("-1", "x", "1000", "01", "1.5", " 3"):
+            out = self.run_script("intel", "--status", BUILD_MOJO_DIAG_KEEP=bad)
+            self.assertEqual(out.returncode, 1, bad)
+            self.assertIn(f"BUILD_MOJO_DIAG_KEEP (BUILD_MOJO_DIAG_KEEP): how many diagnostics bundles the loop keeps, "
+                          f"0 to 999 (0: none made), not '{bad}'", out.stderr)
+        for bad in ("0", "x", "1000"):
+            out = self.run_script("intel", "--status", BUILD_MOJO_DIAG_LIMIT=bad)
+            self.assertEqual(out.returncode, 1, bad)
+            self.assertIn(f"BUILD_MOJO_DIAG_LIMIT: seconds, 1 to 999, not '{bad}'", out.stderr)
+
+    def test_remove_deletes_the_bundles(self):
+        self.golden_ready()
+        self.old_bundles(2)
+        out = self.run_script("intel", "--remove")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertFalse(os.path.exists(self.diag()))
+
 
 # --- --fix-legacy: TEMPORARY, deleted with it ------------------------------------------------------
 
@@ -2445,8 +2899,7 @@ class FixLegacy(unittest.TestCase):
         probe = m.run_script("intel", "--probe")
         self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
         self.assertIn("ok    the probe: every step ok", probe.stdout)
-        self.assertIn("\nFusion's host-only network vmnet77, build-mojo's own, 172.22.0.0/24\n",
-                      m.run_script("intel", "--status").stdout)
+        self.assertIn("\nFusion: vmnet77, 172.22.0.0/24, build-mojo's own\n", flat(m.run_script("intel", "--status").stdout))
 
     def test_the_vm_record_only_for_a_vm_clearly_the_scripts(self):
         m = self.m
