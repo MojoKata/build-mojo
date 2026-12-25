@@ -34,6 +34,18 @@ def read(path):
         return f.read()
 
 
+def fixture():
+    """The tests' projects file: HudKata's, listing only the Intel Mac whatever HudKata's lists, so
+    the routing to GitHub's Apple silicon and to the Intel Mac are both tested. HudKata's own file is
+    checked as it is (test_every_projects_file_passes_the_strict_check)."""
+    return dict(json.loads(read(HUDKATA)), macs=["intel"])
+
+
+def write_project(path, text=None):
+    with open(path, "w") as f:
+        f.write(json.dumps(fixture(), indent=2) if text is None else text)
+
+
 class Route(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -47,8 +59,8 @@ class Route(unittest.TestCase):
             os.makedirs(d)
         self.route = os.path.join(action, "route.sh")
         shutil.copy(ROUTE, self.route)
-        shutil.copy(HUDKATA, os.path.join(self.checkout, "projects", "hudkata.json"))
-        shutil.copy(HUDKATA, os.path.join(self.stub, "api.json"))
+        write_project(os.path.join(self.checkout, "projects", "hudkata.json"))
+        write_project(os.path.join(self.stub, "api.json"))
         with open(os.path.join(self.bin, "gh"), "w") as f:
             f.write(GH)
         os.chmod(os.path.join(self.bin, "gh"), 0o755)
@@ -186,7 +198,7 @@ class Route(unittest.TestCase):
             self.assertEqual(out.returncode, 0, (kw, out.stderr))
 
     def test_a_mac_the_project_lists(self):
-        project = json.loads(read(HUDKATA))
+        project = fixture()
         project["macs"] = ["apple-silicon", "intel"]
         with open(os.path.join(self.stub, "api.json"), "w") as f:
             json.dump(project, f)
@@ -202,7 +214,7 @@ class Route(unittest.TestCase):
 
     def test_masters_file_rules_not_the_submodules(self):
         # the submodule's copy, older, lists the Apple silicon Mac; master's doesn't
-        project = json.loads(read(HUDKATA))
+        project = fixture()
         project["macs"] = ["apple-silicon", "intel"]
         with open(os.path.join(self.checkout, "projects", "hudkata.json"), "w") as f:
             json.dump(project, f)
@@ -210,7 +222,7 @@ class Route(unittest.TestCase):
         self.assertEqual(o["apple-silicon"], '"macos-26"')
 
     def test_no_answer_from_the_api_reads_the_checkouts_file(self):
-        project = json.loads(read(HUDKATA))
+        project = fixture()
         project["macs"] = ["apple-silicon", "intel"]
         with open(os.path.join(self.checkout, "projects", "hudkata.json"), "w") as f:
             json.dump(project, f)
@@ -234,7 +246,7 @@ class Route(unittest.TestCase):
     def test_a_file_it_cant_use_trusts_nothing(self):
         for bad in ('{"repo": "MojoKata/HudKata"}', "not json",
                     # a line of its own smuggled into a login
-                    read(HUDKATA).replace('"dongryphon"', '"x\\nrepo Evil/Repo"')):
+                    json.dumps(fixture()).replace('"dongryphon"', '"x\\nrepo Evil/Repo"')):
             with open(os.path.join(self.stub, "api.json"), "w") as f:
                 f.write(bad)
             o, said = self.routed("push")
@@ -253,7 +265,7 @@ class Route(unittest.TestCase):
     def guarded(self, event, mac="intel", job="unit", **kw):
         projects = os.path.join(self.tmp.name, "vm-projects")
         os.makedirs(projects, exist_ok=True)
-        shutil.copy(HUDKATA, os.path.join(projects, "hudkata.json"))
+        write_project(os.path.join(projects, "hudkata.json"))
         return self.run_route("guard", event_args=(event,), MAC_NAME=mac, PROJECTS=projects, GITHUB_JOB=job, **kw)
 
     def test_the_guard_admits_as_the_action_routes(self):
@@ -297,7 +309,7 @@ class Route(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
 
     def test_the_check_refuses(self):
-        good = json.loads(read(HUDKATA))
+        good = fixture()
         for field in ("repo", "trusted", "macs", "labels", "workflow", "jobs", "branch"):
             p = dict(good)
             del p[field]
@@ -324,7 +336,7 @@ class Route(unittest.TestCase):
             self.assertIn(why, out.stdout, change)
 
     def test_strict_is_build_mojos_own(self):
-        good = json.loads(read(HUDKATA))
+        good = fixture()
         for change, why in (
             ({"later": 1}, "fields this script doesn't read: later"),
             ({"macs": ["intel", "windows"], "labels": dict(good["labels"], windows=["self-hosted", "w"])},
@@ -345,7 +357,7 @@ class Route(unittest.TestCase):
         a = os.path.join(self.tmp.name, "a.json")
         b = os.path.join(self.tmp.name, "b.json")
         for p in (a, b):
-            shutil.copy(HUDKATA, p)
+            write_project(p)
         out = subprocess.run(["sh", self.route, "check", "--strict", a, b], env=self.env("push"),
                              capture_output=True, text=True, timeout=30)
         self.assertEqual(out.returncode, 1)

@@ -349,6 +349,12 @@ def read(path):
         return f.read()
 
 
+def hudkata():
+    """The tests' projects file: HudKata's, listing only the Intel Mac whatever HudKata's lists, so a
+    project made from it (MacRunner.project) lists what its test gives it."""
+    return dict(json.loads(read(HUDKATA)), macs=["intel"])
+
+
 # Each row's mark: fine, a warning, a problem; in a UTF-8 locale, and not
 MARKS = ("\u2713", "!", "\u2717", "+", "x")
 OK = ("\u2713", "+")
@@ -444,7 +450,7 @@ class MacRunner(unittest.TestCase):
         # the projects files the script reads (BUILD_MOJO_PROJECTS), the checkout's to start with
         self.projects = os.path.join(top, "projects")
         os.makedirs(self.projects)
-        shutil.copy(HUDKATA, self.projects)
+        self.write(os.path.join(self.projects, "hudkata.json"), json.dumps(hudkata(), indent=2) + "\n")
         self.state = os.path.join(self.home, ".build-mojo", "mac")
         self.golden = os.path.join(self.state, "fusion", f"{VM}.vmwarevm", f"{VM}.vmx")
         # the root folders the LaunchDaemon's files go in, the networking file, Fusion's DHCP for
@@ -481,7 +487,7 @@ class MacRunner(unittest.TestCase):
 
     def project(self, name, **change):
         """A projects file in the script's projects/: HudKata's, changed by CHANGE."""
-        p = json.loads(read(HUDKATA))
+        p = hudkata()
         p.update(change)
         self.write(os.path.join(self.projects, f"{name}.json"), json.dumps(p, indent=2) + "\n")
 

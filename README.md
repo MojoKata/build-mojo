@@ -32,7 +32,7 @@ its jobs go to which Mac. [`projects/hudkata.json`](projects/hudkata.json):
 {
   "repo": "MojoKata/HudKata",
   "trusted": ["dongryphon", "donclaudio777"],
-  "macs": ["intel"],
+  "macs": ["apple-silicon", "intel"],
   "labels": {
     "apple-silicon": ["self-hosted", "hudkata-mac"],
     "intel": ["self-hosted", "hudkata-mac-intel"]
@@ -49,8 +49,8 @@ its jobs go to which Mac. [`projects/hudkata.json`](projects/hudkata.json):
 - `macs`: the Macs that take its jobs, by name: `apple-silicon`, `intel`. Empty, none does. Only the
   Macs listed get its jobs, so a Mac is **taken out of service** by a commit here that takes it out
   of `macs`: the routing action reads `master`'s file at each run, so the next run's jobs go to
-  GitHub's runners at once, whatever the Mac or the project's submodule has. HudKata lists only the
-  Intel Mac, as the Apple silicon one isn't set up yet.
+  GitHub's runners at once, whatever the Mac or the project's submodule has. HudKata lists both. A
+  listed Mac that's down holds its jobs until it's back: they don't fall back to GitHub's runners.
 - `labels`: each Mac's runner labels for the project, `self-hosted` and at least one of the
   project's own: what its jobs' `runs-on` asks for when they go to that Mac, and what that Mac's
   runners carry (a Mac serving several projects carries the labels of each that lists it).
