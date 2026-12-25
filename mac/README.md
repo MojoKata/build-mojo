@@ -121,7 +121,10 @@ a problem's says what's needed to fix it (a log's path, the command, a setting o
 that the loop's LaunchAgent doesn't have), wrapped onto lines of its own under its text so no line
 reaches 100 columns. The marks are each one column wide in any terminal, and none is an emoji
 (`⚠` and `✖` are, and some terminals draw them two columns wide): `✓` fine, `!` a warning, `✗` a
-problem, or `+`, `!` and `x` where the locale isn't UTF-8. On a terminal (not with `NO_COLOR` set,
+problem, or `+`, `!` and `x` where the locale isn't UTF-8. A check is only on a row that's fine by
+itself: in a slot that isn't healthy, its rows that are part of why (no clone, what it did last,
+its runner last online over 10 minutes ago) carry its warning, and only the PID holding it, a clone
+running, a runner online (or gone, its job done) and an online in the last 10 minutes keep theirs. On a terminal (not with `NO_COLOR` set,
 nor when its output is piped or saved) the check is green, a warning yellow, a problem red, and the
 headings bold. `~` is your home folder, and times are the time of day (with the date when it isn't
 today). With two clones at once, the loop's section ends with a block for each slot, as it does

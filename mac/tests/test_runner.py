@@ -2418,7 +2418,7 @@ class MacRunner(unittest.TestCase):
                       "    last         + 2026-12-20 09:47:10  runner 101, running a job\n"
                       "    last online  + ", loop)
         self.assertIn("\n  slot 2\n    health       ! it has no clone (~/.build-mojo/mac/loop-2.log)\n"
-                      "    clone        + none\n", loop)
+                      "    clone        ! none\n", loop)
         # with one, a --probe's slot gets its block too
         self.hold(2, two.pid)
         self.write(os.path.join(self.state, "clone-2"), f"{VM}-job-20261224-020202-2\n")
@@ -2426,6 +2426,57 @@ class MacRunner(unittest.TestCase):
         self.assertIn(("loop", "slot 2, not the loop's (a --probe's)", "held by", "+", f"PID {two.pid}"), rows)
         self.assertIn(("loop", "slot 1", "clone", "!", f"{VM}-job-20261224-010101-1, not running (the slot's log, "
                        "~/.build-mojo/mac/loop-1.log)"), rows)
+
+    def test_no_check_in_an_unhealthy_slot_but_on_a_row_fine_by_itself(self):
+        # the rows fine by themselves, wherever they are: the PID holding the slot, a clone running
+        # (at its IP), a runner online or gone, and its runner online in the last 10 minutes
+        def fine(field, value):
+            return (field == "held by" or (field == "clone" and ", at " in value)
+                    or (field.startswith("runner ") and value in ("online, busy", "online, idle", "gone from GitHub"))
+                    or (field == "last online" and "over 10 minutes" not in value))
+        self.golden_ready()
+        open(os.path.join(self.stub_dir, "loop-on"), "w").close()
+        self.set_github(dict(GITHUB, runners={"orgs/MojoKata": {"101": {"name": "r", "status": "online", "busy": False,
+                                                                       "labels": [], "group": 7}}}))
+        one, two = self.live_pid(), self.live_pid()
+        # slot 1: its clone running, its runner online now, but not seen online for 11 minutes
+        name = f"{VM}-job-20261224-010101-1"
+        vmx = self.state_vmx(name)
+        os.makedirs(os.path.dirname(vmx))
+        self.write(vmx, 'displayName = "clone"\n')
+        self.write(os.path.join(self.stub_dir, "running"), vmx + "\n")
+        self.slot_state(1, pid=one.pid, online_ago=660, clone=True)
+        self.hold(1, one.pid)
+        self.write(os.path.join(self.state, "runners-1"), "101\n")
+        self.write(os.path.join(self.state, "phase-1"), f"2026-12-20 09:47:10 {name}: runner 101, waiting for a job\n")
+        # slot 2: no clone, its runner never online
+        self.slot_state(2, pid=two.pid)
+        self.write(os.path.join(self.state, "phase-2"), f"2026-12-20 09:50:00 {VM}-job-20261220-094000-2: booting\n")
+        rows = table(self.run_script("intel", "--status", BUILD_MOJO_RUNNER_COUNT="2").stdout)
+        blocks = {k: [(f, m, v) for (_, s, f, m, v) in rows if s == f"slot {k}"] for k in (1, 2)}
+        for k, block in blocks.items():
+            self.assertEqual(block[0][:2], ("health", "!"), block)
+            for f, m, v in block:
+                if m == "+":
+                    self.assertTrue(fine(f, v), (k, f, v))
+        marks = {k: {f: m for (f, m, _) in block} for k, block in blocks.items()}
+        self.assertEqual(marks[1], {"health": "!", "held by": "+", "clone": "+", "runner 101": "+", "last": "!",
+                                    "last online": "!"})
+        self.assertEqual(marks[2], {"health": "!", "clone": "!", "last": "!"})
+        # one slot, not healthy: the loop's own rows likewise
+        for f in ("runners-1",):
+            os.remove(os.path.join(self.state, f))
+        os.remove(os.path.join(self.state, "clone-1"))
+        os.remove(os.path.join(self.state, "slot-1.lock"))
+        rows = table(self.run_script("intel", "--status").stdout)
+        got = {f: m for (s, _, f, m, _) in rows if s == "loop"}
+        self.assertEqual((got["healthy"], got["clone"], got["last"], got["last online"]), ("!", "!", "!", "!"), rows)
+        # healthy between jobs, with no clone yet: its none is fine
+        self.slot_state(1, online_ago=0)
+        rows = table(self.run_script("intel", "--status").stdout)
+        got = {f: (m, v) for (s, _, f, m, v) in rows if s == "loop"}
+        self.assertEqual((got["healthy"], got["clone"], got["last"][0], got["last online"][0]),
+                         (("+", "1 of 1 runners"), ("+", "none"), "+", "+"))
 
     def test_stop_takes_down_every_slot(self):
         self.golden_ready()

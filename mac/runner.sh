@@ -4071,10 +4071,13 @@ st_differs() {
     fi
 }
 
-# slot_rows ROW HOLDER: the slot's rows, by ROW (row or subrow): the PID holding it (HOLDER), its
-# clone, its runners on GitHub, what it did last, and when its runner was last online
+# slot_rows ROW HOLDER [warn]: the slot's rows, by ROW (row or subrow): the PID holding it (HOLDER),
+# its clone, its runners on GitHub, what it did last, and when its runner was last online. With warn
+# (the slot isn't healthy), a row that's part of why is a warning too: no clone, what it did last,
+# its runner last online over 10 minutes ago; a row fine by itself (the PID, a clone running, a
+# runner online or gone, online in the last 10 minutes) keeps its check
 slot_rows() {
-    sr_row=$1 sr_held=$2
+    sr_row=$1 sr_held=$2 sr_k=${3:-}
     if [ -n "$sr_held" ]; then "$sr_row" "held by" "PID $sr_held"; fi
     sr_c=
     if [ -f "$CLONE" ]; then
@@ -4085,7 +4088,7 @@ slot_rows() {
             "$sr_row" clone "$sr_c, not running (the slot's log, $LOOP_LOG)" warn
         fi
     else
-        "$sr_row" clone "none"
+        "$sr_row" clone "none" "$sr_k"
     fi
     for sr_id in $(cat "$RUNNERS" 2>/dev/null || true); do
         if sr_s=$(runner_state "$sr_id" 2>/dev/null); then
@@ -4103,9 +4106,12 @@ slot_rows() {
         sr_p=$(cat "$PHASE")
         sr_t=$(printf '%s' "$sr_p" | cut -c 1-19) sr_w=$(printf '%s' "$sr_p" | cut -c 21-)
         if [ -n "$sr_c" ]; then sr_w=${sr_w#"$sr_c: "}; fi
-        "$sr_row" last "$(st_when "$sr_t")  $sr_w"
+        "$sr_row" last "$(st_when "$sr_t")  $sr_w" "$sr_k"
     fi
-    if [ -f "$HEALTHY" ]; then "$sr_row" "last online" "$(st_mtime "$HEALTHY")"; fi
+    if [ -f "$HEALTHY" ]; then
+        if fresh "$HEALTHY" 600; then "$sr_row" "last online" "$(st_mtime "$HEALTHY")"
+        else "$sr_row" "last online" "$(st_mtime "$HEALTHY"), over 10 minutes ago" warn; fi
+    fi
 }
 
 status() {
@@ -4214,7 +4220,7 @@ status() {
         slot_files 1
         h=$(slot_holder 1)
         if [ -n "$h" ] && loop_running; then h=; fi
-        slot_rows row "$h"
+        slot_rows row "$h" "$([ "$n" = 1 ] || echo warn)"
     fi
     # the diagnostics bundles (step 7, f): the newest, and how many are kept
     kd_said=$(st_differs BUILD_MOJO_DIAG_KEEP "$DIAG_KEEP")
@@ -4235,8 +4241,12 @@ status() {
             h=$(slot_holder "$k")
             if [ "$k" -le "$RUNNER_COUNT" ] || [ -f "$CLONE" ] || [ -n "$h" ]; then
                 if [ "$k" -le "$RUNNER_COUNT" ]; then subheading "slot $k"; else subheading "slot $k, not the loop's (a --probe's)"; fi
-                if [ "$k" -le "$RUNNER_COUNT" ] && ! slot_health "$k" > /dev/null; then subrow health "$(slot_health "$k" | sed 's/^NOT healthy: //')" warn; fi
-                slot_rows subrow "$h"
+                sk=
+                if [ "$k" -le "$RUNNER_COUNT" ] && ! slot_health "$k" > /dev/null; then
+                    sk=warn
+                    subrow health "$(slot_health "$k" | sed 's/^NOT healthy: //')" warn
+                fi
+                slot_rows subrow "$h" "$sk"
             fi
             k=$((k + 1))
         done
