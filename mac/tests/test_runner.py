@@ -2819,6 +2819,67 @@ class MacRunner(unittest.TestCase):
         self.assertFalse(os.path.exists(self.diag()))
 
 
+class DiagCrashes(unittest.TestCase):
+    """The bundle's step for the crash reports, as the clone runs it: its script out of runner.sh, run
+    by sh against stand-ins for macOS's commands. Its tar reads options as macOS's does, only up to
+    the first file's name (-C aside), as GNU tar doesn't."""
+
+    def script(self):
+        text = read(SCRIPT)
+        start = text.index("diag_crashes() {\n    cat <<'EOF'\n") + len("diag_crashes() {\n    cat <<'EOF'\n")
+        return text[start:text.index("\nEOF\n", start) + 1]
+
+    def stand_in(self, name, body):
+        path = os.path.join(self.bin, name)
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\n" + body)
+        os.chmod(path, 0o755)
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="diag-crashes-")
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.bin = os.path.join(self.tmp, "bin")
+        os.mkdir(self.bin)
+        real_tar, real_stat, real_mktemp = shutil.which("tar"), shutil.which("stat"), shutil.which("mktemp")
+        # booted at 1000 seconds; macOS's stat -f '%m %N'; mktemp -d -t PREFIX; sudo -n COMMAND
+        self.stand_in("sysctl", '[ "$*" = "-n kern.boottime" ] || exit 1\n'
+                      'echo "{ sec = 1000, usec = 0 } Thu Jan  1 00:16:40 1970"\n')
+        self.stand_in("stat", '[ "$1 $2" = "-f %m %N" ] || exit 1\nshift 2\n'
+                      f'exec {real_stat} -c "%Y %n" "$@"\n')
+        self.stand_in("mktemp", '[ "$1 $2" = "-d -t" ] || exit 1\n'
+                      f'exec {real_mktemp} -d -p "$TMPDIR" "$3.XXXXXX"\n')
+        self.stand_in("sudo", '[ "$1" = -n ] || exit 1\nshift\nexec "$@"\n')
+        self.stand_in("tar", 'seen=\nfor a in "$@"; do\n'
+                      '    case $a in -C) ;; -*) if [ -n "$seen" ]; then echo "tar: $a: Cannot stat" >&2; exit 1; fi ;; *) seen=1 ;; esac\n'
+                      f'done\nexec {real_tar} "$@"\n')
+        self.home = os.path.join(self.tmp, "home")
+        self.reports = os.path.join(self.home, "Library", "Logs", "DiagnosticReports")
+        os.makedirs(self.reports)
+        os.mkdir(os.path.join(self.tmp, "t"))
+
+    def report(self, name, mtime):
+        path = os.path.join(self.reports, name)
+        with open(path, "w") as f:
+            f.write(name)
+        os.utime(path, (mtime, mtime))
+        return path
+
+    def test_the_reports_since_boot_are_in_its_archive(self):
+        new = self.report("WindowServer-2026-12-25-113410.ips", 2000)
+        self.report("Finder-2026-12-24-150000.ips", 500)
+        env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": self.home, "TMPDIR": os.path.join(self.tmp, "t")}
+        sh = os.environ.get("TEST_SH") or "sh"
+        r = subprocess.run([sh, "-s"], input=self.script().encode(), env=env, capture_output=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr.decode())
+        with tarfile.open(fileobj=__import__("io").BytesIO(r.stdout), mode="r:gz") as t:
+            names = t.getnames()
+            listed = t.extractfile("crash-reports.txt").read().decode()
+        self.assertIn(new.lstrip("/"), names)
+        self.assertEqual(listed, new + "\n")
+        self.assertFalse([n for n in names if "Finder" in n], names)
+        self.assertEqual(os.listdir(os.path.join(self.tmp, "t")), [], "its folder is deleted")
+
+
 # --- --fix-legacy: TEMPORARY, deleted with it ------------------------------------------------------
 
 class FixLegacy(unittest.TestCase):
