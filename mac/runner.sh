@@ -13,7 +13,7 @@
 #     mac/runner.sh --status   a table of the golden VM, its projects, the network, the loop, its
 #                              clones and runners, and each runner's health: its slot's process
 #                              running, and its runner online on GitHub in the last 10 minutes; the
-#                              newest diagnostics bundle (step 7, f); a problem marked
+#                              newest diagnostics bundle (step 7, f); each row marked
 #     mac/runner.sh --stop     the loop stopped, its clones and their runners deleted (the jobs that
 #                              the routing sends to this Mac wait for it meanwhile)
 #     mac/runner.sh --remove   the same, then this Mac's runners in the organization, the golden VM
@@ -3991,20 +3991,23 @@ probe() {
 }
 
 # --- --status: a table --------------------------------------------------------------------------
-# A section's heading, then a row for each fact: its field, 14 wide, and its value from column 17,
-# wrapped at spaces onto lines of its own indented to the value, so no line is 100 columns or more
-# ($HOME as ~). A problem's value starts with a marker, ✖, and a warning's with ⚠ (! for both where
-# the locale isn't UTF-8: LC_ALL, else LC_CTYPE, else LANG), which says it without colour too; on a
-# terminal, and with no NO_COLOR, problems are red, warnings yellow and headings bold.
+# A section's heading, then a row for each fact: its field, 14 wide, its mark, and its value from
+# column 19, wrapped at spaces onto lines of their own indented to it, so no line is 100 columns or
+# more ($HOME as ~). A row that's fine is brief; one with a problem or a warning says what's needed
+# to fix it. The marks, each one column wide in any terminal: fine ✓ (U+2713), a warning !, a
+# problem ✗ (U+2717), none of them emoji (⚠ and ✖ are, and some terminals draw them two wide);
+# where the locale isn't UTF-8 (LC_ALL, else LC_CTYPE, else LANG), + ! x. On a terminal, with no
+# NO_COLOR, the check is green, a warning's value yellow, a problem's red, and headings bold.
 st_style() {
     case ${LC_ALL:-${LC_CTYPE:-${LANG:-}}} in
-        *[Uu][Tt][Ff]-8* | *[Uu][Tt][Ff]8*) ST_BAD=$(printf '\342\234\226') ST_WARN=$(printf '\342\232\240') ;;
-        *) ST_BAD='!' ST_WARN='!' ;;
+        *[Uu][Tt][Ff]-8* | *[Uu][Tt][Ff]8*) ST_OK=$(printf '\342\234\223') ST_WARN='!' ST_BAD=$(printf '\342\234\227') ;;
+        *) ST_OK='+' ST_WARN='!' ST_BAD='x' ;;
     esac
     if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
-        ST_RED=$(printf '\033[31m') ST_YELLOW=$(printf '\033[33m') ST_BOLD=$(printf '\033[1m') ST_OFF=$(printf '\033[0m')
+        ST_GREEN=$(printf '\033[32m') ST_RED=$(printf '\033[31m') ST_YELLOW=$(printf '\033[33m')
+        ST_BOLD=$(printf '\033[1m') ST_OFF=$(printf '\033[0m')
     else
-        ST_RED='' ST_YELLOW='' ST_BOLD='' ST_OFF=''
+        ST_GREEN='' ST_RED='' ST_YELLOW='' ST_BOLD='' ST_OFF=''
     fi
     ST_ANY=
 }
@@ -4013,29 +4016,28 @@ heading() {
     ST_ANY=1
     printf '%s%s%s\n' "$ST_BOLD" "$1" "$ST_OFF"
 }
-# row FIELD VALUE [bad|warn]; subrow, the same in a slot's block (slot_rows), indented 2 more; and
+# row FIELD VALUE [warn|bad]; subrow, the same in a slot's block (slot_rows), indented 2 more; and
 # subheading, a slot's block's heading
 row() { st_row '  ' 14 "$@"; }
 subrow() { st_row '    ' 12 "$@"; }
 subheading() { printf '  %s%s%s\n' "$ST_BOLD" "$1" "$ST_OFF"; }
 st_row() {
     case ${5:-} in
-        bad) sw_m=$ST_BAD sw_c=$ST_RED ;;
-        warn) sw_m=$ST_WARN sw_c=$ST_YELLOW ;;
-        *) sw_m='' sw_c='' ;;
+        bad) sw_m=$ST_RED$ST_BAD$ST_OFF sw_c=$ST_RED ;;
+        warn) sw_m=$ST_YELLOW$ST_WARN$ST_OFF sw_c=$ST_YELLOW ;;
+        *) sw_m=$ST_GREEN$ST_OK$ST_OFF sw_c='' ;;
     esac
-    printf '%s\n' "$4" | awk -v lead="$1$(printf "%-$2s" "$3") " -v m="$sw_m" -v c="$sw_c" -v off="$ST_OFF" '
+    sw_lead="$1$(printf "%-$2s" "$3") "
+    printf '%s\n' "$4" | awk -v lead="$sw_lead$sw_m " -v w=$((99 - ${#sw_lead} - 2)) -v ind=$((${#sw_lead} + 2)) \
+        -v c="$sw_c" -v off="$ST_OFF" '
         function out(l) {
-            if (first) printf "%s%s%s%s%s\n", lead, c, (m != "" ? m " " : ""), l, (c != "" ? off : "")
-            else printf "%s%s%s%s\n", ind, c, l, (c != "" ? off : "")
+            printf "%s%s%s%s\n", (first ? lead : sprintf("%" ind "s", "")), c, l, (c != "" ? off : "")
             first = 0
         }
         { s = s (NR > 1 ? " " : "") $0 }
         END {
             h = ENVIRON["HOME"] "/"
             if (h != "/") { t = ""; while ((i = index(s, h)) > 0) { t = t substr(s, 1, i - 1) "~/"; s = substr(s, i + length(h)) } s = t s }
-            ind = sprintf("%" (length(lead) + (m != "" ? 2 : 0)) "s", "")
-            w = 99 - length(ind)
             first = 1
             # (split at each space, so a run of them, as around a command to copy, stays)
             n = split(s, a, / /)
@@ -4051,15 +4053,26 @@ st_row() {
             if (words || first) out(line)
         }'
 }
-# A time as --status shows it: the time of day, its date too when that isn't today ("%F %T" in)
+# A time as --status shows it: the time of day, its date too when that isn't today ("%F %T" in);
+# st_mtime FILE [short], a file's, short without its seconds
 st_when() {
     case $1 in "$(date +%F) "*) echo "${1#* }" ;; *) echo "$1" ;; esac
 }
-# A file's time, so
-st_mtime() { st_when "$(stat -f '%Sm' -t '%F %T' "$1")"; }
+st_mtime() {
+    if [ -n "${2:-}" ]; then st_when "$(stat -f '%Sm' -t '%F %H:%M' "$1")"; else st_when "$(stat -f '%Sm' -t '%F %T' "$1")"; fi
+}
+# A setting this shell has (VAR, its value) that isn't what the loop's LaunchAgent has, as a warning
+# for its row: the two, and how the loop gets this one; none when they're the same, or either isn't set
+st_differs() {
+    sd_a=$(agent_env "$1")
+    eval "sd_set=\${$1:-}"
+    if [ -n "$sd_set" ] && [ -n "$sd_a" ] && [ "$sd_a" != "$2" ]; then
+        echo "; this shell's $1, $2, isn't the loop's LaunchAgent's, $sd_a (mac/runner.sh with it writes it there)"
+    fi
+}
 
-# slot_rows ROW HOLDER: the slot's rows, by ROW (row or subrow): the PID holding it (HOLDER), its clone, its runners on GitHub, what
-# it did last, and when its runner was last online
+# slot_rows ROW HOLDER: the slot's rows, by ROW (row or subrow): the PID holding it (HOLDER), its
+# clone, its runners on GitHub, what it did last, and when its runner was last online
 slot_rows() {
     sr_row=$1 sr_held=$2
     if [ -n "$sr_held" ]; then "$sr_row" "held by" "PID $sr_held"; fi
@@ -4069,7 +4082,7 @@ slot_rows() {
         if vm_running "$sr_c"; then
             "$sr_row" clone "$sr_c, at $(vm_ip "$sr_c" || echo "no IP yet")"
         else
-            "$sr_row" clone "$sr_c, not running"
+            "$sr_row" clone "$sr_c, not running (the slot's log, $LOOP_LOG)" warn
         fi
     else
         "$sr_row" clone "none"
@@ -4080,10 +4093,10 @@ slot_rows() {
                 "online true") "$sr_row" "runner $sr_id" "online, busy" ;;
                 "online false") "$sr_row" "runner $sr_id" "online, idle" ;;
                 gone) "$sr_row" "runner $sr_id" "gone from GitHub" ;;
-                *) "$sr_row" "runner $sr_id" "${sr_s% *}" ;;
+                *) "$sr_row" "runner $sr_id" "${sr_s% *} (the slot's log, $LOOP_LOG)" warn ;;
             esac
         else
-            "$sr_row" "runner $sr_id" "GitHub didn't answer" warn
+            "$sr_row" "runner $sr_id" "GitHub didn't answer for it" warn
         fi
     done
     if [ -f "$PHASE" ]; then
@@ -4100,10 +4113,12 @@ status() {
     st_style
     heading "build-mojo on this Mac"
     if [ "$BACKEND" = fusion ]; then
-        if [ -x "$VMRUN" ]; then row Mac "Intel, VMware Fusion $(fusion_version) ($FUSION_APP)"
+        if [ -x "$VMRUN" ]; then row Mac "Intel, VMware Fusion $(fusion_version)"
         else row Mac "Intel; VMware Fusion isn't at $FUSION_APP: it's yours to install (BUILD_MOJO_FUSION_APP names another place)" bad; fi
+    elif [ -x "$TART" ]; then
+        row Mac "$CHIP, Tart $TART_VERSION"
     else
-        row Mac "$CHIP, Tart $TART_VERSION ($TART)"
+        row Mac "$CHIP; Tart $TART_VERSION isn't at $TART: mac/runner.sh installs it" bad
     fi
     if [ "$(group_kind)" = default ]; then
         row organization "$ORG, its Default runner group: GitHub allowed no group of the script's own, so every repository in $ORG can target the runners' labels, and the guard in the VM is the only barrier" warn
@@ -4111,12 +4126,15 @@ status() {
         row organization "$ORG, runner group $GROUP_NAME"
     fi
     if [ -s "$MAC_ID_FILE" ]; then row "runners' name" "$(cat "$MAC_ID_FILE")-<clone>"
-    else row "runners' name" "none yet: setting it up names them for this Mac, $MAC_NAME, and an ID of its own"; fi
+    else row "runners' name" "none yet: setting it up names them for this Mac, $MAC_NAME, and an ID of its own" warn; fi
     if [ -d "$SET_UP" ]; then
         r=$(mac_repos "$SET_UP")
-        if [ -n "$r" ]; then row projects "$(printf '%s' "$r" | sed 's/ /, /g')"
+        if [ -n "$r" ]; then row projects "$(printf '%s' "$r" | sed 's|[^ ]*/||g; s/ /, /g')"
         else row projects "none of the golden VM's lists this Mac, $MAC_NAME: mac/runner.sh sets it up with the projects files" bad; fi
-        row labels "$(runner_labels | sed 's/ /, /g')"
+        # the projects' labels alone when all of them don't fit on a line (config.sh's own are always there)
+        l=$(runner_labels | sed 's/ /, /g')
+        if [ "${#l}" -gt 80 ]; then l="$(mac_labels "$SET_UP" | tr '\n' ' ' | sed 's/ $//; s/ /, /g'), with $(printf '%s' "$BASE_LABELS" | sed 's/ /, /g')"; fi
+        row labels "$l"
     else
         row projects "the golden VM has no projects files yet: mac/runner.sh sets it up with them" bad
     fi
@@ -4161,25 +4179,21 @@ status() {
         else row Fusion "$VNET, $NET_SUBNET/24, build-mojo's own: NOT as setting it up wrote it: $WHY" bad; fi
         for st_x in $(net_strays); do row networking "$(net_stray_said "$st_x")" warn; done
         if isolated; then
-            row pf "isolated: anchor $PF_ANCHOR $([ "$PF_IF" = none ] && echo "(no interface until a VM runs)" || echo "on $PF_IF") for $VNET, $PF_NET, NAT on $PF_EXT, loaded $(($(now) - PF_AT)) s ago"
+            row pf "isolated, NAT on $PF_EXT, loaded $(($(now) - PF_AT)) s ago"
         else
-            row pf "NOT isolated: $(not_isolated)" bad
+            row pf "NOT isolated: $(not_isolated) (the LaunchDaemon's log, $PF_LOG; sudo pfctl -a $PF_ANCHOR -s rules shows the anchor's rules)" bad
         fi
-        if pf_installed; then row LaunchDaemon "$PF_LABEL, installed ($PF_PROGRAM; its log, $PF_LOG)"
-        else row LaunchDaemon "$PF_LABEL: not installed as this script installs it (mac/runner.sh installs it)" bad; fi
-    elif isolated; then row Softnet "$SOFTNET_VERSION, $SOFTNET"
+        if pf_installed; then row LaunchDaemon "installed"
+        else row LaunchDaemon "$PF_LABEL isn't installed as this script installs it ($PF_PLIST, $PF_PROGRAM, root's): mac/runner.sh installs it (its log, $PF_LOG)" bad; fi
+    elif isolated; then row Softnet "$SOFTNET_VERSION, installed"
     else row Softnet "$(not_isolated)" bad; fi
 
     heading loop
-    case $COUNT_FROM in
-        default) from="the default; BUILD_MOJO_RUNNER_COUNT 1 or 2" ;;
-        BUILD_MOJO_RUNNER_COUNT) from="BUILD_MOJO_RUNNER_COUNT, this shell's$(c=$(agent_env BUILD_MOJO_RUNNER_COUNT); [ -z "$c" ] || [ "$c" = "$RUNNER_COUNT" ] || echo "; the loop's LaunchAgent has $c"); 1 or 2" ;;
-        *) from="BUILD_MOJO_RUNNER_COUNT, as the loop's LaunchAgent has it; 1 or 2" ;;
-    esac
-    at_once="$RUNNER_COUNT clone$([ "$RUNNER_COUNT" = 1 ] || echo s) at once ($from)"
-    if loop_running; then row loop "running, $at_once"
-    elif loop_loaded; then row loop "loaded, not running (launchctl print gui/$(id -u)/$AGENT), $at_once" bad
-    else row loop "not loaded ($AGENT: mac/runner.sh starts it), $at_once" bad; fi
+    at_once="$RUNNER_COUNT clone$([ "$RUNNER_COUNT" = 1 ] || echo s) at once"
+    cd_said=$(st_differs BUILD_MOJO_RUNNER_COUNT "$RUNNER_COUNT")
+    if loop_running; then row loop "running, $at_once$cd_said" "$([ -z "$cd_said" ] || echo warn)"
+    elif loop_loaded; then row loop "loaded, not running, $at_once (launchctl print gui/$(id -u)/$AGENT; its log, $STATE/loop.log)$cd_said" bad
+    else row loop "not loaded, $at_once ($AGENT: mac/runner.sh starts it)$cd_said" bad; fi
     # each slot of the loop's, and one a --probe has: with one, slot 1's rows in the loop's own
     n=0 k=1 why=
     while [ "$k" -le "$RUNNER_COUNT" ]; do
@@ -4203,19 +4217,16 @@ status() {
         slot_rows row "$h"
     fi
     # the diagnostics bundles (step 7, f): the newest, and how many are kept
-    case $KEEP_FROM in
-        default) from= ;;
-        BUILD_MOJO_DIAG_KEEP) from=" (BUILD_MOJO_DIAG_KEEP, this shell's$(c=$(agent_env BUILD_MOJO_DIAG_KEEP); [ -z "$c" ] || [ "$c" = "$DIAG_KEEP" ] || echo "; the loop's LaunchAgent has $c"))" ;;
-        *) from=" (BUILD_MOJO_DIAG_KEEP, as the loop's LaunchAgent has it)" ;;
-    esac
+    kd_said=$(st_differs BUILD_MOJO_DIAG_KEEP "$DIAG_KEEP")
     # shellcheck disable=SC2010 # by their times, the newest first (the clones' names have no newline)
     b=$(ls -t "$DIAG" 2>/dev/null | grep '\.tgz$' | head -n 1) || b=
     if [ "$DIAG_KEEP" = 0 ]; then
-        row bundles "none made: BUILD_MOJO_DIAG_KEEP is 0$(printf '%s' "$from" | sed 's/(BUILD_MOJO_DIAG_KEEP, /(/')"
+        row bundles "none made (BUILD_MOJO_DIAG_KEEP is 0)$kd_said" "$([ -z "$kd_said" ] || echo warn)"
     elif [ -n "$b" ]; then
-        row bundles "the newest $DIAG/$b, made $(st_mtime "$DIAG/$b"); the newest $DIAG_KEEP kept$from"
+        # (its path, which names it, so the row fits on a line)
+        row bundles "$DIAG/$b, $(st_mtime "$DIAG/$b" short); $DIAG_KEEP kept$kd_said" "$([ -z "$kd_said" ] || echo warn)"
     else
-        row bundles "none yet; the newest $DIAG_KEEP kept$from, in $DIAG"
+        row bundles "none yet; the newest $DIAG_KEEP kept, in $DIAG$kd_said" "$([ -z "$kd_said" ] || echo warn)"
     fi
     if [ -z "$one" ]; then
         k=1

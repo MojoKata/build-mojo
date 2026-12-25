@@ -349,36 +349,38 @@ def read(path):
         return f.read()
 
 
-MARKS = ("!", "\u2716", "\u26a0")
+# Each row's mark: fine, a warning, a problem; in a UTF-8 locale, and not
+MARKS = ("\u2713", "!", "\u2717", "+", "x")
+OK = ("\u2713", "+")
 
 
 def table(text):
     """--status's rows, each (section, slot, field, mark, value): its section's heading, its slot's
-    block's ("slot 2", or None), its field, its marker ("" for none), and its value with its wrapped
-    lines joined; its colours dropped."""
+    block's ("slot 2", or None), its field, its mark, and its value with its wrapped lines joined;
+    its colours dropped."""
     rows, section, slot = [], None, None
     for line in re.sub(r"\x1b\[[0-9;]*m", "", text).splitlines():
         if not line.strip():
             continue
         if not line.startswith(" "):
             section, slot = line, None
-        elif line.startswith(" " * 17):
+        elif line.startswith(" " * 19):
             s, f, m, v = rows[-1]
             rows[-1] = (s, f, m, v + " " + line.strip())
         elif re.match(r"^  slot \d", line):
             slot = line.strip()
         else:
-            field = line[2:16].strip() if line[2] != " " else line[4:16].strip()
-            value = line[17:]
-            mark = next((m for m in MARKS if value.startswith(m + " ")), "")
-            rows.append(((section, slot if line[2] == " " else None), field, mark, value[len(mark) + 1:] if mark else value))
+            sub = line[2] == " "
+            field = line[4:16].strip() if sub else line[2:16].strip()
+            assert line[16] == " " and line[18] == " " and line[17] in MARKS, line
+            rows.append(((section, slot if sub else None), field, line[17], line[19:]))
     return [(s[0], s[1], f, m, v) for (s, f, m, v) in rows]
 
 
 def flat(text):
-    """--status's rows as lines, "FIELD: VALUE" (a slot's "slot K: FIELD: VALUE"), a marker before a
-    value that has one, each line between newlines."""
-    return "\n" + "".join(f"{slot + ': ' if slot else ''}{field}: {mark + ' ' if mark else ''}{value}\n"
+    """--status's rows as lines, "FIELD: VALUE" (a slot's "slot K: FIELD: VALUE"), a warning's or a
+    problem's mark before its value, each line between newlines."""
+    return "\n" + "".join(f"{slot + ': ' if slot else ''}{field}: {'' if mark in OK else mark + ' '}{value}\n"
                            for (_, slot, field, mark, value) in table(text))
 
 
@@ -597,14 +599,14 @@ class MacRunner(unittest.TestCase):
 
     def test_apple_silicon_is_tarts_and_intel_fusions(self):
         arm = self.status_flat("arm")
-        self.assertIn("\nMac: Apple silicon, Tart 2.43.0 (", arm)
+        self.assertIn("\nMac: Apple silicon, Tart 2.43.0\n", arm)
         self.assertIn("\norganization: MojoKata, runner group build-mojo\n", arm)
-        self.assertIn("\nrunners' name: none yet: setting it up names them for this Mac, apple-silicon,", arm)
-        self.assertIn("\nSoftnet: ! ", arm)
+        self.assertIn("\nrunners' name: ! none yet: setting it up names them for this Mac, apple-silicon,", arm)
+        self.assertIn("\nSoftnet: x ", arm)
         self.assertEqual(self.calls("vmrun"), [])
         intel = self.status_flat()
-        self.assertIn("\nMac: Intel, VMware Fusion 25H2 (", intel)
-        self.assertIn("\npf: ! NOT isolated", intel)
+        self.assertIn("\nMac: Intel, VMware Fusion 25H2\n", intel)
+        self.assertIn("\npf: x NOT isolated", intel)
         self.assertIn("for this Mac, intel,", intel)
 
     def test_rosetta_is_still_apple_silicon(self):
@@ -774,8 +776,7 @@ class MacRunner(unittest.TestCase):
         self.assertIn("block drop in quick on en1 inet from 172.22.0.0/24 to any\n", rules)
         self.assertIn("block return in quick on ! lo0 inet from 172.22.0.0/24 to { 172.22.0.1, 17.5.7.8 }\n", rules)
         self.assertNotIn("bridge100", rules)
-        self.assertIn("\npf: isolated: anchor com.apple/build-mojo on bridge102 for vmnet77, 172.22.0.0/24, NAT on en1, "
-                      "loaded ", self.status_flat(STUB_ROUTE_IF="en1"))
+        self.assertIn("\npf: isolated, NAT on en1, loaded ", self.status_flat(STUB_ROUTE_IF="en1"))
         # the default route back on en0, which the daemon hasn't caught up with yet
         self.assertIn("NAT is on en1, and the Mac's default route is on en0 now", self.network())
         # no interface with the gateway, as when no VM runs: the rules that need none
@@ -785,7 +786,7 @@ class MacRunner(unittest.TestCase):
         self.assertIn(", on none; its NAT on en0\n", rules)
         self.assertNotIn(" on bridge", rules)
         self.assertIn("pass in quick on ! lo0 inet from 172.22.0.0/24 to any keep state\n", rules)
-        self.assertIn("(no interface until a VM runs) for vmnet77, 172.22.0.0/24", self.network())
+        self.assertTrue(self.network().startswith("pf: isolated, NAT on en0, loaded "), self.network())
         # its subnet changed in Fusion's networking file: the daemon refuses it, not follows it
         self.write(self.networking, read(self.networking).replace("172.22.0.0", "172.22.9.0"))
         self.assertEqual(self.daemon().returncode, 1)
@@ -806,7 +807,7 @@ class MacRunner(unittest.TestCase):
             self.assertEqual(self.daemon().returncode, 0)
             self.assertIn("-a com.apple/build-mojo -f -", self.calls("pfctl"), gone)
             self.assertEqual("-E" in self.calls("pfctl"), "pf-enabled" in gone, gone)
-            self.assertIn("pf: isolated: ", self.network())
+            self.assertIn("pf: isolated, ", self.network())
         # no networking file: the daemon and the status say so, and the clones aren't isolated
         os.remove(self.networking)
         self.assertEqual(self.daemon().returncode, 1)
@@ -856,12 +857,11 @@ class MacRunner(unittest.TestCase):
         self.assertEqual(self.forwarding(), "0")
         self.assertEqual(self.daemon().returncode, 0)
         self.assertEqual(self.forwarding(), "1")
-        self.assertIn("pf: isolated: ", self.network())
+        self.assertIn("pf: isolated, ", self.network())
 
     def test_isolated_only_on_a_fresh_status_for_the_network_now(self):
         self.pf_installed()
-        self.assertIn("pf: isolated: anchor com.apple/build-mojo on bridge100 for vmnet77, 172.22.0.0/24, NAT on en0, "
-                      "loaded ", self.network())
+        self.assertTrue(self.network().startswith("pf: isolated, NAT on en0, loaded "), self.network())
         original = read(self.pf_status)
         for key, value, why in (
             # (" seconds old" with any age at 200 or more: a slow runner adds a second or two)
@@ -881,7 +881,7 @@ class MacRunner(unittest.TestCase):
             self.assertIn("NOT isolated", line, key)
             self.assertIn(why, line, key)
             self.write(self.pf_status, original)
-        self.assertIn("pf: isolated: ", self.network())
+        self.assertIn("pf: isolated, ", self.network())
         # the network changed since the LaunchDaemon's last run: its bridge another
         self.write(os.path.join(self.stub_dir, "ifconfig"), IFCONFIG.replace("bridge100", "bridge102"))
         self.assertIn("rules are on bridge100, and Fusion's vmnet77 is on bridge102 now", self.network())
@@ -892,7 +892,7 @@ class MacRunner(unittest.TestCase):
         self.assertIn("isn't installed as this script installs it", self.network())
         self.write(self.pf_program, program)
         out = self.status_flat(STUB_UID="501")
-        self.assertIn("\npf: ! NOT isolated", out)
+        self.assertIn("\npf: x NOT isolated", out)
         self.assertIn("isn't installed as this script installs it", out)
         # in a folder others can change, as /usr/local is yours with Homebrew
         os.chmod(os.path.join(self.root, "Library/Application Support"), 0o775)
@@ -905,7 +905,7 @@ class MacRunner(unittest.TestCase):
         # its adapter changed by hand, onto Fusion's NAT: neither --probe nor setting it up moves it,
         # and each stops before it changes anything
         self.golden_ready(connection="nat", vnet=None)
-        self.assertIn("\ngolden VM: ! build-mojo-mac: not on build-mojo's network in Fusion, vmnet77, as the script makes it",
+        self.assertIn("\ngolden VM: x build-mojo-mac: not on build-mojo's network in Fusion, vmnet77, as the script makes it",
                       self.status_flat())
         for args in (("--probe",), ()):
             self.forget()
@@ -992,7 +992,7 @@ class MacRunner(unittest.TestCase):
         self.assertFalse(os.path.exists(self.net_record))
         self.assertFalse(os.path.exists(os.path.dirname(self.dhcpd)))
         self.assertFalse(os.path.exists(self.pf_plist))
-        self.assertIn("\nFusion: ! build-mojo's network: none yet (mac/runner.sh makes it)\n", self.status_flat())
+        self.assertIn("\nFusion: x build-mojo's network: none yet (mac/runner.sh makes it)\n", self.status_flat())
 
     def cleanup(self, n, lines):
         """What the script says of vmnet N's LINES left in Fusion's networking file, a cleanup by hand."""
@@ -1396,7 +1396,7 @@ class MacRunner(unittest.TestCase):
                       "-f labels[]=other-mac-intel ", jit[0] + " ")
         self.assertNotIn("third-mac", jit[0])
         status = self.status_flat()
-        self.assertIn("\nprojects: MojoKata/HudKata, MojoKata/Other\n"
+        self.assertIn("\nprojects: HudKata, Other\n"
                       "labels: self-hosted, macOS, X64, hudkata-mac-intel, other-mac-intel\n", status)
         self.assertIn("\nprojects files: ! projects/ differs from the golden VM's (other.json): mac/runner.sh sets it up again",
                       status)
@@ -2102,7 +2102,7 @@ class MacRunner(unittest.TestCase):
                          ["self-hosted", "macOS", "X64", "hudkata-mac-intel"])
         out = self.run_script("intel", "--status", STUB_JIT="1")
         status = flat(out.stdout)
-        self.assertIn(", 1 clone at once (the default; BUILD_MOJO_RUNNER_COUNT 1 or 2)\n", status)
+        self.assertIn("\nloop: x not loaded, 1 clone at once (", status)
         self.assertIn("\nhealthy: 1 of 1 runners\n", status)
         # (held by its slot's process, as the stand-in launchctl runs no loop)
         self.assertIn(f"\nclone: {clone}, at 172.22.0.128\nrunner 101: online, idle\nlast: ", status)
@@ -2146,7 +2146,7 @@ class MacRunner(unittest.TestCase):
         self.assertEqual(sorted(started), sorted([self.state_vmx(one), self.state_vmx(two)]))
         out = self.run_script("intel", "--status", STUB_JIT="1", BUILD_MOJO_RUNNER_COUNT="2")
         status = flat(out.stdout)
-        self.assertIn(", 2 clones at once (BUILD_MOJO_RUNNER_COUNT, this shell's; 1 or 2)\n", status)
+        self.assertIn("\nloop: x not loaded, 2 clones at once (", status)
         self.assertIn(f"\nslot 1: clone: {one}, at 172.22.0.128\n", status)
         self.assertIn(f"\nslot 2: clone: {two}, at 172.22.0.128\n", status)
         self.assertIn("\nslot 2: runner 102: online, idle\n", status)
@@ -2192,8 +2192,10 @@ class MacRunner(unittest.TestCase):
         self.assertIn("the loop clones it for 2 jobs at once", out.stderr)
         for p in plists:
             self.assertIn("<key>BUILD_MOJO_RUNNER_COUNT</key><string>2</string>", read(p), p)
-        self.assertIn("2 clones at once (BUILD_MOJO_RUNNER_COUNT, as the loop's LaunchAgent has it; 1 or 2)",
-                      self.status_flat())
+        self.assertIn("\nloop: running, 2 clones at once\n", self.status_flat())
+        self.assertIn("\nloop: ! running, 1 clone at once; this shell's BUILD_MOJO_RUNNER_COUNT, 1, isn't the loop's "
+                      "LaunchAgent's, 2 (mac/runner.sh with it writes it there)\n",
+                      self.status_flat(BUILD_MOJO_RUNNER_COUNT="1"))
         # run again without it, it stays; with 1, it's one again, and no warning
         out = self.run_script("intel", STUB_MEMSIZE=str(32 << 30))
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
@@ -2203,8 +2205,7 @@ class MacRunner(unittest.TestCase):
         self.assertNotIn("warning", out.stderr)
         for p in plists:
             self.assertIn("<key>BUILD_MOJO_RUNNER_COUNT</key><string>1</string>", read(p), p)
-        self.assertIn("1 clone at once (BUILD_MOJO_RUNNER_COUNT, as the loop's LaunchAgent has it",
-                      self.status_flat())
+        self.assertIn(", 1 clone at once\n", self.status_flat())
         # with enough memory and cores, two warn of nothing
         out = self.run_script("intel", BUILD_MOJO_RUNNER_COUNT="2")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
@@ -2332,15 +2333,15 @@ class MacRunner(unittest.TestCase):
         wrapped = 0
         for l in lines:
             self.assertLess(len(l), 100, l)
-            if l.startswith(" " * 17):
+            if l.startswith(" " * 19):
                 wrapped += 1
             elif l.startswith("  "):
-                # a field, 14 wide, then its value from column 17
-                self.assertRegex(l, r"^  \S.{13} \S", l)
+                # a field, 14 wide, its mark, then its value from column 19
+                self.assertRegex(l, r"^  \S.{13} [+!x] \S", l)
         self.assertGreater(wrapped, 3)
-        # a problem's continuation lines indented past its marker, to its text
+        # a continuation line indented past the mark, to its row's text
         pf = next(i for i, l in enumerate(lines) if l.startswith("  pf "))
-        self.assertTrue(lines[pf][17:].startswith("! NOT isolated: "), lines[pf])
+        self.assertTrue(lines[pf][17:].startswith("x NOT isolated: "), lines[pf])
         self.assertTrue(lines[pf + 1].startswith(" " * 19) and lines[pf + 1][19] != " ", lines[pf + 1])
         # at spaces: the value, its lines joined, is the message whole
         self.assertIn("\norganization: ! MojoKata, its Default runner group: GitHub allowed no group of the script's "
@@ -2350,23 +2351,27 @@ class MacRunner(unittest.TestCase):
         self.assertNotIn(self.home, out.stdout)
         self.assertIn("~/.build-mojo/mac/diag", out.stdout)
 
-    def test_status_marks_problems_by_the_locale_and_colours_only_a_terminal(self):
+    def test_status_marks_every_row_by_the_locale_and_colours_only_a_terminal(self):
         self.golden_ready()
-        for env, bad, warn in (({}, "!", "!"), ({"LANG": "en_US.UTF-8"}, "\u2716", "\u26a0"),
-                               ({"LC_CTYPE": "en_US.utf8", "LANG": "C"}, "\u2716", "\u26a0"),
-                               ({"LC_ALL": "C", "LANG": "en_US.UTF-8"}, "!", "!")):
-            rows = table(self.run_script("intel", "--status", **env).stdout)
-            marks = {f: m for (_, _, f, m, _) in rows}
-            self.assertEqual(marks["pf"], bad, env)
-            self.assertEqual(marks["job needs"], warn, env)
-            self.assertEqual(marks["Fusion"], "", env)
+        utf8 = ("\u2713", "!", "\u2717")
+        for env, marks in (({}, ("+", "!", "x")), ({"LANG": "en_US.UTF-8"}, utf8),
+                           ({"LC_CTYPE": "en_US.utf8", "LANG": "C"}, utf8),
+                           ({"LC_ALL": "C", "LANG": "en_US.UTF-8"}, ("+", "!", "x"))):
+            out = self.run_script("intel", "--status", **env).stdout
+            rows = table(out)
+            got = {f: m for (_, _, f, m, _) in rows}
+            self.assertEqual((got["Fusion"], got["job needs"], got["pf"]), marks, env)
+            # every row has one, in its column, and the headings none
+            self.assertEqual(len(rows), len([l for l in out.splitlines() if l.startswith("  ") and l[2] != " "
+                                             and not l.startswith(" " * 19)]))
+            self.assertIn("\nnetwork\n", out)
         # piped: plain; on a terminal: problems red, warnings yellow, headings bold; NO_COLOR: plain
         self.assertNotIn("\x1b[", self.run_script("intel", "--status").stdout)
         tty = self.tty_status()
         self.assertIn("\x1b[1mbuild-mojo on this Mac\x1b[0m\n", tty)
-        self.assertRegex(tty, r"\n  pf             \x1b\[31m! NOT isolated: [^\n]*\x1b\[0m\n")
-        self.assertRegex(tty, r"\n  job needs      \x1b\[33m! [^\n]*\x1b\[0m\n")
-        self.assertIn("\n  Fusion         vmnet77, 172.22.0.0/24, build-mojo's own\n", tty)
+        self.assertRegex(tty, r"\n  pf             \x1b\[31mx\x1b\[0m \x1b\[31mNOT isolated: [^\n]*\x1b\[0m\n")
+        self.assertRegex(tty, r"\n  job needs      \x1b\[33m!\x1b\[0m \x1b\[33mthe golden VM [^\n]*\x1b\[0m\n")
+        self.assertIn("\n  Fusion         \x1b[32m+\x1b[0m vmnet77, 172.22.0.0/24, build-mojo's own\n", tty)
         self.assertEqual(flat(tty), flat(self.run_script("intel", "--status").stdout))
         self.assertNotIn("\x1b[", self.tty_status(NO_COLOR="1"))
 
@@ -2375,7 +2380,7 @@ class MacRunner(unittest.TestCase):
         with open(os.path.join(self.stub_dir, "running"), "a") as f:
             f.write(self.golden + "\n")
         by_hand = "build-mojo-mac: running; no clone starts until it's shut down (from inside it)"
-        self.assertIn(f"\ngolden VM: ! {by_hand}\n", self.status_flat())
+        self.assertIn(f"\ngolden VM: x {by_hand}\n", self.status_flat())
         # held by a setup run, every slot its: not a problem
         setup = self.live_pid()
         for k in (1, 2):
@@ -2406,19 +2411,21 @@ class MacRunner(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         loop = out.stdout[out.stdout.index("\nloop\n"):]
         self.assertIn("\n  healthy        ! 1 of 2 runners\n", loop)
-        self.assertIn("\n  bundles        none yet;", loop)
+        self.assertIn("\n  bundles        + none yet;", loop)
         self.assertLess(loop.index("  bundles"), loop.index("\n  slot 1\n"))
-        self.assertIn(f"\n  slot 1\n    clone        {VM}-job-20261224-010101-1, not running\n"
-                      "    last         2026-12-20 09:47:10  runner 101, running a job\n"
-                      "    last online  ", loop)
-        self.assertIn(f"\n  slot 2\n    health       ! it has no clone (~/.build-mojo/mac/loop-2.log)\n"
-                      "    clone        none\n", loop)
+        self.assertIn(f"\n  slot 1\n    clone        ! {VM}-job-20261224-010101-1, not running (the slot's log,\n"
+                      "                   ~/.build-mojo/mac/loop-1.log)\n"
+                      "    last         + 2026-12-20 09:47:10  runner 101, running a job\n"
+                      "    last online  + ", loop)
+        self.assertIn("\n  slot 2\n    health       ! it has no clone (~/.build-mojo/mac/loop-2.log)\n"
+                      "    clone        + none\n", loop)
         # with one, a --probe's slot gets its block too
         self.hold(2, two.pid)
         self.write(os.path.join(self.state, "clone-2"), f"{VM}-job-20261224-020202-2\n")
         rows = table(self.run_script("intel", "--status").stdout)
-        self.assertIn(("loop", "slot 2, not the loop's (a --probe's)", "held by", "", f"PID {two.pid}"), rows)
-        self.assertIn(("loop", "slot 1", "clone", "", f"{VM}-job-20261224-010101-1, not running"), rows)
+        self.assertIn(("loop", "slot 2, not the loop's (a --probe's)", "held by", "+", f"PID {two.pid}"), rows)
+        self.assertIn(("loop", "slot 1", "clone", "!", f"{VM}-job-20261224-010101-1, not running (the slot's log, "
+                       "~/.build-mojo/mac/loop-1.log)"), rows)
 
     def test_stop_takes_down_every_slot(self):
         self.golden_ready()
@@ -2715,13 +2722,11 @@ class MacRunner(unittest.TestCase):
         self.assertIn("\nbundles: none yet; the newest 10 kept, in ~/.build-mojo/mac/diag\n", self.status_flat())
         old = self.old_bundles(3)
         newest = os.path.join(self.diag(), old[-1])
-        made = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(os.stat(newest).st_mtime))
+        made = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.stat(newest).st_mtime))
         if made.startswith(time.strftime("%Y-%m-%d ")):
             made = made.split(" ")[1]
-        self.assertIn(f"\nbundles: the newest ~/.build-mojo/mac/diag/{old[-1]}, made {made}; the newest 10 kept\n",
-                      self.status_flat())
-        self.assertIn("\nbundles: none made: BUILD_MOJO_DIAG_KEEP is 0 (this shell's)\n",
-                      self.status_flat(BUILD_MOJO_DIAG_KEEP="0"))
+        self.assertIn(f"\nbundles: ~/.build-mojo/mac/diag/{old[-1]}, {made}; 10 kept\n", self.status_flat())
+        self.assertIn("\nbundles: none made (BUILD_MOJO_DIAG_KEEP is 0)\n", self.status_flat(BUILD_MOJO_DIAG_KEEP="0"))
 
     def test_setting_it_up_writes_keep_into_the_launchagent_where_it_sticks(self):
         self.pf_installed()
@@ -2735,9 +2740,10 @@ class MacRunner(unittest.TestCase):
         out = self.run_script("intel")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertIn("<key>BUILD_MOJO_DIAG_KEEP</key><string>3</string>", read(plist))
-        self.assertIn("the newest 3 kept (BUILD_MOJO_DIAG_KEEP, as the loop's LaunchAgent has it), in ",
-                      self.status_flat())
-        self.assertIn("the newest 5 kept (BUILD_MOJO_DIAG_KEEP, this shell's; the loop's LaunchAgent has 3), in ",
+        self.assertIn("\nbundles: none yet; the newest 3 kept, in ~/.build-mojo/mac/diag\n", self.status_flat())
+        # this shell's not the loop's: a warning, and how the loop gets it
+        self.assertIn("\nbundles: ! none yet; the newest 5 kept, in ~/.build-mojo/mac/diag; this shell's "
+                      "BUILD_MOJO_DIAG_KEEP, 5, isn't the loop's LaunchAgent's, 3 (mac/runner.sh with it writes it there)\n",
                       self.status_flat(BUILD_MOJO_DIAG_KEEP="5"))
         out = self.run_script("intel", BUILD_MOJO_DIAG_KEEP="0")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)

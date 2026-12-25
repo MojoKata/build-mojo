@@ -110,45 +110,46 @@ laptop asleep, the loop stopped, `--stop`) they wait for it, and GitHub fails th
 Nothing on the Mac changes that: to send a project's jobs to GitHub's runners instead, take the Mac
 out of the project's `macs` by a commit to build-mojo (its README, "The projects"), which the next
 run reads. launchd starts the loop again whenever it stops (its LaunchAgent's `KeepAlive`), and
-nothing else does. `--status` says how many of the loop's runners are healthy now (`healthy  1 of 1
+nothing else does. `--status` says how many of the loop's runners are healthy now (`healthy  ✓ 1 of 1
 runners`), and of one that isn't, why: the loop or its slot not running, no clone, or its runner not
 online on GitHub in the last 10 minutes (more than a clone's start takes). It names the newest
 diagnostics bundle (above), and when it was made.
 
-**`--status` is a table**: a section each for this Mac, the network and the loop, a row for each
-fact, its field on the left and its value from the 18th column, a long value wrapped onto lines of
-its own under it so no line reaches 100 columns, `~` for your home folder, and times as the time of
-day (with the date when it isn't today). A problem's value starts with `✖`, a warning's with `⚠`
-(both `!` when the locale isn't UTF-8), and on a terminal problems are red, warnings yellow and the
-headings bold (not with `NO_COLOR` set, nor when its output is piped or saved). With two clones at
-once, the loop's section ends with a block for each slot, as it does for a `--probe`'s. On an Intel
-Mac, say:
+**`--status` is a table**: a section each for this Mac, the network and the loop, and a row for
+each fact: its field, a mark, and its value. A row that's fine is brief, one line; a warning's or
+a problem's says what's needed to fix it (a log's path, the command, a setting of this shell's
+that the loop's LaunchAgent doesn't have), wrapped onto lines of its own under its text so no line
+reaches 100 columns. The marks are each one column wide in any terminal, and none is an emoji
+(`⚠` and `✖` are, and some terminals draw them two columns wide): `✓` fine, `!` a warning, `✗` a
+problem, or `+`, `!` and `x` where the locale isn't UTF-8. On a terminal (not with `NO_COLOR` set,
+nor when its output is piped or saved) the check is green, a warning yellow, a problem red, and the
+headings bold. `~` is your home folder, and times are the time of day (with the date when it isn't
+today). With two clones at once, the loop's section ends with a block for each slot, as it does
+for a `--probe`'s. On an Intel Mac, say:
 
 ```
 build-mojo on this Mac
-  Mac            Intel, VMware Fusion 13.6.2 (/Applications/VMware Fusion.app)
-  organization   MojoKata, runner group build-mojo
-  runners' name  intel-7ed125c5-<clone>
-  projects       MojoKata/HudKata
-  labels         self-hosted, macOS, X64, hudkata-mac-intel
-  golden VM      build-mojo-mac: ready, shut down
-  job needs      hudkata: rust-toolchain.toml, cargo-llvm-cov 0.9.4
+  Mac            ✓ Intel, VMware Fusion 13.6.2
+  organization   ✓ MojoKata, runner group build-mojo
+  runners' name  ✓ intel-7ed125c5-<clone>
+  projects       ✓ HudKata
+  labels         ✓ self-hosted, macOS, X64, hudkata-mac-intel
+  golden VM      ✓ build-mojo-mac: ready, shut down
+  job needs      ✓ hudkata: rust-toolchain.toml, cargo-llvm-cov 0.9.4
 
 network
-  Fusion         vmnet77, 172.22.0.0/24, build-mojo's own
-  pf             isolated: anchor com.apple/build-mojo on bridge100 for vmnet77, 172.22.0.0/24, NAT
-                 on en0, loaded 23 s ago
-  LaunchDaemon   com.mojokata.build-mojo.mac.pf, installed (/Library/Application
-                 Support/build-mojo/pf.sh; its log, /var/log/build-mojo-pf.log)
+  Fusion         ✓ vmnet77, 172.22.0.0/24, build-mojo's own
+  pf             ✓ isolated, NAT on en0, loaded 23 s ago
+  LaunchDaemon   ✓ installed
 
 loop
-  loop           running, 1 clone at once (the default; BUILD_MOJO_RUNNER_COUNT 1 or 2)
-  healthy        1 of 1 runners
-  clone          build-mojo-mac-job-20261225-094652-1, at 172.22.0.130
-  runner 1120    online, busy
-  last           09:47:10  runner 1120 running a job
-  last online    09:47:30
-  bundles        none yet; the newest 10 kept, in ~/.build-mojo/mac/diag
+  loop           ✓ running, 1 clone at once
+  healthy        ✓ 1 of 1 runners
+  clone          ✓ build-mojo-mac-job-20261225-094652-1, at 172.22.0.130
+  runner 1120    ✓ online, busy
+  last           ✓ 09:47:10  runner 1120 running a job
+  last online    ✓ 09:47:30
+  bundles        ✓ none yet; the newest 10 kept, in ~/.build-mojo/mac/diag
 ```
 
 The golden VM running when no setup run has it (started by hand, say, or left so by one that
