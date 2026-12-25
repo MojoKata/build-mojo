@@ -9,8 +9,10 @@ the Mac, the guard and the projects files given to the golden VM, and no reposit
 written), the job needs (each project's .build-mojo/project.json, read for the projects that list
 the Mac, checked strictly, given to the golden VM by rustup and, as a build user without sudo, cargo
 only when they change, the crates' binaries copied out unless one shadows a command, on the jobs'
-PATH from the runner's .env, and said by --status and --probe), and the loop's slots (BUILD_MOJO_RUNNER_COUNT: one or
-two clones at once, each its own, and --probe's beside them), against stand-ins for macOS's, gh's
+PATH from the runner's .env, and said by --status and --probe), the loop's slots (BUILD_MOJO_RUNNER_COUNT: one or
+two clones at once, each its own, and --probe's beside them), and the diagnostics bundles (one for
+each clone whose runner ran a job, its steps in the VM each within its limit, the Mac's side kept
+without them, the newest BUILD_MOJO_DIAG_KEEP kept, --status and --remove), against stand-ins for macOS's, gh's
 (fake_gh.py, GitHub's API as a state file), ssh's, pf's and Fusion's commands that log how they're
 called. $TEST_SH names the shell that `sh` is for the script (bash or dash; the system's sh when not
 set). What the commands do on a Mac is for the owner's Mac to show (`--probe`)."""
@@ -22,6 +24,7 @@ import re
 import shutil
 import signal
 import subprocess
+import tarfile
 import tempfile
 import time
 import unittest
@@ -206,14 +209,22 @@ STUBS = {
     # what it's given on stdin is kept; the probe's checks in the clone answer for themselves
     "ssh": (
         # asked without a key, as the check that sshd takes its key alone asks, it refuses as a
-        # key-only sshd does; with $STUB_JIT, a clone's runner never exits
+        # key-only sshd does; with $STUB_JIT, a clone's runner never exits, but with $STUB_JIT_JOB=1,
+        # once it has run its job (fake_gh.py)
         'case " $* " in *" PubkeyAuthentication=no "*)\n'
         '    echo "admin@stand-in: Permission denied (publickey)." >&2; exit 255 ;;\n'
-        '    *build-mojo-jit-done*) [ -z "${STUB_JIT:-}" ] || exit 1 ;;\n'
+        '    *build-mojo-jit-done*) [ -z "${STUB_JIT:-}" ] || [ "${STUB_JIT_JOB:-}" = 1 ] || exit 1 ;;\n'
         'esac\n'
         # (each its own file, as two slots' clones are reached at once)
         'n=$(ls "$STUB_DIR" | grep -c "^ssh-stdin" || true)-$$\n'
         'if [ ! -t 0 ]; then cat > "$STUB_DIR/ssh-stdin-$n"; fi\n'
+        # a diagnostics bundle's step: what it is, and its arguments; with $STUB_DIAG_FAIL, the VM
+        # unreachable, and with $STUB_DIAG_HANG, the VM wedged
+        'if head -n 1 "$STUB_DIR/ssh-stdin-$n" 2>/dev/null | grep -q "^# build-mojo-diag: "; then\n'
+        '    if [ -n "${STUB_DIAG_FAIL:-}" ]; then echo "ssh: connect to host 172.22.0.128 port 22: Operation timed out" >&2; exit 255; fi\n'
+        '    if [ -n "${STUB_DIAG_HANG:-}" ]; then exec sleep 30; fi\n'
+        '    sed -n "1s/^# build-mojo-diag: /stand-in for /p" "$STUB_DIR/ssh-stdin-$n"; echo "its command: $*"; exit 0\n'
+        'fi\n'
         # with $STUB_PROVISION_FAIL, the golden VM's provisioning fails
         'if [ -n "${STUB_PROVISION_FAIL:-}" ] && grep -q vmware-resolutionSet "$STUB_DIR/ssh-stdin-$n" 2>/dev/null; then exit 1; fi\n'
         'if grep -q "build-mojo-provision: the end" "$STUB_DIR/ssh-stdin-$n" 2>/dev/null; then\n'
@@ -306,7 +317,7 @@ STUBS = {
         '    list) echo "Total running VMs: $(wc -l < "$run")"; cat "$run" ;;\n'
         '    listSnapshots) echo "Total snapshots: 1"; echo build-mojo-ready ;;\n'
         '    clone) mkdir -p "$(dirname "$3")"; echo \'displayName = "clone"\' > "$3" ;;\n'
-        '    start) cp "$2" "$STUB_DIR/started.vmx"; echo "$2" >> "$run" ;;\n'
+        '    start) cp "$2" "$STUB_DIR/started.vmx"; echo "$2" >> "$run"; echo "vmx| stand-in: powered on" > "$(dirname "$2")/vmware.log" ;;\n'
         '    getGuestIPAddress) grep -qxF "$2" "$run" && echo 172.22.0.128 ||'
         ' { echo "Error: The virtual machine is not powered on"; exit 255; } ;;\n'
         '    stop) grep -vxF "$2" "$run" > "$run.new" || true; mv "$run.new" "$run" ;;\n'
@@ -2363,6 +2374,248 @@ class MacRunner(unittest.TestCase):
         # the slot it gave way in has a clone of the loop's again
         self.until(lambda: self.record("clone-1") and self.record("clone-2"), "both slots' clones again")
         self.stop_loop(loop)
+
+    # --- the diagnostics bundles (step 7, f) ---------------------------------------------------------
+
+    def diag(self):
+        return os.path.join(self.state, "diag")
+
+    def bundles(self):
+        d = self.diag()
+        return sorted(f for f in os.listdir(d) if f.endswith(".tgz")) if os.path.isdir(d) else []
+
+    def bundle(self, name):
+        """A bundle's files, by their paths in it: their bytes."""
+        with tarfile.open(os.path.join(self.diag(), name)) as t:
+            return {m.name: t.extractfile(m).read() for m in t.getmembers() if m.isfile()}
+
+    def slot_log(self):
+        path = os.path.join(self.state, "loop-1.log")
+        return read(path) if os.path.exists(path) else ""
+
+    def jobs_loop(self, until, what, **more):
+        """The loop, each clone's runner running a job and exiting (STUB_JIT_JOB=1), until UNTIL(),
+        then stopped: what it and its slot said."""
+        loop, err = self.start_loop(STUB_JIT="1", STUB_JIT_JOB="1", **more)
+        self.until(until, what)
+        self.stop_loop(loop)
+        return read(err) + self.slot_log()
+
+    def diag_sent(self):
+        """What the bundles' steps sent the clones to run."""
+        return [read(os.path.join(self.stub_dir, f)) for f in sorted(os.listdir(self.stub_dir))
+                if f.startswith("ssh-stdin-") and read(os.path.join(self.stub_dir, f)).startswith("# build-mojo-diag: ")]
+
+    def old_bundles(self, n):
+        """N bundles of earlier clones, the oldest first, each 100 seconds older than the next."""
+        os.makedirs(self.diag(), mode=0o700, exist_ok=True)
+        names = [f"{VM}-job-2026120{k}-000000-1.tgz" for k in range(1, n + 1)]
+        t = time.time() - 1000
+        for k, name in enumerate(names):
+            self.write(os.path.join(self.diag(), name), "an earlier bundle\n")
+            os.utime(os.path.join(self.diag(), name), (t + 100 * k, t + 100 * k))
+        return names
+
+    def test_a_clone_whose_runner_ran_a_job_leaves_its_bundle_before_its_deleted(self):
+        self.pf_installed()
+        t0 = int(time.time())
+        said = self.jobs_loop(lambda: self.bundles(), "a bundle")
+        name = self.bundles()[0]
+        clone = name[:-len(".tgz")]
+        self.assertRegex(clone, rf"^{VM}-job-\d{{8}}-\d{{6}}-1$")
+        self.assertIn(f"{clone}: its diagnostics bundle, {self.diag()}/{name}", said)
+        self.assertEqual(os.stat(self.diag()).st_mode & 0o777, 0o700)
+        self.assertEqual(os.stat(os.path.join(self.diag(), name)).st_mode & 0o777, 0o600)
+        files = self.bundle(name)
+        self.assertEqual(sorted(files), sorted(f"{clone}/{f}" for f in (
+            "bundle.txt", "errors.txt", "crash-reports.tgz", "system-log.txt.gz", "runner-logs.tgz",
+            "vm-state.txt", "vmware.log", "clone-1.log", "loop.log")))
+        about = files[f"{clone}/bundle.txt"].decode()
+        self.assertIn(f"the clone: {clone}, slot 1, on fusion (Intel), its IP 172.22.0.128\n", about)
+        for line in ("the crash reports since the clone booted: crash-reports.tgz",
+                     "the system log from a minute before the job's start: system-log.txt.gz",
+                     "the runner's logs: runner-logs.tgz", "the VM's state at the end: vm-state.txt",
+                     "Fusion's log of the clone: vmware.log", "the slot's vmrun log: clone-1.log",
+                     "the slot's log lines that name the clone: loop.log"):
+            self.assertIn(line + "\n", about)
+        # each step from the clone, over SSH as admin (the stand-in says which it ran)
+        self.assertTrue(files[f"{clone}/crash-reports.tgz"].startswith(
+            b"stand-in for the crash reports since the clone booted\nits command: "))
+        self.assertTrue(files[f"{clone}/vm-state.txt"].startswith(b"stand-in for the VM's state at the end\n"))
+        self.assertTrue(files[f"{clone}/runner-logs.tgz"].startswith(b"stand-in for the runner's logs\n"))
+        # the system log from a minute before the job's start, in epoch seconds
+        log_cmd = files[f"{clone}/system-log.txt.gz"].decode()
+        self.assertTrue(log_cmd.startswith("stand-in for the system log from a minute before the job's start\n"))
+        since = int(re.search(r"admin@172\.22\.0\.128 sh -s (\d+)$", log_cmd.strip()).group(1))
+        self.assertTrue(t0 - 60 <= since <= time.time() - 60, (t0, since))
+        # from the Mac: the clone's vmware.log (so read before deleteVM took its folder), the slot's
+        # vmrun log, and the slot's lines for the clone
+        self.assertEqual(files[f"{clone}/vmware.log"], b"vmx| stand-in: powered on\n")
+        lines = files[f"{clone}/loop.log"].decode().splitlines()
+        self.assertTrue(lines and all(clone in l for l in lines), lines)
+        self.assertTrue(any(f"{clone}: runner 101 running a job" in l for l in lines), lines)
+        # what the clone ran: sudo for root's crash reports and the log; the runner's logs, not its
+        # configuration
+        sent = "".join(self.diag_sent())
+        self.assertIn('/Library/Logs/DiagnosticReports "$HOME/Library/Logs/DiagnosticReports"', sent)
+        self.assertIn("sudo -n log show --start \"$s\" --style compact", sent)
+        self.assertIn("for d in build-mojo-runner/_diag Library/Logs/build-mojo-runner; do", sent)
+        for x in (".runner*", ".credentials*", "*jitconfig*"):
+            self.assertIn(f"--exclude '{x}'", sent)
+        self.assertIn("system_profiler SPDisplaysDataType", sent)
+        # and the clone deleted after it
+        self.assertIn(f"-T fusion deleteVM {self.state_vmx(clone)}", self.calls("vmrun"))
+        self.assertFalse(os.path.exists(os.path.dirname(self.state_vmx(clone))))
+        # nothing of its making left
+        self.assertEqual([f for f in os.listdir(self.diag()) if not f.endswith(".tgz")], [])
+
+    def test_a_clone_with_no_job_leaves_no_bundle(self):
+        self.pf_installed()
+        loop, err = self.start_loop(STUB_JIT="1", BUILD_MOJO_JIT_IDLE="0")
+        self.until(lambda: self.slot_log().count("no job within 0 minutes: a fresh clone") >= 2, "two clones with no job")
+        self.stop_loop(loop)
+        self.assertGreaterEqual(len([c for c in self.calls("vmrun") if " deleteVM " in f" {c} "]), 2)
+        self.assertFalse(os.path.exists(self.diag()))
+        self.assertEqual(self.diag_sent(), [])
+        self.assertNotIn("diagnostics bundle", self.slot_log())
+
+    def test_the_newest_bundles_are_kept(self):
+        self.pf_installed()
+        old = self.old_bundles(4)
+        self.write(os.path.join(self.diag(), "notes"), "not a bundle\n")
+        self.jobs_loop(lambda: len(set(self.bundles()) - set(old)) >= 1, "a new bundle", BUILD_MOJO_DIAG_KEEP="2")
+        kept = self.bundles()
+        self.assertEqual(len(kept), 2, kept)
+        for name in old[:3]:
+            self.assertNotIn(name, kept)
+        self.assertTrue(set(kept) - set(old))
+        self.assertTrue(os.path.exists(os.path.join(self.diag(), "notes")))
+
+    def test_keep_0_makes_none_and_keeps_none(self):
+        self.pf_installed()
+        self.old_bundles(2)
+        said = self.jobs_loop(lambda: self.slot_log().count("its runner exited") >= 2, "two jobs",
+                              BUILD_MOJO_DIAG_KEEP="0")
+        self.assertEqual(self.bundles(), [])
+        self.assertEqual(self.diag_sent(), [])
+        self.assertNotIn("its diagnostics bundle", said)
+        self.assertGreaterEqual(len([c for c in self.calls("vmrun") if " deleteVM " in f" {c} "]), 2)
+
+    def test_the_macs_side_is_kept_when_ssh_fails(self):
+        self.pf_installed()
+        self.jobs_loop(lambda: self.bundles(), "a bundle", STUB_DIAG_FAIL="1")
+        name = self.bundles()[0]
+        clone = name[:-len(".tgz")]
+        files = self.bundle(name)
+        about = files[f"{clone}/bundle.txt"].decode()
+        self.assertEqual(about.count(": failed, exit status 255 (errors.txt; what it had: "), 4, about)
+        self.assertIn(b"ssh: connect to host 172.22.0.128 port 22: Operation timed out", files[f"{clone}/errors.txt"])
+        self.assertEqual(files[f"{clone}/vmware.log"], b"vmx| stand-in: powered on\n")
+        for f in ("clone-1.log", "loop.log"):
+            self.assertIn(f"{clone}/{f}", files)
+        self.assertIn(f"-T fusion deleteVM {self.state_vmx(clone)}", self.calls("vmrun"))
+
+    def test_a_wedged_vm_ends_each_step_at_its_limit(self):
+        self.pf_installed()
+        start = time.monotonic()
+        self.jobs_loop(lambda: self.bundles(), "a bundle", STUB_DIAG_HANG="1", BUILD_MOJO_DIAG_LIMIT="1")
+        # four steps of 1 or 2 seconds, not the stand-in's 30 each
+        self.assertLess(time.monotonic() - start, 45)
+        name = self.bundles()[0]
+        clone = name[:-len(".tgz")]
+        files = self.bundle(name)
+        about = files[f"{clone}/bundle.txt"].decode()
+        self.assertEqual(about.count(": not done within 1 seconds, ended (what it had: "), 3, about)
+        self.assertIn("the system log from a minute before the job's start: not done within 2 seconds, ended", about)
+        self.assertIn(f"{clone}/vmware.log", files)
+        self.assertIn(f"-T fusion deleteVM {self.state_vmx(clone)}", self.calls("vmrun"))
+        # the steps it ended are gone, not left running
+        left = []
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                with open(f"/proc/{pid}/environ", "rb") as f:
+                    if f"STUB_DIR={self.stub_dir}".encode() in f.read().split(b"\0"):
+                        left.append(pid)
+            except OSError:
+                pass
+        self.assertEqual(left, [])
+
+    def test_a_bundle_that_fails_leaves_the_clone_deleted_and_the_loop_going(self):
+        self.pf_installed()
+        # the folder for them can't be made
+        self.write(self.diag(), "a file in its place\n")
+        said = self.jobs_loop(lambda: self.slot_log().count("cloned from") >= 2, "a second clone")
+        self.assertIn(f"no diagnostics bundle in {self.diag()} (above)", said)
+        deleted = [c for c in self.calls("vmrun") if " deleteVM " in f" {c} "]
+        self.assertGreaterEqual(len(deleted), 1)
+        self.assertNotIn("again in 60 seconds", said)
+
+    def test_the_loop_stopping_during_a_job_keeps_the_macs_side(self):
+        self.pf_installed()
+        loop, err = self.start_loop(STUB_JIT="1", STUB_JIT_JOB="running")
+        self.until(lambda: "running a job" in (self.record("phase-1") or ""), "the runner running a job")
+        clone = self.record("clone-1")
+        self.stop_loop(loop)
+        self.assertEqual(self.bundles(), [f"{clone}.tgz"])
+        files = self.bundle(f"{clone}.tgz")
+        about = files[f"{clone}/bundle.txt"].decode()
+        self.assertIn("from the clone: nothing, as the slot stopped\n", about)
+        self.assertEqual(files[f"{clone}/vmware.log"], b"vmx| stand-in: powered on\n")
+        self.assertEqual(self.diag_sent(), [])
+        self.assertIn(f"-T fusion deleteVM {self.state_vmx(clone)}", self.calls("vmrun"))
+
+    def test_status_names_the_newest_bundle(self):
+        self.golden_ready()
+        out = self.run_script("intel", "--status")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(f"\ndiagnostics bundles: none yet in {self.diag()} (one for each clone whose runner ran a job, "
+                      "the newest 10 kept: the default)\n", out.stdout)
+        old = self.old_bundles(3)
+        newest = os.path.join(self.diag(), old[-1])
+        made = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(os.stat(newest).st_mtime))
+        out = self.run_script("intel", "--status")
+        self.assertIn(f"\ndiagnostics bundles: the newest {newest}, made {made}; the newest 10 kept (the default)\n",
+                      out.stdout)
+        out = self.run_script("intel", "--status", BUILD_MOJO_DIAG_KEEP="0")
+        self.assertIn("\ndiagnostics bundles: none made (BUILD_MOJO_DIAG_KEEP, this shell's, 0)\n", out.stdout)
+
+    def test_setting_it_up_writes_keep_into_the_launchagent_where_it_sticks(self):
+        self.pf_installed()
+        plist = os.path.join(self.home, "Library", "LaunchAgents", "com.mojokata.build-mojo.mac.runner.plist")
+        out = self.run_script("intel")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("<key>BUILD_MOJO_DIAG_KEEP</key><string>10</string>", read(plist))
+        out = self.run_script("intel", BUILD_MOJO_DIAG_KEEP="3")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("<key>BUILD_MOJO_DIAG_KEEP</key><string>3</string>", read(plist))
+        out = self.run_script("intel")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("<key>BUILD_MOJO_DIAG_KEEP</key><string>3</string>", read(plist))
+        self.assertIn("the newest 3 kept: BUILD_MOJO_DIAG_KEEP, as the loop's LaunchAgent has it)",
+                      self.run_script("intel", "--status").stdout)
+        self.assertIn("the newest 5 kept: BUILD_MOJO_DIAG_KEEP, this shell's; the loop's LaunchAgent has 3)",
+                      self.run_script("intel", "--status", BUILD_MOJO_DIAG_KEEP="5").stdout)
+        out = self.run_script("intel", BUILD_MOJO_DIAG_KEEP="0")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("<key>BUILD_MOJO_DIAG_KEEP</key><string>0</string>", read(plist))
+
+    def test_keep_and_the_limit_are_checked(self):
+        for bad in ("-1", "x", "1000", "01", "1.5", " 3"):
+            out = self.run_script("intel", "--status", BUILD_MOJO_DIAG_KEEP=bad)
+            self.assertEqual(out.returncode, 1, bad)
+            self.assertIn(f"BUILD_MOJO_DIAG_KEEP (BUILD_MOJO_DIAG_KEEP): how many diagnostics bundles the loop keeps, "
+                          f"0 to 999 (0: none made), not '{bad}'", out.stderr)
+        for bad in ("0", "x", "1000"):
+            out = self.run_script("intel", "--status", BUILD_MOJO_DIAG_LIMIT=bad)
+            self.assertEqual(out.returncode, 1, bad)
+            self.assertIn(f"BUILD_MOJO_DIAG_LIMIT: seconds, 1 to 999, not '{bad}'", out.stderr)
+
+    def test_remove_deletes_the_bundles(self):
+        self.golden_ready()
+        self.old_bundles(2)
+        out = self.run_script("intel", "--remove")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertFalse(os.path.exists(self.diag()))
 
 
 # --- --fix-legacy: TEMPORARY, deleted with it ------------------------------------------------------

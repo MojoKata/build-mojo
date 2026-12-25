@@ -35,7 +35,7 @@ with `gh` logged in by the organization's token in build-mojo's own gh folder (b
 
 ```sh
 mac/runner.sh            # set it up, or again after a change (its header says each step)
-mac/runner.sh --status   # the golden VM, its projects, the loop, its clones and runners, each one's health
+mac/runner.sh --status   # the golden VM, its projects, the loop, its clones and runners, each one's health, the newest diagnostics bundle
 mac/runner.sh --stop     # the loop and its clones gone (the jobs routed here wait for it)
 mac/runner.sh --remove   # the same, then the golden VM, Softnet (Intel: the pf anchor) and the script's Tart gone
 mac/runner.sh --probe    # the golden VM set up (or the one there), then a clone checked
@@ -74,6 +74,28 @@ gave up on the job); a failure waits a minute more each time, up to 10. Its log 
 `~/.build-mojo/mac/loop-1.log` (each slot's its own, below, "Two runners at once"). Nothing a job does reaches a later one: the guard, the grants and
 everything else come from the golden VM each time, which no job runs in.
 
+**Diagnostics bundles.** A clone is deleted after its job, and what the job left in its VM with it,
+so before the loop deletes a clone whose runner ran a job (however the job ended, the loop stopping
+too), it saves a bundle of it, `~/.build-mojo/mac/diag/<clone>.tgz` (the folder yours alone, 700,
+its files 600). From the clone, over SSH: its crash reports since it booted (the system's and
+admin's `DiagnosticReports`), the system log from a minute before the job's start (`log show
+--style compact`, gzipped), the runner's own logs (its `_diag` and its LaunchAgent's output, never
+its configuration or credentials), and its state at the end: uptime, who's logged in (`who`,
+`last`), its processes by name, its displays (`system_profiler SPDisplaysDataType`). Each of those
+has a time limit (a minute, the log two), as a wedged VM may never answer, and one that fails or
+runs out doesn't stop the next. From the Mac, kept when the VM is already dead or unreachable (and
+all there is when the loop stops during a job): Fusion's `vmware.log` of the clone, the slot's
+`clone-1.log`, and its `loop-1.log`'s lines that name the clone. Nothing about a bundle keeps the
+clone from being deleted or the loop from going on; a clone whose runner never ran a job leaves
+none. The VM's own archives stay archives inside it, never unpacked on the Mac. **A bundle holds the
+job's output** (its steps' logs, in which the runner masks the job's secrets) and stays on the Mac:
+nothing sends it anywhere. The newest 10 are kept, the older deleted (`BUILD_MOJO_DIAG_KEEP`, 0 to
+999; 0 makes none and keeps none). Setting it up writes it into the loop's LaunchAgent, where it
+stays when `mac/runner.sh` runs again without it, as `BUILD_MOJO_RUNNER_COUNT` does. `--status`
+names the newest bundle and when it was made, or says there's none; `--remove` deletes them with the
+rest of `~/.build-mojo/mac`. `tar -xzf` one into a folder of its own to read it: `bundle.txt` says
+what each part is and how its step went, and `errors.txt` what a step's commands said.
+
 **The runner updates itself** past its pin: when GitHub has a newer one, a clone's runner downloads
 it from GitHub and restarts on it before its job, a download the script's SHA-256 doesn't check, so
 the pin is only the version it starts from. The script leaves that on, as a runner kept back
@@ -91,7 +113,8 @@ run reads. launchd starts the loop again whenever it stops (its LaunchAgent's `K
 nothing else does. `--status` says how many of the loop's runners are healthy now (`runners: 1 of 1
 healthy now`), and for each, healthy (its slot's process running, and its runner online on GitHub in
 the last 10 minutes, more than a clone's start takes) or not, and why: the loop or its slot not
-running, no clone, or its runner not online in that time.
+running, no clone, or its runner not online in that time. It names the newest diagnostics bundle
+(above), and when it was made.
 
 **What it costs the Mac:** each job's cold start, a minute or two before its first step: the clone
 (seconds, as APFS copies on write), macOS booting and logging in, the runner registering, and the
@@ -100,7 +123,8 @@ already (below, "Job needs on a Mac"), and restores its cache from GitHub as on 
 (`BUILD_MOJO_VM_CPUS`, `BUILD_MOJO_VM_MEMORY` in MB), busy only during a job. Disk: the golden VM, a
 100 GB disk (`BUILD_MOJO_VM_DISK`) filled only as far as macOS and its tools fill it, plus one clone at
 a time (two with `BUILD_MOJO_RUNNER_COUNT=2`, below), which takes only what its job writes (its toolchain, its build) and gives it back when it's
-deleted, on top of the image Tart keeps in `~/.tart` (about 27 GB to download, more on disk). The
+deleted, on top of the image Tart keeps in `~/.tart` (about 27 GB to download, more on disk), and
+the newest diagnostics bundles (above, `BUILD_MOJO_DIAG_KEEP`), each as large as its job's logs. The
 loop keeps the Mac from sleeping when idle (`caffeinate -i`; its display still sleeps;
 `BUILD_MOJO_VM_AWAKE=0` lets the Mac sleep, and the jobs wait for it). A laptop's closed lid still
 sleeps it: `--stop` first, or the job running then is likely lost and the ones started meanwhile
@@ -163,8 +187,8 @@ the job before it, and only the network above. The VMs' SSH takes the script's o
 that key is in, so the image's documented `admin`/`admin` gets no one in over the network.
 
 **Turning it off:** `mac/runner.sh --stop` (back on with `mac/runner.sh`), or
-`--remove` to take it all away, `~/.build-mojo/mac` with it (and `~/.build-mojo`, if nothing else is
-in it); Tart itself stays if it was yours. The script records the golden VM
+`--remove` to take it all away, `~/.build-mojo/mac` with it, its diagnostics bundles too (and
+`~/.build-mojo`, if nothing else is in it); Tart itself stays if it was yours. The script records the golden VM
 it clones (`~/.build-mojo/mac/vm`) and configures, resizes, stops or deletes no other, stopping
 at a VM of that name it didn't make (`BUILD_MOJO_VM` names another), and deletes only the clones and
 runners it made; `--remove` deletes the image from Tart's cache only if that clone pulled it, not
