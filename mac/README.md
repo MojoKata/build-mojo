@@ -673,6 +673,7 @@ sh -n mac/runner.sh                          # its syntax
 shellcheck -s sh mac/runner.sh               # its lints
 python3 -m unittest discover -s mac/tests    # against stand-ins for macOS's, gh's, ssh's, pf's and Fusion's commands
 TEST_SH=bash python3 -m unittest discover -s mac/tests   # the same, by bash as sh (dash: TEST_SH=dash)
+TEST_SH=bash python3 tests.py                # every part's tests, each in a process of its own, several at once
 ```
 
 gh's stand-in, `mac/tests/fake_gh.py`, is GitHub's API for the organization's runner groups and
