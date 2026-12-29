@@ -20,7 +20,8 @@ GPL, version 3 ([`LICENSE`](LICENSE)).
 
 Each part holds its script, its README or header, and its tests; CI (`.github/workflows/ci.yml`)
 checks them on every pull request and push to `master`: the scripts' syntax and lints, every
-projects file, and the tests, each by dash and by bash.
+projects file, and the tests, each by dash and by bash. [`tests.py`](tests.py) runs every part's
+tests, each in a process of its own, several at once (`TEST_SH=dash python3 tests.py`: by dash).
 
 ## The projects
 

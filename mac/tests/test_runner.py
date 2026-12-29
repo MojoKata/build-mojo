@@ -2226,16 +2226,21 @@ class MacRunner(unittest.TestCase):
         # a probe's clone in slot 2: setting it up waits for it (here, for a minute at most, then stops)
         holder = self.live_pid()
         self.hold(2, holder.pid)
-        setup = subprocess.Popen(["sh", SCRIPT], env=self.env("intel"), stdout=subprocess.PIPE,
-                                 stderr=subprocess.STDOUT, text=True, stdin=subprocess.DEVNULL)
+        said = os.path.join(self.tmp.name, "setup.out")
+        with open(said, "w") as f:
+            setup = subprocess.Popen(["sh", SCRIPT], env=self.env("intel"), stdout=f,
+                                     stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         self.addCleanup(lambda: setup.poll() is not None or (setup.kill(), setup.wait()))
+        # its waits file comes before its message, which names the slots held as it's written: the
+        # holder is let go only once that message is out
         self.until(lambda: os.path.exists(os.path.join(self.state, f"waits-{setup.pid}")), "setup waiting")
+        self.until(lambda: "waiting for every slot, for the golden VM: " in read(said), "setup saying it waits")
         self.assertEqual(self.holder(1), str(setup.pid))
         self.assertFalse(any(c.split()[2] == "start" for c in self.calls("vmrun")), self.calls("vmrun"))
         holder.kill()
         holder.wait()
-        out, _ = setup.communicate(timeout=60)
-        self.assertEqual(setup.returncode, 0, out)
+        self.assertEqual(setup.wait(timeout=60), 0, read(said))
+        out = read(said)
         self.assertIn("slot 2 is held by PID", out)
         self.assertIn("waiting for every slot, for the golden VM: slot 2 held by PID", out)
         self.assertIn(f"-T fusion start {self.golden} nogui", self.calls("vmrun"))
